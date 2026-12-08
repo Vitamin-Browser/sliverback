@@ -14,6 +14,7 @@ export * from './sourcemedic_bridge.mjs';
 export * from './sliverback_daemon.mjs';
 export * from './change_history.mjs';
 export * from './cdp_interceptor.mjs';
+export * from './firefox_bidi_interceptor.mjs';
 export * from './managed_session.mjs';
 export * from './chrome_attach.mjs';
 export * from './scoped_mitm_proxy.mjs';

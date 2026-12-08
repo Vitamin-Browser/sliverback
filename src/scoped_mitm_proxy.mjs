@@ -25,7 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { threeWayAstMerge, scanPatchSecurity } from './ast_three_way_merge.mjs';
-import { rewriteHtmlSriForUrls } from './sliverback_daemon.mjs';
+import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
 
 const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-csrf-token|x-xsrf-token)$/i;
@@ -191,14 +191,17 @@ function readStreamBuffer(req) {
   });
 }
 
-function forwardUpstream({ targetUrl, method, headers, body, upstreamTlsRejectUnauthorized = true }) {
+const CONDITIONAL_REQ_HEADERS = new Set(['if-none-match', 'if-modified-since']);
+const MAX_HTML_BUFFER_BYTES = 10 * 1024 * 1024;
+
+function openUpstreamRequest({ targetUrl, method, headers, body, upstreamTlsRejectUnauthorized = true }) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
     const mod = parsed.protocol === 'https:' ? https : http;
     const reqHeaders = {};
     for (const [k, v] of Object.entries(headers || {})) {
       const lk = k.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lk) || lk === 'content-length' || lk === 'accept-encoding') continue;
+      if (HOP_BY_HOP_HEADERS.has(lk) || CONDITIONAL_REQ_HEADERS.has(lk) || lk === 'content-length' || lk === 'accept-encoding') continue;
       reqHeaders[k] = v;
     }
     reqHeaders['accept-encoding'] = 'identity';
@@ -212,17 +215,7 @@ function forwardUpstream({ targetUrl, method, headers, body, upstreamTlsRejectUn
       method,
       headers: reqHeaders,
       ...(parsed.protocol === 'https:' ? { rejectUnauthorized: upstreamTlsRejectUnauthorized } : {}),
-    }, (upstreamRes) => {
-      const chunks = [];
-      upstreamRes.on('data', (c) => chunks.push(c));
-      upstreamRes.on('end', () => {
-        resolve({
-          statusCode: upstreamRes.statusCode || 200,
-          headers: upstreamRes.headers || {},
-          body: Buffer.concat(chunks),
-        });
-      });
-    });
+    }, (upstreamRes) => resolve(upstreamRes));
     upstreamReq.on('error', reject);
     if (body && body.length) upstreamReq.write(body);
     upstreamReq.end();
@@ -346,7 +339,7 @@ export function createScopedMitmProxy({
       const method = String(req.method || 'GET').toUpperCase();
       const hasBody = !['GET', 'HEAD'].includes(method);
       const reqBody = hasBody ? await readStreamBuffer(req) : undefined;
-      const up = await forwardUpstream({
+      const upstreamRes = await openUpstreamRequest({
         targetUrl: fullUrl,
         method,
         headers: req.headers,
@@ -354,22 +347,49 @@ export function createScopedMitmProxy({
         upstreamTlsRejectUnauthorized,
       });
 
+      const ct = String(upstreamRes.headers['content-type'] || '');
+      const needsHtmlRewrite = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct) &&
+        Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0;
+
       const outHeaders = {};
-      for (const [k, v] of Object.entries(up.headers || {})) {
+      for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
         const lk = k.toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(lk) || lk === 'content-length' || lk === 'content-encoding') continue;
+        if (HOP_BY_HOP_HEADERS.has(lk)) continue;
+        if (needsHtmlRewrite && (lk === 'content-length' || lk === 'content-encoding' || lk === 'etag' || lk === 'last-modified')) continue;
         if (ov?.relaxCsp && CSP_HEADER_RE.test(lk)) continue;
         outHeaders[k] = v;
       }
 
-      let outBuf = up.body;
-      const ct = String(up.headers['content-type'] || '');
-      if (/^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct) && Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) {
-        const cleaned = rewriteHtmlSriForUrls(outBuf.toString('utf8'), new Set(ov.stripSriUrls));
-        outBuf = Buffer.from(cleaned, 'utf8');
+      if (!needsHtmlRewrite) {
+        // Stream directly (supports SSE text/event-stream, large media, and low-latency APIs!)
+        res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+        upstreamRes.pipe(res);
+        req.on('close', () => { try { upstreamRes.destroy(); } catch {} });
+        return;
       }
+
+      const chunks = [];
+      let totalBytes = 0;
+      let overflow = false;
+      for await (const chunk of upstreamRes) {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_HTML_BUFFER_BYTES) {
+          overflow = true;
+          break;
+        }
+        chunks.push(chunk);
+      }
+      if (overflow) {
+        res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+        for (const c of chunks) res.write(c);
+        upstreamRes.pipe(res);
+        return;
+      }
+      const cleaned = rewriteHtmlForOverrides(Buffer.concat(chunks).toString('utf8'), new Set(ov.stripSriUrls), { stripMetaCsp: true });
+      const outBuf = Buffer.from(cleaned, 'utf8');
+      outHeaders['cache-control'] = 'no-store, max-age=0';
       outHeaders['content-length'] = String(outBuf.length);
-      res.writeHead(up.statusCode, outHeaders);
+      res.writeHead(upstreamRes.statusCode || 200, outHeaders);
       res.end(outBuf);
     } catch (err) {
       res.writeHead(502, { 'Content-Type': 'text/plain' });

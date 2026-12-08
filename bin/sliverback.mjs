@@ -3,7 +3,8 @@
  * Sliverback CLI — Treat any live website as a Git remote.
  *
  * Designed to be equally ergonomic for humans and coding agents (Claude Code, Codex,
- * Antigravity, Cursor, Aider) via crisp subcommands and `--json` output.
+ * Antigravity, Cursor, Aider) via zero-arg workspace auto-detection, background daemon
+ * management (`start -d` / `stop`), and structured `--json` output.
  */
 
 import { spawn } from 'node:child_process';
@@ -14,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
 import {
+  ensurePrivateDirectory,
   getSliverbackHome,
   parseSliverbackUrl,
   resolveSliverbackAuthToken,
@@ -39,6 +41,52 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
 const BIN_DIR = path.join(PKG_ROOT, 'bin');
 
+/**
+ * Walk up from `startDir` to detect if we're inside a cloned `sliverback://` workspace.
+ * Reads `.sliverback/origin.json` or falls back to `.git/config` `url = sliverback://...`.
+ */
+export function detectWorkspaceContext(startDir = process.cwd()) {
+  let dir = path.resolve(startDir);
+  for (let depth = 0; depth < 12; depth++) {
+    const originFile = path.join(dir, '.sliverback', 'origin.json');
+    if (fs.existsSync(originFile)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(originFile, 'utf8'));
+        const url = String(meta.url || '').trim();
+        const siteKey = String(meta.siteKey || '').trim() || (url ? parseSliverbackUrl(url).siteKey : '');
+        if (siteKey || url) {
+          return {
+            root: dir,
+            siteKey,
+            url,
+            cloneUrl: url ? `sliverback://${url.replace('://', '/')}` : '',
+          };
+        }
+      } catch {}
+    }
+    const gitConfig = path.join(dir, '.git', 'config');
+    if (fs.existsSync(gitConfig)) {
+      try {
+        const raw = fs.readFileSync(gitConfig, 'utf8');
+        const m = raw.match(/^\s*url\s*=\s*(sliverback:\/\/\S+)/m);
+        if (m) {
+          const parsed = parseSliverbackUrl(m[1]);
+          return {
+            root: dir,
+            siteKey: parsed.siteKey,
+            url: parsed.targetUrl,
+            cloneUrl: m[1],
+          };
+        }
+      } catch {}
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 function resolveDaemonBase() {
   if (process.env.SLIVERBACK_DAEMON_URL) {
     return process.env.SLIVERBACK_DAEMON_URL.replace(/\/+$/, '');
@@ -57,8 +105,8 @@ function getFlag(args, name, fallback = '') {
   return args[idx + 1];
 }
 
-function hasFlag(args, name) {
-  return args.includes(name);
+function hasFlag(args, ...names) {
+  return names.some((n) => args.includes(n));
 }
 
 function positionalArgs(args) {
@@ -71,7 +119,7 @@ function positionalArgs(args) {
   const out = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a.startsWith('--')) {
+    if (a.startsWith('-')) {
       if (valueFlags.has(a)) i++;
       continue;
     }
@@ -97,6 +145,7 @@ async function reqJson(pathname, { method = 'GET', body = null, daemonUrl = reso
       method,
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(120_000),
     });
     const text = await resp.text();
     let data;
@@ -112,6 +161,88 @@ async function reqJson(pathname, { method = 'GET', body = null, daemonUrl = reso
   }
 }
 
+async function startBackgroundDaemon({ port, host = '127.0.0.1', sourcemedicUrl = '', sourcemedicApiKey = '' } = {}) {
+  const home = getSliverbackHome();
+  ensurePrivateDirectory(home);
+  const logPath = path.join(home, 'daemon.log');
+  const logFd = fs.openSync(logPath, 'a', 0o600);
+  const daemonScript = path.join(PKG_ROOT, 'src', 'sliverback_daemon.mjs');
+  const env = {
+    ...process.env,
+    SLIVERBACK_HOME: home,
+    ...(port !== undefined ? { SLIVERBACK_PORT: String(port) } : {}),
+    ...(sourcemedicUrl ? { SOURCEMEDIC_URL: sourcemedicUrl } : {}),
+    ...(sourcemedicApiKey ? { SOURCEMEDIC_API_KEY: sourcemedicApiKey } : {}),
+  };
+  const child = spawn(process.execPath, [daemonScript], {
+    env,
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+  });
+  child.unref();
+  fs.closeSync(logFd);
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    try {
+      const info = JSON.parse(fs.readFileSync(path.join(home, 'daemon.json'), 'utf8'));
+      if (info?.pid === child.pid && info?.port) {
+        const base = `http://${info.host || host}:${info.port}`;
+        const st = await reqJson('/v1/status', { daemonUrl: base });
+        if (st.ok) {
+          return {
+            ok: true,
+            pid: child.pid,
+            port: info.port,
+            host: info.host || host,
+            daemonUrl: base,
+            logPath,
+            tokenPath: path.join(home, 'daemon.token'),
+          };
+        }
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Background daemon failed to become ready. Inspect ${logPath}`);
+}
+
+async function ensureDaemonRunning({ autoStart = true, sourcemedicUrl = '', sourcemedicApiKey = '' } = {}) {
+  const base = resolveDaemonBase();
+  const check = await reqJson('/v1/status', { daemonUrl: base });
+  if (check.ok) return { daemonUrl: base, started: false, status: check.data };
+  if (!autoStart) return { daemonUrl: base, started: false, status: null };
+  const started = await startBackgroundDaemon({
+    port: process.env.SLIVERBACK_PORT ? Number(process.env.SLIVERBACK_PORT) : 47821,
+    sourcemedicUrl,
+    sourcemedicApiKey,
+  });
+  return { daemonUrl: started.daemonUrl, started: true, pid: started.pid };
+}
+
+function stopBackgroundDaemon() {
+  const home = getSliverbackHome();
+  const infoPath = path.join(home, 'daemon.json');
+  if (!fs.existsSync(infoPath)) return { ok: false, error: 'daemon_not_running' };
+  let info;
+  try { info = JSON.parse(fs.readFileSync(infoPath, 'utf8')); } catch {
+    return { ok: false, error: 'invalid_daemon_json' };
+  }
+  const pid = Number(info?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return { ok: false, error: 'invalid_pid' };
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code === 'ESRCH') {
+      fs.rmSync(infoPath, { force: true });
+      return { ok: true, stopped: false, staleCleaned: true, pid };
+    }
+    return { ok: false, error: String(err?.message || err), pid };
+  }
+  fs.rmSync(infoPath, { force: true });
+  return { ok: true, stopped: true, pid, port: info.port };
+}
+
 function runPassthrough(cmd, args, { env = process.env, cwd = process.cwd() } = {}) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { stdio: 'inherit', env, cwd });
@@ -122,33 +253,36 @@ function runPassthrough(cmd, args, { env = process.env, cwd = process.cwd() } = 
 function printUsage() {
   console.log(`Sliverback — Treat any live website as a Git remote
 
-Usage:
-  sliverback start [--port 47821] [--sourcemedic-url <url>]
+Daemon lifecycle:
+  sliverback start [-d|--bg] [--port 47821] [--sourcemedic-url <url>]
+  sliverback stop
   sliverback status [--json]
+
+Capture, clone & heal (auto-starts daemon if needed):
   sliverback mount <url> [--heal] [--chrome] [--sourcemedic-url <url>]
   sliverback clone <url> [dir] [--heal] [--chrome]
-  sliverback heal <siteKey> [--sourcemedic-url <url>] [--mode auto|recovered|normalized]
+  sliverback heal [siteKey] [--sourcemedic-url <url>] [--mode auto|recovered|normalized]
 
 Browser delivery modes:
   sliverback open [url] [--engine auto|chromium|firefox] [--headless] [--profile <dir>]
-  sliverback attach [--port <n>] [--ws-url <ws://...>] [--user-data-dir <dir>]
+  sliverback attach [list] [--port <n>] [--ws-url <ws://...>] [--user-data-dir <dir>]
   sliverback proxy [start|trust-ca|pac] [--port 18777] [--allow host1,host2]
 
-Verification & workspace tools (CLI-first for humans & coding agents):
-  sliverback screenshot <url> [--out <png>] [--workspace <dir>] [--engine auto|firefox|chromium]
-  sliverback verify <url> [--steps-json '[...]'] [--workspace <dir>] [--out <png>]
-  sliverback diff <url> --workspace <dir> [--out-dir <dir>]
-  sliverback record <url> --out <trace.json>
+Verification & workspace tools (auto-detects site & workspace from cwd):
+  sliverback screenshot [url] [--out <png>] [--workspace <dir>] [--engine auto|firefox|chromium]
+  sliverback verify [url] [--steps-json '[...]'] [--workspace <dir>] [--out <png>]
+  sliverback diff [url] [--workspace <dir>] [--out-dir <dir>]
+  sliverback record [url] --out <trace.json>
   sliverback replay <trace.json> [--workspace <dir>] [--out <shot.png>]
   sliverback watch [--workspace <dir>] [--site <siteKey>]
 
 Site lifecycle & coding-agent handoff:
-  sliverback toggle <siteKey> [--on|--off]
-  sliverback changes <siteKey> [--json]
-  sliverback rollback <siteKey> [--change <id>]
-  sliverback rollback-publication <siteKey>
-  sliverback purge <siteKey> --yes
-  sliverback handoff <siteKey-or-url> [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
+  sliverback toggle [siteKey] [--on|--off]
+  sliverback changes [siteKey] [--json]
+  sliverback rollback [siteKey] [--change <id>]
+  sliverback rollback-publication [siteKey]
+  sliverback purge [siteKey] --yes
+  sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
   sliverback agents [--json]
   sliverback doctor [--json]
   sliverback extensions [paths|build]
@@ -158,7 +292,9 @@ Site lifecycle & coding-agent handoff:
 export async function main(argv = process.argv.slice(2)) {
   const [cmd, ...rest] = argv;
   const asJson = hasFlag(rest, '--json');
+  const noAutoStart = hasFlag(rest, '--no-auto-start');
   const pos = positionalArgs(rest);
+  const wsCtx = detectWorkspaceContext();
 
   if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
     printUsage();
@@ -170,6 +306,14 @@ export async function main(argv = process.argv.slice(2)) {
     const host = getFlag(rest, '--host', '127.0.0.1');
     const sourcemedicUrl = getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || '');
     const sourcemedicApiKey = getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || '');
+
+    if (hasFlag(rest, '-d', '--bg', '--detach')) {
+      const bg = await startBackgroundDaemon({ port, host, sourcemedicUrl, sourcemedicApiKey });
+      if (asJson) console.log(JSON.stringify(bg, null, 2));
+      else console.log(`Sliverback daemon started in background (pid ${bg.pid}) at ${bg.daemonUrl}`);
+      return 0;
+    }
+
     const daemon = createSliverbackDaemon({
       port,
       host,
@@ -183,8 +327,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(JSON.stringify({ ok: true, ...info }, null, 2));
     } else {
       console.log(`Sliverback daemon listening on http://${info.host}:${info.port}`);
-      console.log(`  Store:      ${daemon.storeDir}`);
-      console.log(`  Auth token: ${info.tokenPath}`);
+      console.log(`  Store:       ${daemon.storeDir}`);
+      console.log(`  Auth token:  ${info.tokenPath}`);
       if (sourcemedicUrl) console.log(`  SourceMedic: ${sourcemedicUrl}`);
     }
     await new Promise((resolve) => {
@@ -195,18 +339,25 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  if (cmd === 'stop') {
+    const out = stopBackgroundDaemon();
+    console.log(JSON.stringify(out, null, 2));
+    return out.ok ? 0 : 1;
+  }
+
   if (cmd === 'status') {
     const res = await reqJson('/v1/status');
     if (asJson) {
-      console.log(JSON.stringify(res.data, null, 2));
+      console.log(JSON.stringify({ ...res.data, workspace: wsCtx }, null, 2));
       return res.ok ? 0 : 1;
     }
     if (!res.reachable) {
-      console.error(`Sliverback daemon is not running (${res.data.detail}). Start it with: sliverback start`);
+      console.error(`Sliverback daemon is not running (${res.data.detail}). Start it with: sliverback start -d`);
       return 1;
     }
     const d = res.data;
     console.log(`Sliverback daemon: http://127.0.0.1:${d.port} (${d.sites?.length || 0} mounted sites, ${d.sseClients || 0} live clients)`);
+    if (wsCtx) console.log(`Current workspace: ${wsCtx.siteKey} (${wsCtx.url}) in ${wsCtx.root}`);
     console.log(`SourceMedic: ${d.sourcemedic?.configured ? d.sourcemedic.baseUrl : 'not configured (using built-in normalizer; set SOURCEMEDIC_URL to enable)'}`);
     for (const s of d.sites || []) {
       console.log(`  - ${s.siteKey} [${s.enabled ? 'active' : 'paused'}] (${s.overrideCount} overrides) -> ${s.cloneUrl}`);
@@ -215,16 +366,20 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'mount') {
-    const url = pos[0];
+    const url = pos[0] || wsCtx?.url;
     if (!url) { console.error('Usage: sliverback mount <url> [--heal] [--chrome]'); return 2; }
+    const smUrl = getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || '');
+    const smKey = getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || '');
+    const { daemonUrl } = await ensureDaemonRunning({ autoStart: !noAutoStart, sourcemedicUrl: smUrl, sourcemedicApiKey: smKey });
     const res = await reqJson('/v1/capture', {
       method: 'POST',
+      daemonUrl,
       body: {
         url,
         useChrome: hasFlag(rest, '--chrome'),
         heal: hasFlag(rest, '--heal'),
-        sourcemedicUrl: getFlag(rest, '--sourcemedic-url', ''),
-        sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', ''),
+        sourcemedicUrl: smUrl,
+        sourcemedicApiKey: smKey,
       },
     });
     console.log(JSON.stringify(res.data, null, 2));
@@ -236,19 +391,21 @@ export async function main(argv = process.argv.slice(2)) {
     if (!rawUrl) { console.error('Usage: sliverback clone <url> [dir] [--heal] [--chrome]'); return 2; }
     const parsed = parseSliverbackUrl(rawUrl);
     const targetDir = pos[1] || parsed.siteKey;
+    const smUrl = getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || '');
+    const smKey = getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || '');
+    const ensured = await ensureDaemonRunning({ autoStart: !noAutoStart, sourcemedicUrl: smUrl, sourcemedicApiKey: smKey });
     const daemonRes = await reqJson('/v1/capture', {
       method: 'POST',
+      daemonUrl: ensured.daemonUrl,
       body: {
         url: parsed.targetUrl,
         useChrome: hasFlag(rest, '--chrome'),
         heal: hasFlag(rest, '--heal'),
-        sourcemedicUrl: getFlag(rest, '--sourcemedic-url', ''),
-        sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', ''),
+        sourcemedicUrl: smUrl,
+        sourcemedicApiKey: smKey,
       },
     });
-    if (!daemonRes.reachable) {
-      // Allow offline direct git clone without daemon running
-    } else if (!daemonRes.ok) {
+    if (daemonRes.reachable && !daemonRes.ok) {
       console.error(JSON.stringify(daemonRes.data, null, 2));
       return 1;
     }
@@ -256,13 +413,18 @@ export async function main(argv = process.argv.slice(2)) {
     const env = {
       ...process.env,
       PATH: `${BIN_DIR}${path.delimiter}${process.env.PATH || ''}`,
+      SLIVERBACK_DAEMON_URL: ensured.daemonUrl,
     };
-    return await runPassthrough('git', ['clone', cloneUrl, targetDir], { env });
+    const code = await runPassthrough('git', ['clone', cloneUrl, targetDir], { env });
+    if (code === 0 && !asJson) {
+      console.error(`\nNext steps:\n  cd ${targetDir}\n  sliverback open       # view live site with auto-reload\n  git commit -am "..." && git push origin main\n`);
+    }
+    return code;
   }
 
   if (cmd === 'heal') {
-    const siteKey = pos[0];
-    if (!siteKey) { console.error('Usage: sliverback heal <siteKey> [--sourcemedic-url <url>]'); return 2; }
+    const siteKey = pos[0] || wsCtx?.siteKey;
+    if (!siteKey) { console.error('Usage: sliverback heal [siteKey] [--sourcemedic-url <url>]'); return 2; }
     const res = await reqJson('/v1/heal-site', {
       method: 'POST',
       body: {
@@ -278,18 +440,21 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'open') {
-    const url = pos[0] || 'about:blank';
+    const url = pos[0] || wsCtx?.url || 'about:blank';
     const engine = getFlag(rest, '--engine', 'auto');
     const headless = hasFlag(rest, '--headless');
     const profileDir = getFlag(rest, '--profile', '');
-    const daemonUrl = getFlag(rest, '--daemon', resolveDaemonBase());
+    const explicitDaemon = getFlag(rest, '--daemon', '');
+    const ensured = explicitDaemon
+      ? { daemonUrl: explicitDaemon }
+      : await ensureDaemonRunning({ autoStart: !noAutoStart });
     const daemonToken = resolveSliverbackAuthToken();
     const session = await openManagedBrowser({
       url,
       engine,
       headless,
       profileDir,
-      daemonUrl,
+      daemonUrl: ensured.daemonUrl,
       daemonToken,
       onLog: (ev) => {
         if (!asJson) process.stderr.write(`[sliverback:${ev.event}] ${ev.url || ev.siteKey || ''}\n`);
@@ -302,14 +467,13 @@ export async function main(argv = process.argv.slice(2)) {
         pid: session.pid,
         profileDir: session.profileDir,
         wsUrl: session.wsUrl || null,
-        note: session.note || null,
+        url,
       }, null, 2));
     } else {
-      console.log(`Opened managed ${session.engine} session (pid ${session.pid})`);
+      console.log(`Opened managed ${session.engine} session (pid ${session.pid}) -> ${url}`);
       console.log(`  Profile: ${session.profileDir}`);
-      if (session.wsUrl) console.log(`  CDP:     ${session.wsUrl}`);
-      if (session.note) console.log(`  Note:    ${session.note}`);
-      console.log('Watching for git push live reloads. Press Ctrl+C to close.');
+      if (session.wsUrl) console.log(`  Endpoint: ${session.wsUrl}`);
+      console.log('Live overrides and SSE auto-reload active. Press Ctrl+C to close.');
     }
     await new Promise((resolve) => {
       session.child.once('exit', resolve);
@@ -329,25 +493,35 @@ export async function main(argv = process.argv.slice(2)) {
     const wsUrl = getFlag(rest, '--ws-url', '');
     const port = Number(getFlag(rest, '--port', '0'));
     const userDataDir = getFlag(rest, '--user-data-dir', '');
-    const daemonUrl = getFlag(rest, '--daemon', resolveDaemonBase());
+    const explicitDaemon = getFlag(rest, '--daemon', '');
+    const ensured = explicitDaemon
+      ? { daemonUrl: explicitDaemon }
+      : await ensureDaemonRunning({ autoStart: !noAutoStart });
     const daemonToken = resolveSliverbackAuthToken();
     try {
       const attached = await attachToRunningChrome({
         wsUrl,
         port,
         userDataDir,
-        daemonUrl,
+        daemonUrl: ensured.daemonUrl,
         daemonToken,
         onLog: (ev) => {
           if (!asJson) process.stderr.write(`[sliverback:attach:${ev.event}] ${ev.url || ev.siteKey || ''}\n`);
         },
       });
       if (asJson) {
-        console.log(JSON.stringify({ ok: true, wsUrl: attached.wsUrl, source: attached.source, targets: attached.controller.listTargets() }, null, 2));
+        console.log(JSON.stringify({
+          ok: true,
+          wsUrl: attached.wsUrl,
+          source: attached.source,
+          mountedOrigins: attached.controller.mountedOrigins,
+          targets: attached.controller.listTargets(),
+        }, null, 2));
       } else {
         console.log(`Attached to running Chrome via ${attached.source} (${attached.wsUrl})`);
-        console.log(`  Armed targets: ${attached.controller.attachedCount}`);
-        console.log('Live overrides and SSE auto-reload active. Press Ctrl+C to detach.');
+        console.log(`  Armed targets:   ${attached.controller.attachedCount}`);
+        console.log(`  Mounted origins: ${attached.controller.mountedOrigins.join(', ') || '(none mounted yet)'}`);
+        console.log('Scoped overrides & SSE auto-reload active. Press Ctrl+C to detach.');
       }
       await new Promise((resolve) => {
         attached.controller.cdp.onClose(resolve);
@@ -412,16 +586,17 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'screenshot' || cmd === 'verify') {
-    const url = pos[0];
-    if (!url) { console.error(`Usage: sliverback ${cmd} <url> [--workspace <dir>] [--out <png>]`); return 2; }
+    const url = pos[0] || wsCtx?.url;
+    if (!url) { console.error(`Usage: sliverback ${cmd} [url] [--workspace <dir>] [--out <png>]`); return 2; }
     let steps = [];
     const stepsRaw = getFlag(rest, '--steps-json', '');
     if (stepsRaw) steps = JSON.parse(stepsRaw);
+    const workspaceDir = getFlag(rest, '--workspace', wsCtx?.root || '') || undefined;
     const res = await runHeadlessAgentSession({
       url,
       engine: getFlag(rest, '--engine', 'auto'),
-      workspaceDir: getFlag(rest, '--workspace', '') || undefined,
-      screenshotOut: getFlag(rest, '--out', '') || undefined,
+      workspaceDir,
+      screenshotPath: getFlag(rest, '--out', '') || undefined,
       width: Number(getFlag(rest, '--width', '1280')),
       height: Number(getFlag(rest, '--height', '800')),
       steps,
@@ -431,9 +606,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'diff') {
-    const url = pos[0];
-    const workspaceDir = getFlag(rest, '--workspace', '.');
-    if (!url) { console.error('Usage: sliverback diff <url> --workspace <dir> [--out-dir <dir>]'); return 2; }
+    const url = pos[0] || wsCtx?.url;
+    const workspaceDir = getFlag(rest, '--workspace', wsCtx?.root || '.');
+    if (!url) { console.error('Usage: sliverback diff [url] [--workspace <dir>] [--out-dir <dir>]'); return 2; }
     const res = await runVisualDiffCheck({
       url,
       workspaceDir,
@@ -445,9 +620,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'record') {
-    const url = pos[0];
+    const url = pos[0] || wsCtx?.url;
     const outPath = getFlag(rest, '--out', 'trace.json');
-    if (!url) { console.error('Usage: sliverback record <url> --out <trace.json>'); return 2; }
+    if (!url) { console.error('Usage: sliverback record [url] --out <trace.json>'); return 2; }
     const res = await recordSiteTrace({ url, outPath, engine: getFlag(rest, '--engine', 'auto') });
     console.log(JSON.stringify(res, null, 2));
     return res.ok ? 0 : 1;
@@ -458,8 +633,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (!tracePath) { console.error('Usage: sliverback replay <trace.json> [--workspace <dir>] [--out <png>]'); return 2; }
     const res = await replaySiteTrace({
       tracePath,
-      workspaceDir: getFlag(rest, '--workspace', '') || undefined,
-      screenshotOut: getFlag(rest, '--out', '') || undefined,
+      workspaceDir: getFlag(rest, '--workspace', wsCtx?.root || '') || undefined,
+      screenshotPath: getFlag(rest, '--out', '') || undefined,
       engine: getFlag(rest, '--engine', 'auto'),
     });
     console.log(JSON.stringify(res, null, 2));
@@ -467,8 +642,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'watch') {
-    const workspaceDir = getFlag(rest, '--workspace', process.cwd());
-    const siteKey = getFlag(rest, '--site', '');
+    const workspaceDir = getFlag(rest, '--workspace', wsCtx?.root || process.cwd());
+    const siteKey = getFlag(rest, '--site', wsCtx?.siteKey || '');
     const daemonUrl = getFlag(rest, '--daemon', resolveDaemonBase());
     const watcher = await startWorkspaceWatch({ workspaceDir, siteKey, daemonUrl });
     console.log(`Watching ${workspaceDir} -> live preview on ${daemonUrl} (Ctrl+C to stop)`);
@@ -481,8 +656,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'toggle') {
-    const siteKey = pos[0];
-    if (!siteKey) { console.error('Usage: sliverback toggle <siteKey> [--on|--off]'); return 2; }
+    const siteKey = pos[0] || wsCtx?.siteKey;
+    if (!siteKey) { console.error('Usage: sliverback toggle [siteKey] [--on|--off]'); return 2; }
     const enabled = hasFlag(rest, '--on') ? true : (hasFlag(rest, '--off') ? false : undefined);
     const res = await reqJson('/v1/toggle', { method: 'POST', body: { siteKey, ...(enabled !== undefined ? { enabled } : {}) } });
     console.log(JSON.stringify(res.data, null, 2));
@@ -490,16 +665,16 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'changes') {
-    const siteKey = pos[0];
-    if (!siteKey) { console.error('Usage: sliverback changes <siteKey> [--json]'); return 2; }
+    const siteKey = pos[0] || wsCtx?.siteKey;
+    if (!siteKey) { console.error('Usage: sliverback changes [siteKey] [--json]'); return 2; }
     const res = await reqJson(`/v1/changes?siteKey=${encodeURIComponent(siteKey)}`);
     console.log(JSON.stringify(res.data, null, 2));
     return res.ok ? 0 : 1;
   }
 
   if (cmd === 'rollback') {
-    const siteKey = pos[0];
-    if (!siteKey) { console.error('Usage: sliverback rollback <siteKey> [--change <id>]'); return 2; }
+    const siteKey = pos[0] || wsCtx?.siteKey;
+    if (!siteKey) { console.error('Usage: sliverback rollback [siteKey] [--change <id>]'); return 2; }
     const res = await reqJson('/v1/changes/rollback', {
       method: 'POST',
       body: { siteKey, changeId: getFlag(rest, '--change', '') || undefined },
@@ -509,17 +684,17 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'rollback-publication') {
-    const siteKey = pos[0];
-    if (!siteKey) { console.error('Usage: sliverback rollback-publication <siteKey>'); return 2; }
+    const siteKey = pos[0] || wsCtx?.siteKey;
+    if (!siteKey) { console.error('Usage: sliverback rollback-publication [siteKey]'); return 2; }
     const res = await reqJson('/v1/sites/rollback-publication', { method: 'POST', body: { siteKey } });
     console.log(JSON.stringify(res.data, null, 2));
     return res.ok ? 0 : 1;
   }
 
   if (cmd === 'purge') {
-    const siteKey = pos[0];
+    const siteKey = pos[0] || wsCtx?.siteKey;
     if (!siteKey || !hasFlag(rest, '--yes')) {
-      console.error('Usage: sliverback purge <siteKey> --yes');
+      console.error('Usage: sliverback purge [siteKey] --yes');
       return 2;
     }
     const res = await reqJson('/v1/sites/purge', { method: 'POST', body: { siteKey } });
@@ -539,10 +714,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'handoff') {
-    const target = pos[0];
-    if (!target) { console.error('Usage: sliverback handoff <siteKey-or-url> [--agent auto] [--dir <path>]'); return 2; }
-    const parsed = /^https?:\/\/|^sliverback:\/\//i.test(target) ? parseSliverbackUrl(target) : { siteKey: target, targetUrl: '' };
-    const workspaceDir = getFlag(rest, '--dir', path.resolve(parsed.siteKey));
+    const target = pos[0] || wsCtx?.url || wsCtx?.siteKey;
+    if (!target) { console.error('Usage: sliverback handoff [siteKey-or-url] [--agent auto] [--dir <path>]'); return 2; }
+    const parsed = /^https?:\/\/|^sliverback:\/\//i.test(target) ? parseSliverbackUrl(target) : { siteKey: target, targetUrl: wsCtx?.url || '' };
+    const workspaceDir = getFlag(rest, '--dir', wsCtx?.root || path.resolve(parsed.siteKey));
     const res = await launchAgentHandoff({
       agent: getFlag(rest, '--agent', 'auto'),
       workspaceDir,

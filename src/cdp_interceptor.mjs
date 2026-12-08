@@ -5,15 +5,20 @@
  *   - `managed_session.mjs` (`sliverback open` — persistent managed Chrome/Chromium window)
  *   - `chrome_attach.mjs`   (`sliverback attach` — Path 1: attach to user's running Chrome 144+)
  *
- * Uses Node 22's built-in `WebSocket` (zero external browser-automation packages):
- *   - Intercepts response stage (`Fetch.enable`) for mounted origins
- *   - Applies live overrides + strips SRI on HTML + relaxes CSP strictly on mounted origins
- *   - Listens to Sliverback daemon SSE (`/v1/events`) and live-reloads matching tabs on `git push`
+ * Real-world hardening:
+ *   - Scopes `Fetch.enable` patterns strictly to mounted, enabled origins (so unmounted tabs in
+ *     `sliverback attach` incur ZERO request pausing or localhost overhead).
+ *   - Disables HTTP cache & bypasses Service Workers (`Network.setCacheDisabled` +
+ *     `Network.setBypassServiceWorker`) on armed tabs so immutable bundles & PWAs never serve stale JS.
+ *   - Strips both `integrity="..."` SRI attributes AND `<meta http-equiv="Content-Security-Policy">`
+ *     strictly on mounted origins.
+ *   - Listens to daemon SSE (`/v1/events`), live-reloads matching tabs on `git push`, and sends
+ *     real `POST /v1/sites/publication-loaded` acknowledgement back to the daemon.
  */
 
-import { rewriteHtmlSriForUrls } from './sliverback_daemon.mjs';
+import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 
-const STRIP_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding']);
+const STRIP_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding', 'etag', 'last-modified']);
 const CSP_HEADERS = new Set(['content-security-policy', 'content-security-policy-report-only']);
 
 function isHtmlHeader(headers = []) {
@@ -41,9 +46,13 @@ function buildFulfillHeaders(origHeaders = [], { contentType = '', relaxCsp = fa
     }
   }
   if (contentType && !hasCt) out.push({ name: 'Content-Type', value: contentType });
-  out.push({ name: 'Cache-Control', value: 'no-store' });
+  out.push({ name: 'Cache-Control', value: 'no-store, max-age=0' });
   out.push({ name: 'X-Sliverback-Override', value: '1' });
   return out;
+}
+
+function escapeFetchPattern(origin) {
+  return String(origin || '').replace(/[\\*?]/g, '\\$&');
 }
 
 /**
@@ -151,6 +160,8 @@ export async function attachSliverbackCdp({
   daemonUrl = 'http://127.0.0.1:47821',
   daemonToken = '',
   lookupOverride = null, // optional in-process `(url) => override | null`
+  listMountedOrigins = null, // optional `() => Promise<string[]> | string[]`
+  scopeToMountedOrigins = true,
   autoReload = true,
   onLog = () => {},
 } = {}) {
@@ -160,8 +171,17 @@ export async function attachSliverbackCdp({
   const isBrowserEndpoint = /\/devtools\/browser\//i.test(wsUrl);
   const attachedSessions = new Map(); // sessionId -> { targetId, url, type }
   const armPromises = new Map(); // sessionId -> Promise<void>
+  let mountedOrigins = new Set();
+  let activePatternsKey = '';
   let sseController = null;
   let stopped = false;
+
+  const stats = {
+    pausedRequests: 0,
+    overriddenResponses: 0,
+    sriStrippedResponses: 0,
+    reloads: 0,
+  };
 
   const authHeaders = () => {
     const h = {};
@@ -171,6 +191,69 @@ export async function attachSliverbackCdp({
     }
     return h;
   };
+
+  async function refreshMountedOrigins() {
+    if (!scopeToMountedOrigins) return [];
+    const next = new Set();
+    if (typeof listMountedOrigins === 'function') {
+      try {
+        for (const o of (await listMountedOrigins()) || []) {
+          if (o) next.add(new URL(o).origin);
+        }
+      } catch {}
+    } else if (!lookupOverride && daemonUrl) {
+      try {
+        const resp = await fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/override-manifest`, {
+          headers: authHeaders(),
+          signal: AbortSignal.timeout(2500),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          for (const site of data.sites || []) {
+            if (!site.enabled) continue;
+            const raw = site.origin || site.url;
+            if (raw) {
+              try { next.add(new URL(raw).origin); } catch {}
+            }
+          }
+        }
+      } catch {}
+    }
+    mountedOrigins = next;
+    return [...mountedOrigins].sort();
+  }
+
+  function currentFetchPatterns() {
+    if (!scopeToMountedOrigins || (lookupOverride && !listMountedOrigins)) {
+      return [{ urlPattern: '*', requestStage: 'Response' }];
+    }
+    if (!mountedOrigins.size) return [];
+    return [...mountedOrigins].sort().map((orig) => ({
+      urlPattern: `${escapeFetchPattern(orig)}/*`,
+      requestStage: 'Response',
+    }));
+  }
+
+  async function syncSessionFetch(sessionId) {
+    const sid = sessionId === '__root__' ? undefined : sessionId;
+    const patterns = currentFetchPatterns();
+    try {
+      if (patterns.length) {
+        await cdp.send('Fetch.enable', { patterns }, sid);
+      } else {
+        await cdp.send('Fetch.disable', {}, sid).catch(() => {});
+      }
+    } catch {}
+  }
+
+  async function syncAllSessionsFetch() {
+    await refreshMountedOrigins();
+    const patterns = currentFetchPatterns();
+    const nextKey = JSON.stringify(patterns);
+    if (nextKey === activePatternsKey) return;
+    activePatternsKey = nextKey;
+    await Promise.all([...attachedSessions.keys()].map((sid) => syncSessionFetch(sid)));
+  }
 
   async function resolveOverride(reqUrl) {
     if (typeof lookupOverride === 'function') {
@@ -197,6 +280,7 @@ export async function attachSliverbackCdp({
     const { requestId, request, responseStatusCode, responseHeaders } = params;
     const reqUrl = request?.url || '';
     const isResponseStage = typeof responseStatusCode === 'number';
+    stats.pausedRequests++;
 
     const passThrough = async () => {
       try {
@@ -231,6 +315,7 @@ export async function attachSliverbackCdp({
           responseHeaders: headers,
           body: Buffer.from(ov.body, 'utf8').toString('base64'),
         }, sessionId);
+        stats.overriddenResponses++;
         onLog({ event: 'override_applied', url: reqUrl, virtualPath: ov.virtualPath || '' });
         return;
       }
@@ -240,7 +325,7 @@ export async function attachSliverbackCdp({
         const rawHtml = bodyRes.base64Encoded
           ? Buffer.from(bodyRes.body || '', 'base64').toString('utf8')
           : String(bodyRes.body || '');
-        const cleanedHtml = rewriteHtmlSriForUrls(rawHtml, new Set(ov.stripSriUrls));
+        const cleanedHtml = rewriteHtmlForOverrides(rawHtml, new Set(ov.stripSriUrls), { stripMetaCsp: true });
         const headers = buildFulfillHeaders(responseHeaders, { relaxCsp: true });
         await cdp.send('Fetch.fulfillRequest', {
           requestId,
@@ -248,6 +333,7 @@ export async function attachSliverbackCdp({
           responseHeaders: headers,
           body: Buffer.from(cleanedHtml, 'utf8').toString('base64'),
         }, sessionId);
+        stats.sriStrippedResponses++;
         onLog({ event: 'html_sri_stripped', url: reqUrl });
         return;
       }
@@ -269,10 +355,11 @@ export async function attachSliverbackCdp({
     attachedSessions.set(key, entry);
     const promise = (async () => {
       try {
-        await cdp.send('Page.enable', {}, sessionId);
-        await cdp.send('Fetch.enable', {
-          patterns: [{ urlPattern: '*', requestStage: 'Response' }],
-        }, sessionId);
+        await cdp.send('Page.enable', {}, sessionId).catch(() => {});
+        await cdp.send('Network.enable', {}, sessionId).catch(() => {});
+        await cdp.send('Network.setCacheDisabled', { cacheDisabled: true }, sessionId).catch(() => {});
+        await cdp.send('Network.setBypassServiceWorker', { bypass: true }, sessionId).catch(() => {});
+        await syncSessionFetch(key);
         await cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => {});
       } catch {
         attachedSessions.delete(key);
@@ -303,6 +390,9 @@ export async function attachSliverbackCdp({
     }
   });
 
+  await refreshMountedOrigins();
+  activePatternsKey = JSON.stringify(currentFetchPatterns());
+
   if (isBrowserEndpoint) {
     await cdp.send('Target.setDiscoverTargets', { discover: true });
     await cdp.send('Target.setAutoAttach', {
@@ -323,21 +413,35 @@ export async function attachSliverbackCdp({
     await armSession(undefined, { type: 'page' });
   }
 
-  async function reloadTabs({ siteKey = '', origin = '' } = {}) {
+  async function reloadTabs({ siteKey = '', origin = '', publicationId = '', rev = '' } = {}) {
     let reloaded = 0;
     for (const [sid, info] of attachedSessions.entries()) {
       if (info.type !== 'page') continue;
       if (origin && info.url && !info.url.startsWith(origin)) continue;
+      if (!origin && mountedOrigins.size && info.url && !['about:blank', ''].includes(info.url)) {
+        try {
+          if (!mountedOrigins.has(new URL(info.url).origin)) continue;
+        } catch {}
+      }
       try {
         await cdp.send('Page.reload', { ignoreCache: true }, sid === '__root__' ? undefined : sid);
         reloaded++;
       } catch {}
     }
+    stats.reloads += reloaded;
+    if (daemonUrl && siteKey && reloaded > 0) {
+      void fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/sites/publication-loaded`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ siteKey, publicationId, rev, reloaded }),
+        signal: AbortSignal.timeout(1500),
+      }).catch(() => {});
+    }
     onLog({ event: 'tabs_reloaded', siteKey, reloaded });
     return reloaded;
   }
 
-  // Subscribe to daemon SSE stream for instant hot-reload on `git push`
+  // Subscribe to daemon SSE stream for instant hot-reload & dynamic origin re-scoping on `git push`
   if (autoReload && daemonUrl) {
     sseController = new AbortController();
     void (async () => {
@@ -354,7 +458,6 @@ export async function attachSliverbackCdp({
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
           let buf = '';
-          let eventName = 'message';
           while (!stopped) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -363,16 +466,23 @@ export async function attachSliverbackCdp({
             while ((idx = buf.indexOf('\n\n')) >= 0) {
               const block = buf.slice(0, idx);
               buf = buf.slice(idx + 2);
+              let eventName = 'message';
               let dataStr = '';
-              eventName = 'message';
               for (const line of block.split('\n')) {
                 if (line.startsWith('event:')) eventName = line.slice(6).trim();
                 else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
               }
+              let parsed = {};
+              try { parsed = JSON.parse(dataStr); } catch {}
+              if (['site_captured', 'site_toggled', 'site_purged', 'push_published', 'preview_updated', 'preview_cleared'].includes(eventName)) {
+                await syncAllSessionsFetch();
+              }
               if (['push_published', 'preview_updated', 'preview_cleared', 'site_toggled'].includes(eventName)) {
-                let parsed = {};
-                try { parsed = JSON.parse(dataStr); } catch {}
-                await reloadTabs({ siteKey: parsed.siteKey || '' });
+                await reloadTabs({
+                  siteKey: parsed.siteKey || '',
+                  publicationId: parsed.publicationId || '',
+                  rev: parsed.rev || '',
+                });
               }
             }
           }
@@ -387,9 +497,13 @@ export async function attachSliverbackCdp({
   return {
     cdp,
     wsUrl,
+    stats,
     get attachedCount() { return attachedSessions.size; },
+    get mountedOrigins() { return [...mountedOrigins]; },
     listTargets: () => [...attachedSessions.entries()].map(([sessionId, info]) => ({ sessionId, ...info })),
+    syncMountedOrigins: syncAllSessionsFetch,
     async openTab(url) {
+      await syncAllSessionsFetch();
       if (isBrowserEndpoint) {
         const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
         const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });

@@ -5,23 +5,24 @@
 Clone a live site with `git clone sliverback://...`, recover readable source code and byte-accurate Source Maps with [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic), edit locally in Claude Code, Codex, Cursor, or your editor, and `git push origin main` to apply verified live overrides directly in your browser.
 
 ```bash
-# 1. Start the local companion daemon (point at SourceMedic for full semantic recovery)
-SOURCEMEDIC_URL=http://127.0.0.1:47822 sliverback start
-
-# 2. Mount & clone any live website as a Git repository
-sliverback clone https://example.com ./example-site --heal
+# 1. Clone any live website as a Git repo (auto-starts daemon; set SOURCEMEDIC_URL for full recovery)
+sliverback clone https://example.com ./example-site
 cd example-site
 
-# 3. Open the live site in a managed browser window (hot-reloads on git push)
-sliverback open https://example.com
+# 2. Open the live site in a managed Chromium or Firefox window (auto-detects site from cwd)
+sliverback open                     # or: sliverback open --engine firefox
 
-# 4. Edit locally (manually or with Claude Code / Codex / Cursor), then push live
+# 3. Edit locally (manually or with Claude Code / Codex / Cursor), verify, then push live
+sliverback verify
+sliverback diff --out-dir ./diff
 git add -A && git commit -m "Improve layout and add keyboard shortcuts"
-git push origin main
+git push origin main                # browser reloads automatically and acknowledges!
 
-# 5. Roll back anytime
-sliverback rollback-publication example.com
+# 4. Roll back anytime
+sliverback rollback-publication
 ```
+
+> **Using with coding agents?** See [`docs/AGENTS_GUIDE.md`](docs/AGENTS_GUIDE.md) and drop [`skills/sliverback/SKILL.md`](skills/sliverback/SKILL.md) into your agent's skills directory. For detailed trade-offs across Chrome, Firefox, attach, and proxy modes, see [`docs/DELIVERY_MODES.md`](docs/DELIVERY_MODES.md).
 
 ---
 
@@ -40,7 +41,7 @@ Choose the delivery mode that fits your browser and workflow:
 
 | Mode | Command / Extension | Daily Browser? | DevTools Works? | No Debug Banner? | No Local CA? |
 | --- | --- | --- | --- | --- | --- |
-| **Managed Browser** *(default)* | `sliverback open <url>` | Persistent `~/.sliverback/profiles/` | Yes | Yes | Yes |
+| **Managed Browser** *(default)* | `sliverback open [--engine chromium\|firefox]` | Persistent `~/.sliverback/profiles/` | Yes | Yes | Yes |
 | **Attach to Running Chrome 144+** | `sliverback attach` | Yes (your logged-in Chrome) | Yes | Native consent prompt | Yes |
 | **Firefox Extension** | `extensions/firefox` (`filterResponseData`) | Yes | Yes | Yes | Yes |
 | **Chrome MV3 (`debugger` mode)** | `extensions/chrome` | Yes | Detaches on conflict | Shows Chrome debug bar | Yes |

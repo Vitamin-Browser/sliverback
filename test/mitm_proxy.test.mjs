@@ -73,14 +73,19 @@ test('scoped local HTTPS MITM proxy enforces host allowlist, signs leaf certs, r
   const upLeaf = issueHostCertificate('127.0.0.1', upCa);
   const upstream = https.createServer({ key: upLeaf.key, cert: upLeaf.cert }, (req, res) => {
     if (req.url === '/') {
+      assert.equal(req.headers['if-none-match'], undefined, 'proxy stripped If-None-Match to prevent 304');
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': "script-src 'self'",
       });
-      res.end('<html><script src="/app.js" integrity="sha384-abc123"></script></html>');
+      res.end('<html><head><meta http-equiv="Content-Security-Policy" content="default-src \'self\'"></head><script src="/app.js" integrity="sha384-abc123"></script></html>');
     } else if (req.url === '/app.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end('console.log("upstream");');
+    } else if (req.url === '/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.write('event: ping\ndata: ok\n\n');
+      setTimeout(() => res.end('event: done\ndata: bye\n\n'), 60);
     } else {
       res.writeHead(404);
       res.end();
@@ -138,7 +143,7 @@ test('scoped local HTTPS MITM proxy enforces host allowlist, signs leaf certs, r
   assert.equal(jsRes.headers['x-sliverback-override'], '1');
   assert.equal(jsRes.body, 'console.log("mitm-overridden");');
 
-  // 4. Allowlisted HTTPS HTML request passes through with SRI stripped & CSP relaxed
+  // 4. Allowlisted HTTPS HTML request passes through with SRI & <meta CSP> stripped & CSP header relaxed
   const htmlRes = await httpsViaConnectProxy({
     proxyPort: info.port,
     targetHost: '127.0.0.1',
@@ -148,5 +153,17 @@ test('scoped local HTTPS MITM proxy enforces host allowlist, signs leaf certs, r
   });
   assert.equal(htmlRes.statusCode, 200);
   assert.ok(!htmlRes.body.includes('integrity='), 'SRI stripped on HTML for modified script');
+  assert.ok(!htmlRes.body.includes('http-equiv="Content-Security-Policy"'), '<meta CSP> stripped on mounted origin');
   assert.equal(htmlRes.headers['content-security-policy'], undefined, 'CSP relaxed on mounted origin');
+
+  // 5. Streaming SSE endpoint pipes through HTTPS MITM without buffering/hanging
+  const sseRes = await httpsViaConnectProxy({
+    proxyPort: info.port,
+    targetHost: '127.0.0.1',
+    targetPort: upPort,
+    requestPath: '/events',
+    caCert,
+  });
+  assert.equal(sseRes.statusCode, 200);
+  assert.ok(sseRes.body.includes('event: ping') && sseRes.body.includes('event: done'), 'SSE streamed through MITM cleanly');
 });

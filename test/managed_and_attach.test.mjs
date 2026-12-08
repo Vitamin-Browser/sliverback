@@ -139,4 +139,28 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     await new Promise((r) => setTimeout(r, 150));
   }
   assert.equal(attachedText, 'from-sliverback-live', 'Path 1 attached Chrome executed overridden JS');
+
+  // Prove origin scoping: opening an UNMOUNTED origin does NOT pause any Fetch requests!
+  const otherSite = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body>unmounted-site</body></html>');
+  });
+  await new Promise((resolve) => otherSite.listen(0, '127.0.0.1', resolve));
+  t.after(() => { otherSite.closeAllConnections?.(); otherSite.close(); });
+  const pausedBefore = attached.controller.stats.pausedRequests;
+  const otherTab = await attached.controller.openTab(`http://127.0.0.1:${otherSite.address().port}/`);
+  let otherBody = '';
+  for (let i = 0; i < 20; i++) {
+    try {
+      const ev = await attached.controller.cdp.send('Runtime.evaluate', {
+        expression: 'document.body?.textContent || ""',
+        returnByValue: true,
+      }, otherTab.sessionId);
+      otherBody = ev?.result?.value || '';
+      if (otherBody.includes('unmounted-site')) break;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(otherBody.includes('unmounted-site'));
+  assert.equal(attached.controller.stats.pausedRequests, pausedBefore, 'unmounted origin must incur ZERO CDP Fetch pauses');
 });

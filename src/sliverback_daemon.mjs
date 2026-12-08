@@ -46,10 +46,15 @@ import { runHeadlessAgentSession } from './browser_driver.mjs';
 const DEFAULT_MAX_BODY_BYTES = Number(process.env.SLIVERBACK_MAX_BODY_BYTES || 16 * 1024 * 1024);
 const VALID_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
-export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set()) {
-  if (!html || !modifiedUrls.size) return html;
+export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true } = {}) {
+  if (!html) return html;
+  let out = String(html);
+  if (stripMetaCsp) {
+    out = out.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
+  }
+  if (!modifiedUrls || !modifiedUrls.size) return out;
   const targets = [...modifiedUrls].filter(Boolean);
-  return String(html).replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
+  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const urlMatch = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
     if (!urlMatch) return full;
     const ref = urlMatch[2];
@@ -66,6 +71,8 @@ export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set()) {
     return `<${tag}${cleaned}>`;
   });
 }
+
+export const rewriteHtmlForOverrides = rewriteHtmlSriForUrls;
 
 function makeHttpError(statusCode, code, message) {
   const err = new Error(message || code);
@@ -183,8 +190,39 @@ export function createSliverbackDaemon({
   const sseClients = new Set();
   const ephemeralPreviews = new Map(); // `${ownerDir}::${siteKey}` -> { files, updatedAt, urlMap }
   const healJobs = new Map(); // jobId -> job state
+  const pendingPubAcks = new Map(); // ackKey -> Set<resolve>
   let boundPort = port;
   let server = null;
+
+  function waitForPublicationAck(siteKey, publicationId, timeoutMs = 1500) {
+    if (sseClients.size === 0) return Promise.resolve(false);
+    const ackKey = publicationId ? `${siteKey}:${publicationId}` : siteKey;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = pendingPubAcks.get(ackKey);
+        if (set) {
+          set.delete(done);
+          if (set.size === 0) pendingPubAcks.delete(ackKey);
+        }
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      if (!pendingPubAcks.has(ackKey)) pendingPubAcks.set(ackKey, new Set());
+      pendingPubAcks.get(ackKey).add(done);
+    });
+  }
+
+  function resolvePublicationAck(siteKey, publicationId) {
+    for (const key of [publicationId ? `${siteKey}:${publicationId}` : null, siteKey].filter(Boolean)) {
+      const set = pendingPubAcks.get(key);
+      if (!set) continue;
+      for (const fn of [...set]) fn(true);
+    }
+  }
 
   function resolveOwnerDir(req, { create = false } = {}) {
     const profileId = String(req?.headers?.['x-sliverback-profile'] || req?.headers?.['x-vitamin-profile'] || '').trim();
@@ -697,24 +735,37 @@ export function createSliverbackDaemon({
         }
         const change = recordChange(ownerDir, siteKey, {
           kind: 'git_push',
-          summary: String(body.message || 'Published Git revision'),
-          baseRevision: body.prevPublicationId || null,
+          summary: String(body.commitMessage || body.message || 'Published Git revision'),
+          baseRevision: body.prevPublicationId || body.prevRev || null,
           resultingRevision: body.publicationId || body.rev || null,
           requestId,
         });
+        const ackPromise = waitForPublicationAck(siteKey, body.publicationId || '', 1500);
         broadcastSse('push_published', {
           siteKey,
+          rev: body.rev || null,
           publicationId: body.publicationId || null,
           overrideCount: Number(body.overrideCount || 0),
           overrideUrls: body.overrideUrls || [],
-          message: body.message || '',
+          message: body.commitMessage || body.message || '',
         });
-        sendJson(res, 200, { ok: true, siteKey, acknowledged: sseClients.size > 0, clients: sseClients.size, change }, { requestId, origin });
+        const browserLoaded = await ackPromise;
+        sendJson(res, 200, {
+          ok: true,
+          siteKey,
+          acknowledged: browserLoaded,
+          browser_loaded: browserLoaded,
+          clients: sseClients.size,
+          change,
+        }, { requestId, origin });
         return;
       }
 
       if (u.pathname === '/v1/sites/publication-loaded' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (body?.siteKey) {
+          resolvePublicationAck(String(body.siteKey), body.publicationId ? String(body.publicationId) : '');
+        }
         broadcastSse('publication_loaded', body);
         sendJson(res, 200, { ok: true }, { requestId, origin });
         return;

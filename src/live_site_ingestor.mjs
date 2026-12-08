@@ -30,18 +30,21 @@ export async function ingestLiveUrl(targetUrl, {
   const html = collected.page?.html || '';
   const send = customFetch || globalThis.fetch;
 
-  const htmlAssets = html ? getHtmlAssets(html, finalUrl) : { inlineScripts: [], stylesheets: [] };
+  const htmlAssets = html ? getHtmlAssets(html) : { baseHref: null, styles: [], scripts: [] };
+  const docBase = htmlAssets.baseHref ? new URL(htmlAssets.baseHref, finalUrl).href : finalUrl;
   const stylesheets = [];
   const rawAssets = Object.create(null);
 
-  for (const sheet of htmlAssets.stylesheets || []) {
-    if (!sheet.href) continue;
+  for (const href of htmlAssets.styles || []) {
+    if (!href) continue;
+    let absUrl = '';
+    try { absUrl = new URL(href, docBase).href; } catch { continue; }
     try {
-      const resp = await send(sheet.href, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+      const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
       if (!resp.ok) continue;
       const css = await resp.text();
-      stylesheets.push({ url: sheet.href, code: css });
-      rawAssets[sheet.href] = css;
+      stylesheets.push({ url: absUrl, code: css });
+      rawAssets[absUrl] = css;
     } catch { /* ignore unreachable stylesheet */ }
   }
 

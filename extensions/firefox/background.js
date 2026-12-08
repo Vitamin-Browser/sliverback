@@ -60,8 +60,10 @@ async function daemonFetch(urlPath, init = {}, timeoutMs = API_TIMEOUT_MS) {
 }
 
 function stripSriAttributes(html, modifiedUrls = []) {
-  if (!html || !modifiedUrls.length) return html;
-  return String(html).replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
+  if (!html) return html;
+  let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
+  if (!modifiedUrls.length) return out;
+  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
     if (!m) return full;
     const ref = m[2];
@@ -117,7 +119,7 @@ async function refreshStatus() {
   }
 }
 
-async function reloadMatchingTabs(siteKey = '') {
+async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
   const targetOrigins = new Set();
   for (const s of mountedSites) {
     if (siteKey && s.siteKey !== siteKey) continue;
@@ -126,14 +128,23 @@ async function reloadMatchingTabs(siteKey = '') {
     }
   }
   const tabs = await browser.tabs.query({});
+  let reloaded = 0;
   for (const tab of tabs) {
     if (!tab.id || !tab.url) continue;
     try {
       const orig = new URL(tab.url).origin;
       if (!targetOrigins.size || targetOrigins.has(orig)) {
         await browser.tabs.reload(tab.id, { bypassCache: true });
+        reloaded++;
       }
     } catch {}
+  }
+  if (siteKey && reloaded > 0) {
+    void daemonFetch('/v1/sites/publication-loaded', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ siteKey, publicationId, rev, reloaded }),
+    }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
 }
 
@@ -151,7 +162,7 @@ function connectSse() {
     let payload = {};
     try { payload = JSON.parse(ev.data || '{}'); } catch {}
     await refreshStatus();
-    if (!killSwitch) await reloadMatchingTabs(payload.siteKey || '');
+    if (!killSwitch) await reloadMatchingTabs(payload.siteKey || '', payload.publicationId || '', payload.rev || '');
   };
   es.addEventListener('push_published', onUpdate);
   es.addEventListener('preview_updated', onUpdate);

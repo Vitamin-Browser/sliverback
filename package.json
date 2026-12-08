@@ -27,6 +27,7 @@
     "./browser": "./src/browser_driver.mjs",
     "./observation": "./src/browser_observation_collector.mjs",
     "./session": "./src/managed_session.mjs",
+    "./firefox-bidi": "./src/firefox_bidi_interceptor.mjs",
     "./attach": "./src/chrome_attach.mjs",
     "./proxy": "./src/scoped_mitm_proxy.mjs",
     "./handoff": "./src/agent_handoff.mjs",
@@ -43,6 +44,8 @@
     "extensions/firefox/",
     "extensions/chrome/",
     "extensions/build.mjs",
+    "docs/",
+    "skills/",
     "README.md",
     "LICENSE"
   ],

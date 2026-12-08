@@ -58,8 +58,10 @@ function buildScopedPacScript(hostnames = [], port = DEFAULT_PROXY_PORT) {
 }
 
 function stripSriAttributes(html, modifiedUrls = []) {
-  if (!html || !modifiedUrls.length) return html;
-  return String(html).replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
+  if (!html) return html;
+  let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
+  if (!modifiedUrls.length) return out;
+  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
     if (!m) return full;
     const ref = m[2];
@@ -241,7 +243,7 @@ async function refreshStatus() {
   }
 }
 
-async function reloadMatchingTabs(siteKey = '') {
+async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
   const origins = new Set();
   for (const s of mountedSites) {
     if (siteKey && s.siteKey !== siteKey) continue;
@@ -249,12 +251,21 @@ async function reloadMatchingTabs(siteKey = '') {
     if (o) origins.add(o);
   }
   const tabs = await chrome.tabs.query({});
+  let reloaded = 0;
   for (const tab of tabs) {
     if (!tab.id || !tab.url) continue;
     const o = originOf(tab.url);
     if (!origins.size || origins.has(o)) {
-      chrome.tabs.reload(tab.id, { bypassCache: true }).catch(() => {});
+      await chrome.tabs.reload(tab.id, { bypassCache: true }).catch(() => {});
+      reloaded++;
     }
+  }
+  if (siteKey && reloaded > 0) {
+    void daemonFetch('/v1/sites/publication-loaded', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ siteKey, publicationId, rev, reloaded }),
+    }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
 }
 
@@ -288,7 +299,7 @@ function startSseLoop() {
             let parsed = {};
             try { parsed = JSON.parse(dataStr); } catch {}
             await refreshStatus();
-            if (!killSwitch) await reloadMatchingTabs(parsed.siteKey || '');
+            if (!killSwitch) await reloadMatchingTabs(parsed.siteKey || '', parsed.publicationId || '', parsed.rev || '');
           } else if (['site_captured', 'site_healed'].includes(evName)) {
             await refreshStatus();
           }

@@ -583,6 +583,19 @@ export async function captureSiteSnapshot(
           }
         } catch {}
 
+        // Stylesheets captured by live ingestor (or referenced from root HTML)
+        const claimedStylePaths = new Set();
+        for (const st of site.stylesheets || []) {
+          if (!st?.url || typeof st.code !== 'string') continue;
+          try {
+            if (assetMap[st.url]) continue;
+            const vp = assetVirtualPath(new URL(st.url), new URL(parsed.targetUrl), 'styles', claimedStylePaths);
+            files[vp] = st.code;
+            assetMap[st.url] = vp;
+            rawByUrl[st.url] = st.code;
+          } catch {}
+        }
+
         // Native source maps (0 LLM cost!)
         for (const nf of site.native_files || []) {
           const vp = String(nf.virtualPath || '').replace(/^\/+/, '').replace(/\.\./g, '_');
