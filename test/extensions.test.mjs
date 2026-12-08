@@ -836,7 +836,7 @@ test('manifests carry the permissions/min-version the code relies on and version
   assert.ok(ffManifest.permissions.includes('alarms'), 'firefox: SSE watchdog');
   assert.ok(parseFloat(ffManifest.browser_specific_settings.gecko.strict_min_version) >= 127, 'MV3 host permissions are granted at install from Firefox 127');
   assert.equal(chromeManifest.version, ffManifest.version);
-  assert.equal(chromeManifest.version, pkg.version);
+  assert.equal(chromeManifest.version, pkg.version.replace(/[-+].*$/, ''), 'manifests carry the numeric core of the package version (prereleases ride in version_name)');
 });
 
 test('build does not rewrite committed icons', () => {

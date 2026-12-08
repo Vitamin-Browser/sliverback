@@ -32,7 +32,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run build:extensions
-      - run: npm test
+      - run: node --test --test-concurrency=1 --test-timeout=300000 test/*.test.mjs
       - run: npm run check:pack
 
   publish:
