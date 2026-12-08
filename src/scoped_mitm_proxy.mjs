@@ -206,8 +206,12 @@ export function createScopedMitmProxy({
         if (resp.ok) {
           const data = await resp.json();
           for (const site of data.sites || []) {
-            if (!site.enabled || !site.url) continue;
-            try { hosts.add(new URL(site.url).hostname.toLowerCase()); } catch {}
+            if (!site.enabled) continue;
+            const urls = [site.url, ...(site.assetOrigins || []), ...(site.overrideUrls || [])];
+            for (const u of urls) {
+              if (!u) continue;
+              try { hosts.add(new URL(u).hostname.toLowerCase()); } catch {}
+            }
           }
         }
       } catch {}

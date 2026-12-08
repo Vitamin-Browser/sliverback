@@ -7,13 +7,15 @@
  */
 
 import { collectFromUrl, findBrowserBinary } from '@vitamin-browser/sourcemedic/app';
-import { getHtmlAssets } from './html_assets.mjs';
+import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 
 export async function ingestLiveUrl(targetUrl, {
   timeoutMs = 20000,
   waitAfterLoadMs = 600,
   maxAssets = 120,
   browser = 'auto',
+  includeHosts = [],
+  includeSubdomains = true,
   fetch: customFetch,
 } = {}) {
   const t0 = Date.now();
@@ -39,6 +41,7 @@ export async function ingestLiveUrl(targetUrl, {
     if (!href) continue;
     let absUrl = '';
     try { absUrl = new URL(href, docBase).href; } catch { continue; }
+    if (!isAllowedAssetOrigin(absUrl, finalUrl, { includeHosts, includeSubdomains })) continue;
     try {
       const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
       if (!resp.ok) continue;
@@ -51,10 +54,14 @@ export async function ingestLiveUrl(targetUrl, {
   const modules = [];
   const scripts = [];
   const nativeFiles = [];
+  const seenScriptUrls = new Set();
   for (const asset of collected.assets || []) {
     const code = String(asset.code || '');
     if (!code.trim()) continue;
-    if (asset.url) rawAssets[asset.url] = code;
+    if (asset.url) {
+      rawAssets[asset.url] = code;
+      seenScriptUrls.add(asset.url);
+    }
     scripts.push({
       url: asset.url || '',
       path: asset.path,
@@ -72,6 +79,39 @@ export async function ingestLiveUrl(targetUrl, {
         isVendor: false,
       });
     }
+  }
+
+  // Also capture allowed cross-origin CDN subdomain / --include-hosts scripts that collectFromUrl skipped
+  const candidateCrossOriginUrls = new Set();
+  for (const sc of htmlAssets.scripts || []) {
+    if (!sc.src) continue;
+    try { candidateCrossOriginUrls.add(new URL(sc.src, docBase).href); } catch {}
+  }
+  for (const sk of collected.skipped || []) {
+    if (sk?.url) candidateCrossOriginUrls.add(sk.url);
+  }
+  for (const absUrl of candidateCrossOriginUrls) {
+    if (seenScriptUrls.has(absUrl)) continue;
+    if (!isAllowedAssetOrigin(absUrl, finalUrl, { includeHosts, includeSubdomains })) continue;
+    try {
+      const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+      if (!resp.ok) continue;
+      const code = await resp.text();
+      if (!code.trim()) continue;
+      seenScriptUrls.add(absUrl);
+      rawAssets[absUrl] = code;
+      const uObj = new URL(absUrl);
+      const cleanName = uObj.pathname.replace(/^\/+/, '') || 'cdn_script.js';
+      scripts.push({ url: absUrl, path: cleanName, inline: false, raw_code: code, sourcemap: null });
+      modules.push({
+        id: `${uObj.host}/${cleanName}`,
+        virtualPath: `src/${cleanName}`,
+        url: absUrl,
+        code,
+        sourcemap: null,
+        isVendor: false,
+      });
+    } catch { /* ignore unreachable CDN script */ }
   }
 
   let title = '';

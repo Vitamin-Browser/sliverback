@@ -32,6 +32,7 @@
     "./proxy": "./src/scoped_mitm_proxy.mjs",
     "./certs": "./src/x509_certs.mjs",
     "./patch": "./src/patch_share.mjs",
+    "./setup": "./src/setup_onboarding.mjs",
     "./handoff": "./src/agent_handoff.mjs",
     "./watcher": "./src/workspace_watcher.mjs",
     "./git-remote": "./bin/git-remote-sliverback"
@@ -45,6 +46,7 @@
     "src/",
     "extensions/firefox/",
     "extensions/chrome/",
+    "extensions/PRIVACY.md",
     "extensions/build.mjs",
     "docs/",
     "skills/",

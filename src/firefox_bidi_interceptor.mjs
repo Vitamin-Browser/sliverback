@@ -103,7 +103,7 @@ export async function attachSliverbackFirefoxBidi({
 
   let sseController = null;
   let stopped = false;
-  const stats = { overriddenResponses: 0, sriStrippedResponses: 0, reloads: 0 };
+  const stats = { overriddenResponses: 0, sriStrippedResponses: 0, reloads: 0, cssHotSwaps: 0 };
 
   const authHeaders = () => {
     const h = {};
@@ -229,6 +229,72 @@ export async function attachSliverbackFirefoxBidi({
     }
   });
 
+  async function hotSwapCss({ siteKey = '', changedUrls = [], publicationId = '', rev = '' } = {}) {
+    if (!activeContext || !Array.isArray(changedUrls) || !changedUrls.length) {
+      return await reload({ siteKey, publicationId, rev });
+    }
+    try {
+      const expr = `(async () => {
+        const targets = ${JSON.stringify(changedUrls)};
+        const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].filter((el) => {
+          try {
+            const lu = new URL(el.href, location.href);
+            return targets.some((t) => {
+              try { const tu = new URL(t, location.href); return tu.origin + tu.pathname === lu.origin + lu.pathname; }
+              catch { return el.href.split('?')[0] === String(t).split('?')[0]; }
+            });
+          } catch { return false; }
+        });
+        if (!links.length) return 0;
+        const stamp = String(Date.now());
+        let swapped = 0;
+        await Promise.all(links.map((oldLink) => new Promise((resolve) => {
+          const next = oldLink.cloneNode(false);
+          next.removeAttribute('integrity');
+          try {
+            const u = new URL(oldLink.href, location.href);
+            u.searchParams.set('_sb_hmr', stamp);
+            next.href = u.href;
+          } catch { next.href = oldLink.href + '?_sb_hmr=' + stamp; }
+          let done = false;
+          const finish = (ok) => {
+            if (done) return;
+            done = true;
+            clearTimeout(tm);
+            if (ok) { oldLink.remove(); swapped++; } else next.remove();
+            resolve();
+          };
+          const tm = setTimeout(() => finish(true), 3000);
+          next.addEventListener('load', () => finish(true), { once: true });
+          next.addEventListener('error', () => finish(false), { once: true });
+          oldLink.parentNode?.insertBefore(next, oldLink.nextSibling);
+        })));
+        return swapped;
+      })()`;
+      const res = await bidi.send('script.evaluate', {
+        expression: expr,
+        target: { context: activeContext },
+        awaitPromise: true,
+        resultOwnership: 'none',
+      });
+      const swapped = Number(res?.result?.value || 0);
+      if (swapped === 0) return await reload({ siteKey, publicationId, rev });
+      stats.cssHotSwaps++;
+      if (daemonUrl && siteKey) {
+        void fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/sites/publication-loaded`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({ siteKey, publicationId, rev, hmrCss: true, swapped }),
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
+      onLog({ event: 'css_hot_swapped', siteKey, swapped });
+      return 1;
+    } catch {
+      return await reload({ siteKey, publicationId, rev });
+    }
+  }
+
   async function reload({ siteKey = '', publicationId = '', rev = '' } = {}) {
     if (!activeContext) return 0;
     try {
@@ -284,7 +350,24 @@ export async function attachSliverbackFirefoxBidi({
                 if (line.startsWith('event:')) eventName = line.slice(6).trim();
                 else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
               }
-              if (['push_published', 'preview_updated', 'preview_cleared', 'site_toggled'].includes(eventName)) {
+              if (['push_published', 'preview_updated'].includes(eventName)) {
+                let parsed = {};
+                try { parsed = JSON.parse(dataStr); } catch {}
+                if (parsed.cssOnly && Array.isArray(parsed.changedUrls) && parsed.changedUrls.length) {
+                  await hotSwapCss({
+                    siteKey: parsed.siteKey || '',
+                    changedUrls: parsed.changedUrls,
+                    publicationId: parsed.publicationId || '',
+                    rev: parsed.rev || '',
+                  });
+                } else {
+                  await reload({
+                    siteKey: parsed.siteKey || '',
+                    publicationId: parsed.publicationId || '',
+                    rev: parsed.rev || '',
+                  });
+                }
+              } else if (['preview_cleared', 'site_toggled'].includes(eventName)) {
                 let parsed = {};
                 try { parsed = JSON.parse(dataStr); } catch {}
                 await reload({
@@ -321,6 +404,7 @@ export async function attachSliverbackFirefoxBidi({
       return res?.result?.value;
     },
     reload,
+    hotSwapCss,
     async close() {
       stopped = true;
       try { sseController?.abort(); } catch {}

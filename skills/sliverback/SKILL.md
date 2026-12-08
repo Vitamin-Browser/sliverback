@@ -43,7 +43,8 @@ git add -A && git commit -m "Describe the change" && git push origin main
 
 | Command | Purpose |
 | --- | --- |
-| `sliverback status --json` | Daemon state, mounted sites, override counts, current workspace |
+| `sliverback setup [--install-skill]` | Verify PATH, SourceMedic backend, browsers, and install `SKILL.md` for coding agents |
+| `sliverback status --json` | Daemon state, mounted sites, asset origins, override counts, drift warnings, current workspace |
 | `sliverback heal` | Run `@vitamin-browser/sourcemedic` recovery on the current site (requires `SOURCEMEDIC_URL`) |
 | `sliverback open [--engine chromium\|firefox]` | Open live site in a managed persistent browser window with auto-reload |
 | `sliverback attach` | Attach to the user's running Chrome 144+ (`chrome://inspect/#remote-debugging`) |
@@ -51,6 +52,7 @@ git add -A && git commit -m "Describe the change" && git push origin main
 | `sliverback screenshot --out ./shot.png` | Render current workspace edits over the live site to PNG |
 | `sliverback diff --out-dir ./diff` | Capture before/after PNGs + pixel diff against upstream |
 | `sliverback changes --json` | List recorded pushes and rollbacks |
+| `sliverback clone <url> [--include-hosts h1,h2]` | Clone a site plus explicit third-party CDN asset hosts (sibling subdomains are auto-included) |
 | `sliverback clone --from-browser [dir]` | Clone an already-logged-in, auth-gated, or dynamically loaded tab straight from open Chrome |
 | `sliverback capture-live --merge` | Capture lazy SPA route chunks loaded in your open browser and merge them into the current site |
 | `sliverback logs [--follow] [--json]` | Inspect live browser console errors, uncaught exceptions, and SSR hydration warnings |

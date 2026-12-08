@@ -214,9 +214,12 @@ async function syncTabAttachment(tab) {
   } else {
     current.origin = orig;
   }
-  const pattern = `${orig.replace(/[\\*?]/g, '\\$&')}/*`;
+  const patterns = [...enabledOrigins].map((o) => ({
+    urlPattern: `${o.replace(/[\\*?]/g, '\\$&')}/*`,
+    requestStage: 'Response',
+  }));
   await chrome.debugger.sendCommand(target, 'Fetch.enable', {
-    patterns: [{ urlPattern: pattern, requestStage: 'Response' }],
+    patterns: patterns.length ? patterns : [{ urlPattern: `${orig.replace(/[\\*?]/g, '\\$&')}/*`, requestStage: 'Response' }],
   }).catch(async () => {
     attachedTabs.delete(tab.id);
     await chrome.debugger.detach(target).catch(() => {});
@@ -244,8 +247,9 @@ async function refreshStatus() {
     mountedSites = Array.isArray(data.sites) ? data.sites : [];
     const nextOrigins = new Set();
     for (const s of mountedSites) {
-      if (s.enabled && s.url) {
-        const o = originOf(s.url);
+      if (!s.enabled) continue;
+      for (const raw of [s.url, ...(s.assetOrigins || []), ...(s.overrideUrls || [])]) {
+        const o = originOf(raw);
         if (o) nextOrigins.add(o);
       }
     }
@@ -257,7 +261,41 @@ async function refreshStatus() {
   }
 }
 
-async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
+async function hotSwapCssInTab(tabId, changedUrls) {
+  if (!chrome.scripting?.executeScript) return 0;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [changedUrls || []],
+      func: (targets) => {
+        const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].filter((el) => {
+          try {
+            const lu = new URL(el.href, location.href);
+            return targets.some((t) => {
+              try { const tu = new URL(t, location.href); return tu.origin + tu.pathname === lu.origin + lu.pathname; }
+              catch { return el.href.split('?')[0] === String(t).split('?')[0]; }
+            });
+          } catch { return false; }
+        });
+        const stamp = String(Date.now());
+        for (const oldLink of links) {
+          const next = oldLink.cloneNode(false);
+          next.removeAttribute('integrity');
+          try { const u = new URL(oldLink.href, location.href); u.searchParams.set('_sb_hmr', stamp); next.href = u.href; }
+          catch { next.href = oldLink.href + '?_sb_hmr=' + stamp; }
+          next.addEventListener('load', () => oldLink.remove(), { once: true });
+          oldLink.parentNode?.insertBefore(next, oldLink.nextSibling);
+        }
+        return links.length;
+      },
+    });
+    return Number(results?.[0]?.result || 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '', { cssOnly = false, changedUrls = [] } = {}) {
   const origins = new Set();
   for (const s of mountedSites) {
     if (siteKey && s.siteKey !== siteKey) continue;
@@ -266,10 +304,19 @@ async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
   }
   const tabs = await chrome.tabs.query({});
   let reloaded = 0;
+  let hmrSwapped = 0;
   for (const tab of tabs) {
     if (!tab.id || !tab.url) continue;
     const o = originOf(tab.url);
     if (!origins.size || origins.has(o)) {
+      if (cssOnly && changedUrls.length) {
+        const swapped = await hotSwapCssInTab(tab.id, changedUrls);
+        if (swapped > 0) {
+          hmrSwapped++;
+          reloaded++;
+          continue;
+        }
+      }
       await chrome.tabs.reload(tab.id, { bypassCache: true }).catch(() => {});
       reloaded++;
     }
@@ -278,7 +325,7 @@ async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
     void daemonFetch('/v1/sites/publication-loaded', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ siteKey, publicationId, rev, reloaded }),
+      body: JSON.stringify({ siteKey, publicationId, rev, reloaded, hmrCss: hmrSwapped > 0 }),
     }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
 }
@@ -313,8 +360,13 @@ function startSseLoop() {
             let parsed = {};
             try { parsed = JSON.parse(dataStr); } catch {}
             await refreshStatus();
-            if (!killSwitch) await reloadMatchingTabs(parsed.siteKey || '', parsed.publicationId || '', parsed.rev || '');
-          } else if (['site_captured', 'site_healed'].includes(evName)) {
+            if (!killSwitch) {
+              await reloadMatchingTabs(parsed.siteKey || '', parsed.publicationId || '', parsed.rev || '', {
+                cssOnly: Boolean(parsed.cssOnly),
+                changedUrls: Array.isArray(parsed.changedUrls) ? parsed.changedUrls : [],
+              });
+            }
+          } else if (['site_captured', 'site_healed', 'site_drift_detected'].includes(evName)) {
             await refreshStatus();
           }
         }

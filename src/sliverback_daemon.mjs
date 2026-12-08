@@ -39,6 +39,7 @@ import {
   listChanges,
   recordChange,
 } from './change_history.mjs';
+import { extractOriginsFromAssetMap } from './html_assets.mjs';
 import { healMountedSite, resolveSourceMedicConfig } from './sourcemedic_bridge.mjs';
 import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
 import { runHeadlessAgentSession } from './browser_driver.mjs';
@@ -247,6 +248,7 @@ export function createSliverbackDaemon({
   const healJobs = new Map(); // jobId -> job state
   const pendingPubAcks = new Map(); // ackKey -> Set<resolve>
   const telemetryBySite = new Map(); // siteKey -> Array<logEntry> (bounded ring buffer, max 200)
+  const driftBySite = new Map(); // siteKey -> { detected, oldUrl, newUrl, count, detectedAt, hint }
   let boundPort = port;
   let server = null;
 
@@ -342,16 +344,22 @@ export function createSliverbackDaemon({
             .map(([u]) => u);
         }
       } catch {}
+      const assetOrigins = extractOriginsFromAssetMap(hist.asset_map || {}, [hist.url || '', ...overrideUrls]);
+      const siteLogs = telemetryBySite.get(ent.name) || [];
+      const errorCount = siteLogs.filter((e) => e.level === 'error' || e.kind === 'hydration_mismatch').length;
       out.push({
         siteKey: ent.name,
         url: hist.url || '',
         origin: hist.origin || '',
+        assetOrigins,
         enabled: hist.enabled !== false,
         latestUpstream: hist.latest_upstream || null,
         latestPush: hist.latest_push || null,
         activePublication: hist.active_publication || null,
         overrideCount: overrideUrls.length,
         overrideUrls,
+        drift: driftBySite.get(ent.name) || null,
+        errorCount,
         cloneUrl: `sliverback://${String(hist.url || `https://${ent.name}/`).replace('://', '/')}`,
         privacy: hist.privacy || { allowModelPageData: false },
       });
@@ -373,12 +381,16 @@ export function createSliverbackDaemon({
       const pubPaths = resolvePublicationPaths(siteDir, hist);
       const manifestPath = pubPaths?.manifest;
 
-      const addOriginUrl = (u) => {
+      const addOriginUrl = (u, extraOrigin = '') => {
         try {
           const orig = new URL(u).origin;
           if (!modifiedOrigins.has(orig)) modifiedOrigins.set(orig, new Set());
           modifiedOrigins.get(orig).add(u);
         } catch {}
+        if (extraOrigin) {
+          if (!modifiedOrigins.has(extraOrigin)) modifiedOrigins.set(extraOrigin, new Set());
+          modifiedOrigins.get(extraOrigin).add(u);
+        }
       };
 
       const addInlinePatch = (originStr, index, body) => {
@@ -444,7 +456,7 @@ export function createSliverbackDaemon({
               mode: entry.mode || 'override',
               isPreview: false,
             });
-            addOriginUrl(assetUrl);
+            addOriginUrl(assetUrl, siteOrigin);
           }
         }
       } catch {}
@@ -463,7 +475,7 @@ export function createSliverbackDaemon({
             mode: 'ephemeral_preview',
             isPreview: true,
           });
-          addOriginUrl(assetUrl);
+          addOriginUrl(assetUrl, siteOrigin);
         }
       }
 
@@ -639,8 +651,11 @@ export function createSliverbackDaemon({
           siteKey: s.siteKey,
           url: s.url,
           origin: s.origin,
+          assetOrigins: s.assetOrigins || [],
           enabled: s.enabled,
           overrideUrls: s.overrideUrls,
+          drift: s.drift || null,
+          errorCount: s.errorCount || 0,
           hasPreview: ephemeralPreviews.has(`${ownerDir}::${s.siteKey}`),
         }));
         sendJson(res, 200, { ok: true, sites: manifest }, { requestId, origin });
@@ -667,6 +682,22 @@ export function createSliverbackDaemon({
             relaxCsp: true,
           }, { requestId, origin });
           return;
+        }
+        if (match.hashFallback && match.siteKey) {
+          const prev = driftBySite.get(match.siteKey);
+          const nextDrift = {
+            detected: true,
+            oldUrl: match.matchedFromUrl || match.url,
+            newUrl: targetUrl,
+            count: (prev?.count || 0) + 1,
+            detectedAt: prev?.detectedAt || new Date().toISOString(),
+            lastSeenAt: new Date().toISOString(),
+            hint: 'Upstream redeployed with new asset hashes. Run `git fetch origin && git rebase origin/upstream` (or `git pull --rebase`) to sync fresh source.',
+          };
+          driftBySite.set(match.siteKey, nextDrift);
+          if (!prev || prev.newUrl !== targetUrl) {
+            broadcastSse('site_drift_detected', { siteKey: match.siteKey, drift: nextDrift });
+          }
         }
         sendJson(res, 200, {
           ok: true,
@@ -763,12 +794,18 @@ export function createSliverbackDaemon({
           }
         }
 
+        const includeHosts = Array.isArray(body.includeHosts)
+          ? body.includeHosts.map((h) => String(h || '').trim()).filter(Boolean)
+          : String(body.includeHosts || '').split(',').map((h) => h.trim()).filter(Boolean);
         const snap = await captureSiteSnapshot(parsed.targetUrl, {
           storeDir: ownerDir,
           useChrome: body.useChrome === true,
           privilegedSnapshot: mergedPrivSnap,
           manifestsByPath: body.manifestsByPath || {},
+          includeHosts,
+          includeSubdomains: body.includeSubdomains !== false,
         });
+        driftBySite.delete(parsed.siteKey);
         const cloneUrl = `sliverback://${parsed.targetUrl.replace('://', '/')}`;
         let healResult = null;
         if (body.heal && activeSourceMedicUrl) {
@@ -953,6 +990,8 @@ export function createSliverbackDaemon({
           publicationId: body.publicationId || null,
           overrideCount: Number(body.overrideCount || 0),
           overrideUrls: body.overrideUrls || [],
+          changedUrls: Array.isArray(body.changedUrls) ? body.changedUrls : (body.overrideUrls || []),
+          cssOnly: Boolean(body.cssOnly),
           message: body.commitMessage || body.message || '',
         });
         const browserLoaded = await ackPromise;
@@ -1011,6 +1050,8 @@ export function createSliverbackDaemon({
         }
         const siteDir = getSiteDir(siteKey, ownerDir);
         ephemeralPreviews.delete(`${ownerDir}::${siteKey}`);
+        driftBySite.delete(siteKey);
+        telemetryBySite.delete(siteKey);
         if (fs.existsSync(siteDir)) fs.rmSync(siteDir, { recursive: true, force: true });
         broadcastSse('site_purged', { siteKey });
         sendJson(res, 200, { ok: true, siteKey, purged: true }, { requestId, origin });
@@ -1109,7 +1150,17 @@ export function createSliverbackDaemon({
           };
         }
         ephemeralPreviews.set(`${ownerDir}::${siteKey}`, { overrides, updatedAt: Date.now() });
-        broadcastSse('preview_updated', { siteKey, overrideUrls: Object.keys(overrides) });
+        const previewUrls = Object.keys(overrides);
+        const previewCssOnly = previewUrls.length > 0 && previewUrls.every((u) => {
+          const o = overrides[u];
+          return /^text\/css\b/i.test(o.contentType || '') || /\.css(?:$|[?#])/i.test(o.virtualPath || u);
+        });
+        broadcastSse('preview_updated', {
+          siteKey,
+          overrideUrls: previewUrls,
+          changedUrls: previewUrls,
+          cssOnly: previewCssOnly,
+        });
         sendJson(res, 200, { ok: true, siteKey, overrideCount: Object.keys(overrides).length }, { requestId, origin });
         return;
       }

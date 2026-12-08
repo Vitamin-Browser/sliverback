@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getHtmlAssets } from './html_assets.mjs';
+import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 import { ingestLiveUrl } from './live_site_ingestor.mjs';
 import { threeWayAstMerge } from './ast_three_way_merge.mjs';
 import { deterministicPreName } from './deterministic_prenamer.mjs';
@@ -322,7 +322,7 @@ function assetVirtualPath(url, base, prefix, claimedPaths) {
   return result;
 }
 
-async function fastHttpSnapshot(targetUrl) {
+async function fastHttpSnapshot(targetUrl, { includeHosts = [], includeSubdomains = true } = {}) {
   const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(15000) });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${targetUrl}`);
   const html = await resp.text();
@@ -343,6 +343,9 @@ async function fastHttpSnapshot(targetUrl) {
     const url = new URL(ref, base);
     url.hash = '';
     if (!['http:', 'https:'].includes(url.protocol)) return [url.href, null];
+    if (!isAllowedAssetOrigin(url.href, documentUrl.href, { includeHosts, includeSubdomains })) {
+      return [url.href, null];
+    }
     if (!resources.has(url.href)) {
       resources.set(url.href, fetch(url, { signal: AbortSignal.timeout(10000) }).then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -428,6 +431,8 @@ export async function captureSiteSnapshot(
     waitMs = 500,
     manifestsByPath = null,
     privilegedSnapshot = null,
+    includeHosts = [],
+    includeSubdomains = true,
   } = {}
 ) {
   const parsed = parseSliverbackUrl(rawUrl, { storeDir });
@@ -582,6 +587,8 @@ export async function captureSiteSnapshot(
         waitMs,
         exploreLazy,
         screenshotOut: shotPath,
+        includeHosts,
+        includeSubdomains,
       });
       if (site && site.ok) {
         captureMethod = 'chrome_cdp';
@@ -673,7 +680,7 @@ export async function captureSiteSnapshot(
   }
 
   if (Object.keys(files).length === 0) {
-    const snap = await fastHttpSnapshot(parsed.targetUrl);
+    const snap = await fastHttpSnapshot(parsed.targetUrl, { includeHosts, includeSubdomains });
     files['index.html'] = snap.html;
     rawByUrl[parsed.targetUrl] = snap.html;
     Object.assign(assetMap, snap.assetMap);
@@ -1327,9 +1334,21 @@ export async function materializeAndPublishPush(
     });
     if (!activated) return { ok: false, error: 'workspace_changed' };
 
+    const changedEntries = Object.entries(urlOverrides).filter(([, o]) => o && o.changed !== false);
+    const changedUrls = changedEntries.map(([u]) => u);
+    const cssOnly = changedEntries.length > 0 && changedEntries.every(([u, o]) => {
+      const ct = String(o.content_type || o.contentType || '');
+      const vp = String(o.virtual_path || o.virtualPath || u);
+      return /^text\/css\b/i.test(ct) || /\.css(?:$|[?#])/i.test(vp);
+    });
+
     const notification = await notifyPublication({
       siteKey, rev: pushRev, publicationId, prevRev: history.latest_live_push || currentUpstreamRev,
       prevLivePush: history.latest_live_push || null, commitMessage, mode: intRes.mode,
+      overrideCount: Object.keys(urlOverrides).length,
+      overrideUrls: changedUrls,
+      changedUrls,
+      cssOnly,
     }, { storeDir, daemonUrl, daemonToken });
 
     return {
@@ -1340,6 +1359,8 @@ export async function materializeAndPublishPush(
       publication_id: publicationId,
       ...notification,
       mode: intRes.mode,
+      css_only: cssOnly,
+      changed_urls: changedUrls,
       rebased: Boolean(rebasedFromRev),
       rebasedFromRev,
       upstreamRev: currentUpstreamRev,

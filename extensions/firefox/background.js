@@ -122,8 +122,10 @@ async function refreshStatus() {
     mountedSites = Array.isArray(data.sites) ? data.sites : [];
     const nextOrigins = new Set();
     for (const s of mountedSites) {
-      if (s.enabled && s.url) {
-        try { nextOrigins.add(new URL(s.url).origin); } catch {}
+      if (!s.enabled) continue;
+      for (const raw of [s.url, ...(s.assetOrigins || []), ...(s.overrideUrls || [])]) {
+        if (!raw) continue;
+        try { nextOrigins.add(new URL(raw).origin); } catch {}
       }
     }
     enabledOrigins = nextOrigins;
@@ -133,7 +135,40 @@ async function refreshStatus() {
   }
 }
 
-async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
+async function hotSwapCssInTab(tabId, changedUrls) {
+  if (!browser.tabs?.executeScript && !browser.scripting?.executeScript) return 0;
+  const code = `(() => {
+    const targets = ${JSON.stringify(changedUrls || [])};
+    const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].filter((el) => {
+      try {
+        const lu = new URL(el.href, location.href);
+        return targets.some((t) => {
+          try { const tu = new URL(t, location.href); return tu.origin + tu.pathname === lu.origin + lu.pathname; }
+          catch { return el.href.split('?')[0] === String(t).split('?')[0]; }
+        });
+      } catch { return false; }
+    });
+    const stamp = String(Date.now());
+    for (const oldLink of links) {
+      const next = oldLink.cloneNode(false);
+      next.removeAttribute('integrity');
+      try { const u = new URL(oldLink.href, location.href); u.searchParams.set('_sb_hmr', stamp); next.href = u.href; }
+      catch { next.href = oldLink.href + '?_sb_hmr=' + stamp; }
+      next.addEventListener('load', () => oldLink.remove(), { once: true });
+      oldLink.parentNode?.insertBefore(next, oldLink.nextSibling);
+    }
+    return links.length;
+  })()`;
+  try {
+    if (browser.tabs?.executeScript) {
+      const [count] = await browser.tabs.executeScript(tabId, { code });
+      return Number(count || 0);
+    }
+  } catch {}
+  return 0;
+}
+
+async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '', { cssOnly = false, changedUrls = [] } = {}) {
   const targetOrigins = new Set();
   for (const s of mountedSites) {
     if (siteKey && s.siteKey !== siteKey) continue;
@@ -143,11 +178,20 @@ async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
   }
   const tabs = await browser.tabs.query({});
   let reloaded = 0;
+  let hmrSwapped = 0;
   for (const tab of tabs) {
     if (!tab.id || !tab.url) continue;
     try {
       const orig = new URL(tab.url).origin;
       if (!targetOrigins.size || targetOrigins.has(orig)) {
+        if (cssOnly && changedUrls.length) {
+          const swapped = await hotSwapCssInTab(tab.id, changedUrls);
+          if (swapped > 0) {
+            hmrSwapped++;
+            reloaded++;
+            continue;
+          }
+        }
         await browser.tabs.reload(tab.id, { bypassCache: true });
         reloaded++;
       }
@@ -157,7 +201,7 @@ async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '') {
     void daemonFetch('/v1/sites/publication-loaded', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ siteKey, publicationId, rev, reloaded }),
+      body: JSON.stringify({ siteKey, publicationId, rev, reloaded, hmrCss: hmrSwapped > 0 }),
     }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
 }
@@ -176,7 +220,12 @@ function connectSse() {
     let payload = {};
     try { payload = JSON.parse(ev.data || '{}'); } catch {}
     await refreshStatus();
-    if (!killSwitch) await reloadMatchingTabs(payload.siteKey || '', payload.publicationId || '', payload.rev || '');
+    if (!killSwitch) {
+      await reloadMatchingTabs(payload.siteKey || '', payload.publicationId || '', payload.rev || '', {
+        cssOnly: Boolean(payload.cssOnly),
+        changedUrls: Array.isArray(payload.changedUrls) ? payload.changedUrls : [],
+      });
+    }
   };
   es.addEventListener('push_published', onUpdate);
   es.addEventListener('preview_updated', onUpdate);

@@ -1,5 +1,148 @@
 import { parse as parseHtml } from 'parse5';
 
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+  'com.au', 'net.au', 'org.au',
+  'co.jp', 'ne.jp', 'or.jp',
+  'com.br', 'net.br', 'org.br',
+  'co.nz', 'co.in', 'com.sg', 'com.hk', 'com.mx', 'co.kr', 'com.tw',
+]);
+
+const KNOWN_TRACKER_DOMAINS = [
+  'google-analytics.com',
+  'googletagmanager.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'facebook.net',
+  'hotjar.com',
+  'segment.com',
+  'mixpanel.com',
+  'amplitude.com',
+  'sentry.io',
+  'sentry-cdn.com',
+  'clarity.ms',
+  'plausible.io',
+  'intercom.io',
+  'hubspot.com',
+  'hs-scripts.com',
+  'hs-analytics.net',
+  'datadoghq-browser-agent.com',
+  'newrelic.com',
+  'nr-data.net',
+  'fullstory.com',
+  'tiktok.com',
+  'ads-twitter.com',
+];
+
+function isIpOrLocalhost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h || h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return true;
+  if (h.includes(':')) return true; // IPv6
+  return false;
+}
+
+export function getRegistrableDomain(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!h || isIpOrLocalhost(h)) return '';
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length < 2) return '';
+  const lastTwo = parts.slice(-2).join('.');
+  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function isKnownTrackerHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return KNOWN_TRACKER_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
+}
+
+export function normalizeHostPattern(raw) {
+  let s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      return u.port ? u.host.toLowerCase() : u.hostname.toLowerCase();
+    } catch {}
+  }
+  s = s.replace(/\/.*$/, '');
+  return s;
+}
+
+export function matchesHostPattern(urlObj, rawPattern) {
+  const pat = normalizeHostPattern(rawPattern);
+  if (!pat) return false;
+  const hostname = urlObj.hostname.toLowerCase();
+  const hostPort = urlObj.host.toLowerCase();
+  if (pat === '*') return true;
+  if (pat.startsWith('*.')) {
+    const suffix = pat.slice(2);
+    return hostname === suffix || hostname.endsWith(`.${suffix}`);
+  }
+  if (pat.includes(':')) {
+    return hostPort === pat;
+  }
+  return hostname === pat;
+}
+
+/**
+ * Determine whether an asset URL (JS/CSS) should be captured & mounted alongside `pageUrl`.
+ *
+ * Allows:
+ *   1. Exact same origin (`asset.origin === page.origin`)
+ *   2. Explicit `--include-hosts` entries (supports exact host, `host:port`, `*.cdn.example.com`, or full origin)
+ *   3. Same-site sibling subdomains (e.g. `app.example.com` <-> `cdn.example.com`) when `includeSubdomains` is true,
+ *      excluding common third-party analytics/ad tracker domains.
+ */
+export function isAllowedAssetOrigin(assetUrl, pageUrl, { includeHosts = [], includeSubdomains = true } = {}) {
+  let asset;
+  let page;
+  try {
+    asset = new URL(assetUrl, pageUrl);
+    page = new URL(pageUrl);
+  } catch {
+    return false;
+  }
+  if (!['http:', 'https:'].includes(asset.protocol)) return false;
+  if (asset.origin === page.origin) return true;
+
+  const list = Array.isArray(includeHosts) ? includeHosts : String(includeHosts || '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (const pat of list) {
+    if (matchesHostPattern(asset, pat)) return true;
+  }
+
+  if (includeSubdomains && !isKnownTrackerHost(asset.hostname)) {
+    const pageSite = getRegistrableDomain(page.hostname);
+    const assetSite = getRegistrableDomain(asset.hostname);
+    if (pageSite && assetSite && pageSite === assetSite) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Collect unique `origin` strings (`scheme://host[:port]`) referenced by an asset map + extra URLs.
+ */
+export function extractOriginsFromAssetMap(assetMap = {}, extraUrls = []) {
+  const origins = new Set();
+  const add = (u) => {
+    if (!u || typeof u !== 'string') return;
+    try {
+      const parsed = new URL(u);
+      if (['http:', 'https:'].includes(parsed.protocol)) origins.add(parsed.origin);
+    } catch {}
+  };
+  if (assetMap && typeof assetMap === 'object') {
+    for (const key of Object.keys(assetMap)) add(key);
+  }
+  for (const u of extraUrls || []) add(u);
+  return [...origins].sort();
+}
+
 export function getHtmlAssets(html) {
   const found = { baseHref: null, styles: [], scripts: [] };
   let inlineOrdinal = 0;

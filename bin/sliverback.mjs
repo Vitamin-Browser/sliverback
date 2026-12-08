@@ -37,6 +37,7 @@ import { attachToRunningChrome, discoverRunningChromeEndpoints } from '../src/ch
 import { createScopedMitmProxy, ensureLocalCa, getCaTrustInstructions } from '../src/scoped_mitm_proxy.mjs';
 import { startWorkspaceWatch } from '../src/workspace_watcher.mjs';
 import { exportSliverbackPatch, importSliverbackPatch } from '../src/patch_share.mjs';
+import { runSliverbackSetup } from '../src/setup_onboarding.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -116,7 +117,7 @@ function positionalArgs(args) {
     '--profile', '--ws-url', '--user-data-dir', '--out', '--out-dir', '--workspace',
     '--width', '--height', '--steps-json', '--agent', '--task', '--dir', '--site',
     '--daemon', '--allow', '--ca-dir', '--mode', '--cluster-mode', '--change',
-    '--url-filter', '--limit', '--range',
+    '--url-filter', '--limit', '--range', '--include-hosts', '--skill-dir',
   ]);
   const out = [];
   for (let i = 0; i < args.length; i++) {
@@ -261,10 +262,10 @@ Daemon lifecycle:
   sliverback status [--json]
 
 Capture, clone & heal (auto-starts daemon if needed):
-  sliverback mount <url> [--heal] [--chrome] [--sourcemedic-url <url>]
-  sliverback clone <url> [dir] [--heal] [--chrome]
-  sliverback clone --from-browser [dir] [--url-filter <str>] [--port <n>] [--ws-url <ws://...>] [--heal]
-  sliverback capture-live [--merge] [--url-filter <str>] [--port <n>] [--ws-url <ws://...>] [--heal]
+  sliverback mount <url> [--heal] [--chrome] [--include-hosts h1,h2] [--sourcemedic-url <url>]
+  sliverback clone <url> [dir] [--heal] [--chrome] [--include-hosts h1,h2]
+  sliverback clone --from-browser [dir] [--url-filter <str>] [--include-hosts h1,h2] [--port <n>] [--ws-url <ws://...>] [--heal]
+  sliverback capture-live [--merge] [--url-filter <str>] [--include-hosts h1,h2] [--port <n>] [--ws-url <ws://...>] [--heal]
   sliverback heal [siteKey] [--sourcemedic-url <url>] [--mode auto|recovered|normalized]
 
 Browser delivery modes:
@@ -291,6 +292,7 @@ Site lifecycle & coding-agent handoff:
   sliverback purge [siteKey] --yes
   sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
   sliverback agents [--json]
+  sliverback setup [--install-skill] [--skill-dir <dir>] [--sourcemedic-url <url>] [--json]
   sliverback doctor [--json]
   sliverback extensions [paths|build]
 `);
@@ -367,7 +369,15 @@ export async function main(argv = process.argv.slice(2)) {
     if (wsCtx) console.log(`Current workspace: ${wsCtx.siteKey} (${wsCtx.url}) in ${wsCtx.root}`);
     console.log(`SourceMedic: ${d.sourcemedic?.configured ? d.sourcemedic.baseUrl : 'not configured (using built-in normalizer; set SOURCEMEDIC_URL to enable)'}`);
     for (const s of d.sites || []) {
-      console.log(`  - ${s.siteKey} [${s.enabled ? 'active' : 'paused'}] (${s.overrideCount} overrides) -> ${s.cloneUrl}`);
+      const extras = [];
+      if (s.assetOrigins?.length > 1) extras.push(`${s.assetOrigins.length} origins`);
+      if (s.errorCount > 0) extras.push(`${s.errorCount} err`);
+      if (s.drift?.detected) extras.push('REDEPLOYED');
+      const extraStr = extras.length ? ` [${extras.join(', ')}]` : '';
+      console.log(`  - ${s.siteKey} [${s.enabled ? 'active' : 'paused'}] (${s.overrideCount} overrides)${extraStr} -> ${s.cloneUrl}`);
+      if (s.drift?.detected) {
+        console.log(`    ! Drift detected (${s.drift.oldUrl} -> ${s.drift.newUrl}): ${s.drift.hint}`);
+      }
     }
     return 0;
   }
@@ -378,6 +388,7 @@ export async function main(argv = process.argv.slice(2)) {
     const smUrl = getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || '');
     const smKey = getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || '');
     const { daemonUrl } = await ensureDaemonRunning({ autoStart: !noAutoStart, sourcemedicUrl: smUrl, sourcemedicApiKey: smKey });
+    const includeHosts = getFlag(rest, '--include-hosts', '').split(',').map((s) => s.trim()).filter(Boolean);
     const res = await reqJson('/v1/capture', {
       method: 'POST',
       daemonUrl,
@@ -385,6 +396,7 @@ export async function main(argv = process.argv.slice(2)) {
         url,
         useChrome: hasFlag(rest, '--chrome'),
         heal: hasFlag(rest, '--heal'),
+        includeHosts,
         sourcemedicUrl: smUrl,
         sourcemedicApiKey: smKey,
       },
@@ -406,9 +418,11 @@ export async function main(argv = process.argv.slice(2)) {
       daemonToken,
       autoReload: false,
     });
+    const includeHosts = getFlag(rest, '--include-hosts', '').split(',').map((s) => s.trim()).filter(Boolean);
     try {
       const snap = await attached.controller.captureActivePage({
         urlFilter: getFlag(rest, '--url-filter', ''),
+        includeHosts,
       });
       const capRes = await reqJson('/v1/capture', {
         method: 'POST',
@@ -416,6 +430,7 @@ export async function main(argv = process.argv.slice(2)) {
         body: {
           url: snap.url,
           privilegedSnapshot: snap,
+          includeHosts,
           mergeDynamic: hasFlag(rest, '--merge'),
           heal: hasFlag(rest, '--heal'),
           sourcemedicUrl: smUrl,
@@ -448,14 +463,19 @@ export async function main(argv = process.argv.slice(2)) {
         daemonToken,
         autoReload: false,
       });
+      const includeHosts = getFlag(rest, '--include-hosts', '').split(',').map((s) => s.trim()).filter(Boolean);
       try {
-        const snap = await attached.controller.captureActivePage({ urlFilter: getFlag(rest, '--url-filter', '') });
+        const snap = await attached.controller.captureActivePage({
+          urlFilter: getFlag(rest, '--url-filter', ''),
+          includeHosts,
+        });
         const capRes = await reqJson('/v1/capture', {
           method: 'POST',
           daemonUrl: ensured.daemonUrl,
           body: {
             url: snap.url,
             privilegedSnapshot: snap,
+            includeHosts,
             heal: hasFlag(rest, '--heal'),
             sourcemedicUrl: smUrl,
             sourcemedicApiKey: smKey,
@@ -475,6 +495,7 @@ export async function main(argv = process.argv.slice(2)) {
       targetUrl = parsed.targetUrl;
       siteKey = parsed.siteKey;
       targetDir = pos[1] || siteKey;
+      const includeHosts = getFlag(rest, '--include-hosts', '').split(',').map((s) => s.trim()).filter(Boolean);
       const daemonRes = await reqJson('/v1/capture', {
         method: 'POST',
         daemonUrl: ensured.daemonUrl,
@@ -482,6 +503,7 @@ export async function main(argv = process.argv.slice(2)) {
           url: targetUrl,
           useChrome: hasFlag(rest, '--chrome'),
           heal: hasFlag(rest, '--heal'),
+          includeHosts,
           sourcemedicUrl: smUrl,
           sourcemedicApiKey: smKey,
         },
@@ -878,6 +900,34 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  if (cmd === 'setup') {
+    const report = await runSliverbackSetup({
+      installSkill: hasFlag(rest, '--install-skill'),
+      skillDir: getFlag(rest, '--skill-dir', ''),
+      sourcemedicUrl: getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || ''),
+      sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || ''),
+    });
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log('Sliverback Setup Check:');
+      console.log(`  git-remote-sliverback: ${report.gitHelper.ok ? `OK (${report.gitHelper.path})` : 'NOT ON PATH'}`);
+      console.log(`  SourceMedic backend:   ${report.sourcemedic.configured ? (report.sourcemedic.healthy ? `OK (${report.sourcemedic.baseUrl})` : `UNREACHABLE (${report.sourcemedic.detail})`) : 'not configured (built-in AST normalizer active)'}`);
+      console.log(`  Chromium:              ${report.browsers.chromium || 'not found'}`);
+      console.log(`  Firefox:               ${report.browsers.firefox || 'not found'}`);
+      console.log(`  Detected agents:       ${report.agents.length ? report.agents.map((a) => a.id).join(', ') : 'none'}`);
+      if (report.installedSkills.length) {
+        console.log('  Installed SKILL.md:');
+        for (const s of report.installedSkills) console.log(`    - [${s.agent}] ${s.path}`);
+      }
+      if (report.recommendations.length) {
+        console.log('\nNext steps:');
+        for (const rec of report.recommendations) console.log(`  • ${rec}`);
+      }
+    }
+    return report.ok ? 0 : 1;
+  }
+
   if (cmd === 'doctor') {
     const report = await runSliverbackDoctor();
     console.log(JSON.stringify(report, null, 2));
@@ -912,9 +962,12 @@ export async function main(argv = process.argv.slice(2)) {
     const info = {
       firefox: path.join(PKG_ROOT, 'extensions', 'firefox'),
       chrome: path.join(PKG_ROOT, 'extensions', 'chrome'),
+      privacyPolicy: path.join(PKG_ROOT, 'extensions', 'PRIVACY.md'),
       chromeNativeHostInstaller: path.join(PKG_ROOT, 'extensions', 'chrome', 'native-host', 'install_native_host.py'),
       distFirefox: path.join(PKG_ROOT, 'extensions', 'dist', 'firefox'),
       distChrome: path.join(PKG_ROOT, 'extensions', 'dist', 'chrome'),
+      firefoxXpi: path.join(PKG_ROOT, 'extensions', 'dist', 'sliverback-firefox.xpi'),
+      chromeZip: path.join(PKG_ROOT, 'extensions', 'dist', 'sliverback-chrome.zip'),
     };
     console.log(JSON.stringify(info, null, 2));
     return 0;
