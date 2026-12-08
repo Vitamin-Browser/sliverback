@@ -42,7 +42,7 @@ async function runGit(args, { cwd, env }) {
   return await execFileAsync('git', args, { cwd, env, timeout: 30_000 });
 }
 
-async function waitForCondition(fn, { timeoutMs = 12_000, intervalMs = 120 } = {}) {
+async function waitForCondition(fn, { timeoutMs = 25_000, intervalMs = 120 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastVal;
   while (Date.now() < deadline) {

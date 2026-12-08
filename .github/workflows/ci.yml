@@ -47,7 +47,9 @@ jobs:
       - name: Build extensions
         run: npm run build:extensions
       - name: Tests
-        run: npm test
+        # Hosted runners have 2 vCPUs; running the browser-heavy files one at a time avoids
+        # launch-timeout flakes (npm test locally uses --test-concurrency=3).
+        run: node --test --test-concurrency=1 --test-timeout=300000 test/*.test.mjs
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
