@@ -120,6 +120,15 @@ test('launchBrowser rejects unknown engines and missing executables with a code'
 });
 
 for (const engine of ENGINES) {
+  test(`[${engine}] a startup budget that is too small times out (coded) and leaks nothing`, async (t) => {
+    const tmp = usePrivateTmp(t);
+    await assert.rejects(
+      WITH_SESSION[engine](async () => assert.fail('must not run'), { timeoutMs: 1 }),
+      (err) => /start_timeout|session_closed/.test(String(err.code)) && /timeout|closed/.test(err.message)
+    );
+    assert.ok(await waitFor(() => fs.readdirSync(tmp).length === 0, { timeoutMs: 10000 }), `temp profile leaked: ${fs.readdirSync(tmp)}`);
+  });
+
   test(`[${engine}] with*Session: launch, navigate, evaluate, screenshot, errors; profile removed afterwards`, async (t) => {
     const tmp = usePrivateTmp(t);
     const site = await startServer((req, res) => {

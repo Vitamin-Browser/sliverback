@@ -216,15 +216,22 @@ export function noBrowserFoundError(bins) {
   );
 }
 
+const FIREFOX_ENGINE_ALIASES = new Set(['firefox', 'gecko', 'ff', 'mozilla']);
+// Chromium-family browsers are all driven over CDP (discoverBrowserBinaries also finds Edge).
+const CHROMIUM_ENGINE_ALIASES = new Set([
+  'chromium', 'chrome', 'google-chrome', 'google-chrome-stable', 'chromium-browser', 'edge', 'msedge', 'brave',
+]);
+
 /**
- * Canonical engine name: `firefox`/`gecko`/`ff` -> 'firefox', `chromium`/`chrome` -> 'chromium', empty -> `fallback`;
+ * Canonical engine name: `firefox`/`gecko`/`ff` -> 'firefox', `chromium`/`chrome` (and Chromium-family aliases such
+ * as `google-chrome`, `edge`) -> 'chromium', empty -> `fallback`;
  * anything else is returned lower-cased (so callers can handle their own values such as 'auto' or 'both').
  */
 export function normalizeEngineName(engine, fallback = 'auto') {
   const norm = String(engine ?? '').trim().toLowerCase();
   if (!norm) return fallback;
-  if (norm === 'firefox' || norm === 'gecko' || norm === 'ff') return 'firefox';
-  if (norm === 'chromium' || norm === 'chrome') return 'chromium';
+  if (FIREFOX_ENGINE_ALIASES.has(norm)) return 'firefox';
+  if (CHROMIUM_ENGINE_ALIASES.has(norm)) return 'chromium';
   return norm;
 }
 
@@ -317,7 +324,9 @@ async function terminateBrowserProcess(rec, { graceful = null, gracefulMs = 1500
     await waitForChildExit(child, 3000);
   }
   if (rec.temporaryProfile) {
-    try { fs.rmSync(rec.profileDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 60 }); } catch {}
+    // A SIGKILLed browser's helper processes (zygote / GPU / utility) can keep writing into the profile for a
+    // moment (seconds on a loaded machine): retry ENOTEMPTY for a few seconds instead of leaking the directory.
+    try { fs.rmSync(rec.profileDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }); } catch {}
   }
   liveBrowserProcs.delete(rec);
 }
@@ -731,8 +740,8 @@ export async function launchBrowser({
     if (!bin) throw browserNotFoundError(eng, bins);
   }
 
-  const deadline = Date.now() + Math.max(1000, Number(startupTimeoutMs) || 15000);
-  const remaining = () => Math.max(250, deadline - Date.now());
+  const deadline = Date.now() + (Number(startupTimeoutMs) > 0 ? Number(startupTimeoutMs) : 15000);
+  const remaining = () => Math.max(1, deadline - Date.now());
   const temporaryProfile = !profileDir;
   const dir = temporaryProfile
     ? fs.mkdtempSync(path.join(os.tmpdir(), isFirefox ? 'sliverback-bidi-ff-' : 'sliverback-cdp-chrome-'))
@@ -871,11 +880,12 @@ export async function launchBrowser({
 // ----------------------------------------------------------------------------
 
 function sessionTimeouts({ timeoutMs, commandTimeoutMs, navigationTimeoutMs }) {
-  const startupTimeoutMs = Math.max(5000, Number(timeoutMs) || 25000);
+  // The startup budget is honoured as given (a 1ms budget really times out); commands default to <= 30s.
+  const startupTimeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 25000;
   const startupDeadline = Date.now() + startupTimeoutMs;
   return {
     startupTimeoutMs,
-    remainingStartupMs: () => Math.max(250, startupDeadline - Date.now()),
+    remainingStartupMs: () => Math.max(1, startupDeadline - Date.now()),
     commandTimeoutMs: commandTimeoutMs ?? Math.max(5000, Math.min(startupTimeoutMs, 30000)),
     navTimeoutMs: Math.max(1000, Number(navigationTimeoutMs) || DEFAULT_NAVIGATION_TIMEOUT_MS),
   };

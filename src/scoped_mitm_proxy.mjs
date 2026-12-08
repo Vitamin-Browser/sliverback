@@ -28,6 +28,9 @@ import { corsReflectHeaders, decodeHtmlBody, normalizeHtmlCharsetDeclarations, w
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
 import { generateHostLeafCert, generateRootCa, validateCaPair } from './x509_certs.mjs';
+import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
+
+const SliverbackExtCore = globalThis.SliverbackExtCore;
 
 const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-csrf-token|x-xsrf-token)$/i;
 const HOP_BY_HOP_HEADERS = new Set([
@@ -44,19 +47,12 @@ export function redactSensitiveHeaders(headers = {}) {
   return out;
 }
 
-export function buildScopedWhitelistPacScript(whitelistedHosts = [], proxyPort = 18777) {
-  const safeHosts = [...new Set(whitelistedHosts.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean))];
-  const checks = safeHosts.map((h) => `shExpMatch(host, ${JSON.stringify(h)})`).join(' || ');
-  const cond = checks || 'false';
-  return [
-    'function FindProxyForURL(url, host) {',
-    '  host = (host || "").toLowerCase();',
-    '  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return "DIRECT";',
-    `  if (${cond}) return "PROXY 127.0.0.1:${Number(proxyPort) || 18777}; DIRECT";`,
-    '  return "DIRECT";',
-    '}',
-  ].join('\n');
-}
+/**
+ * PAC script routing ONLY the allowlisted hosts to the local proxy (loopback and everything else stays DIRECT).
+ * One implementation, shared with the browser extensions: it lives in `extensions/shared/sliverback_ext_core.js`
+ * (a classic script that publishes `globalThis.SliverbackExtCore`; also exported as `sliverback/extension-core`).
+ */
+export const buildScopedWhitelistPacScript = SliverbackExtCore.buildScopedWhitelistPacScript;
 
 /**
  * Generate (once) a local self-signed Root CA under `caDir` using pure Node.js `node:crypto`

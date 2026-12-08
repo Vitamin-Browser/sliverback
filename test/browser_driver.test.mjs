@@ -487,3 +487,55 @@ test('closing a persistent session removes the browser temp profile', { skip: !b
   await session.close();
   assert.equal(listLeakedProfiles(tmp).length, 0, 'profile removed once close() resolves');
 });
+
+test('recordSiteTrace never stores credentials (HTML, JS, JSON bodies, observation) and the scrubbed trace still replays', { skip: ENGINES.length === 0 }, async (t) => {
+  const engine = ENGINES[0];
+  const secrets = ['super_secret_token_999999', 'abc123secret', 'secret_query_leak', 'xoxb-111122223333444455', 'sig_part_secret0', 'json_pw_secret'];
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_part_secret0';
+  const appJs = [
+    'var e="k",t="v";document.cookie=e+"="+t;',
+    `var hdrs={Authorization:"Bearer super_secret_token_999999"};var j="${jwt}";var slack="xoxb-111122223333444455";`,
+    'document.title="ok-"+typeof hdrs+"-"+j.split(".").length;',
+  ].join('\n');
+  const site = await startServer((req, res) => {
+    if (req.url.startsWith('/app.js')) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end(appJs);
+    } else if (req.url.startsWith('/cfg.json')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"password":"json_pw_secret","name":"keep-me"}');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><title>t</title><body>
+<!-- Authorization: Bearer super_secret_token_999999 -->
+<!-- Cookie: session_id=abc123secret; theme=dark -->
+<p id="p">visible Bearer super_secret_token_999999</p>
+<a href="/next?token=secret_query_leak&page=2">n</a>
+<script src="/app.js"></script><script>fetch('/cfg.json')</script></body>`);
+    }
+  });
+  const outDir = makeTempDir('sliverback-trace-secret-');
+  let siteClosed = false;
+  t.after(async () => {
+    if (!siteClosed) await site.close();
+    fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  const tracePath = path.join(outDir, 'trace.json');
+  const rec = await recordSiteTrace({ url: `${site.origin}/?token=secret_query_leak`, outPath: tracePath, engine, includeScreenshot: false });
+  assert.equal(rec.ok, true);
+  const raw = fs.readFileSync(tracePath, 'utf8');
+  for (const secret of secrets) assert.ok(!raw.includes(secret), `trace leaks ${secret}`);
+  const trace = JSON.parse(raw);
+  const js = trace.resources['/app.js'].body;
+  assert.ok(js.startsWith('var e="k",t="v";document.cookie=e+"="+t;\n'), 'non-secret script bytes untouched');
+  assert.match(js, /Authorization:"Bearer REDACTED"/);
+  assert.match(trace.html, /Cookie: session_id=REDACTED; theme=REDACTED -->/);
+  assert.match(trace.resources['/cfg.json'].body, /"name":"keep-me"/);
+
+  await site.close();
+  siteClosed = true;
+  const res = await replaySiteTrace({ tracePath, engine, steps: [{ action: 'eval', script: 'document.title' }] });
+  assert.equal(res.ok, true, JSON.stringify(res.stepResults));
+  assert.equal(res.stepResults[0].result, 'ok-object-1', 'scrubbed script still runs on replay');
+});

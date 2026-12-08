@@ -24,7 +24,8 @@ import {
   normalizeHtmlCharsetDeclarations,
 } from '../src/cdp_interceptor.mjs';
 import { discoverLiveChromeEndpoints, resolveChromeWsUrl } from '../src/chrome_attach.mjs';
-import { normalizeEngineName, openManagedBrowser } from '../src/managed_session.mjs';
+import { normalizeEngineName } from '../src/browser_protocol.mjs';
+import { openManagedBrowser } from '../src/managed_session.mjs';
 import { createScopedMitmProxy, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
 import { generateHostLeafCert, generateRootCa, validateCaPair } from '../src/x509_certs.mjs';
 
@@ -673,7 +674,8 @@ test('managed session: engine aliases normalise, bogus engines fail before touch
   assert.equal(normalizeEngineName('google-chrome'), 'chromium');
   assert.equal(normalizeEngineName('ff'), 'firefox');
   assert.equal(normalizeEngineName(''), 'auto');
-  assert.throws(() => normalizeEngineName('netscape'), /Unsupported browser engine/);
+  assert.equal(normalizeEngineName('Edge'), 'chromium');
+  assert.equal(normalizeEngineName('netscape'), 'netscape', 'the shared helper passes unknown names through; the managed session rejects them');
 
   const store = tmpDir(t, 'sb-managed-');
   await assert.rejects(openManagedBrowser({ engine: 'netscape', storeDir: store }), /Unsupported browser engine/);

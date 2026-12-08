@@ -20,6 +20,11 @@
 
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { isAllowedAssetOrigin } from './html_assets.mjs';
+import { CdpConnection } from './browser_protocol.mjs';
+
+// The raw DevTools WebSocket client lives in `sliverback/browser-protocol`; re-exported so `src/index.mjs`
+// (and existing `sliverback/cdp` consumers) keep seeing `CdpConnection`.
+export { CdpConnection };
 
 const STRIP_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding', 'etag', 'last-modified']);
 const CSP_HEADERS = new Set(['content-security-policy', 'content-security-policy-report-only']);
@@ -456,104 +461,14 @@ export function buildCssHotSwapExpression(changedUrls) {
 }
 
 /**
- * Low-level CDP WebSocket client supporting flattened multi-session multiplexing.
- */
-export class CdpConnection {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl;
-    this.ws = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.eventListeners = new Set();
-    this.closeListeners = new Set();
-    this.closed = false;
-  }
-
-  async connect(timeoutMs = 10_000) {
-    if (typeof globalThis.WebSocket !== 'function') {
-      throw new Error('Node 22+ built-in WebSocket is required for CDP interception.');
-    }
-    await new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.wsUrl);
-      this.ws = ws;
-      const timer = setTimeout(() => {
-        try { ws.close(); } catch {}
-        reject(new Error(`CDP connect timed out: ${this.wsUrl}`));
-      }, timeoutMs);
-
-      ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      ws.addEventListener('error', (ev) => { clearTimeout(timer); reject(new Error(ev?.message || `CDP WebSocket error: ${this.wsUrl}`)); }, { once: true });
-      ws.addEventListener('message', (ev) => {
-        let msg;
-        try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
-        if (msg.id && this.pending.has(msg.id)) {
-          const { resolve: res, reject: rej } = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          if (msg.error) rej(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-          else res(msg.result || {});
-        } else if (msg.method) {
-          for (const fn of this.eventListeners) {
-            try { fn(msg); } catch {}
-          }
-        }
-      });
-      ws.addEventListener('close', () => {
-        this.closed = true;
-        for (const { reject: rej } of this.pending.values()) rej(new Error('CDP WebSocket closed'));
-        this.pending.clear();
-        for (const fn of this.closeListeners) { try { fn(); } catch {} }
-      });
-    });
-  }
-
-  send(method, params = {}, sessionId = undefined, timeoutMs = 15_000) {
-    if (!this.ws || this.closed) return Promise.reject(new Error('CDP connection is closed'));
-    const id = this.nextId++;
-    const payload = { id, method, params };
-    if (sessionId) payload.sessionId = sessionId;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
-          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs);
-      timer.unref?.();
-      this.pending.set(id, {
-        resolve: (val) => { clearTimeout(timer); resolve(val); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
-      });
-      try {
-        this.ws.send(JSON.stringify(payload));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err);
-      }
-    });
-  }
-
-  onEvent(fn) {
-    this.eventListeners.add(fn);
-    return () => this.eventListeners.delete(fn);
-  }
-
-  onClose(fn) {
-    this.closeListeners.add(fn);
-    return () => this.closeListeners.delete(fn);
-  }
-
-  close() {
-    this.closed = true;
-    try { this.ws?.close(); } catch {}
-  }
-}
-
-/**
  * Attach live Sliverback response interception + SSE auto-reload + dynamic script tracking +
  * live console/exception telemetry + optional Shadow DOM corner pill onto a CDP WebSocket.
  */
 export async function attachSliverbackCdp({
-  wsUrl,
+  wsUrl = '',
+  // An already-connected `CdpConnection` (e.g. `launchBrowser().connection`) to run on instead of dialling `wsUrl`.
+  // The caller keeps ownership: `close()` stops interception but leaves the connection open.
+  connection = null,
   daemonUrl = 'http://127.0.0.1:47821',
   daemonToken = '',
   lookupOverride = null,
@@ -568,10 +483,11 @@ export async function attachSliverbackCdp({
   connectTimeoutMs = 10_000,
   onLog = () => {},
 } = {}) {
-  const cdp = new CdpConnection(wsUrl);
-  await cdp.connect(connectTimeoutMs);
+  const ownsConnection = !connection;
+  const cdp = connection || await new CdpConnection(wsUrl, { commandTimeoutMs: 15_000 }).connect(connectTimeoutMs);
+  const endpointUrl = String(wsUrl || connection?.wsUrl || '');
 
-  const isBrowserEndpoint = /\/devtools\/browser\//i.test(wsUrl);
+  const isBrowserEndpoint = /\/devtools\/browser\//i.test(endpointUrl);
   const attachedSessions = new Map(); // sessionId -> { targetId, url, type, pillScriptId, heavy }
   const armPromises = new Map();
   const sessionByTargetId = new Map(); // targetId -> sessionId (one session per target, however it was attached)
@@ -1201,7 +1117,7 @@ export async function attachSliverbackCdp({
   } catch (err) {
     // Do not leak the WebSocket when initial arming fails (e.g. Chrome refused the session).
     stopped = true;
-    cdp.close();
+    if (ownsConnection) cdp.close();
     throw err;
   }
 
@@ -1524,7 +1440,7 @@ export async function attachSliverbackCdp({
 
   return {
     cdp,
-    wsUrl,
+    wsUrl: endpointUrl,
     stats,
     get attachedCount() { return attachedSessions.size; },
     get mountedOrigins() { return [...mountedOrigins]; },
@@ -1568,7 +1484,7 @@ export async function attachSliverbackCdp({
     async close() {
       stopped = true;
       try { sseController?.abort(); } catch {}
-      cdp.close();
+      if (ownsConnection) cdp.close();
     },
   };
 }

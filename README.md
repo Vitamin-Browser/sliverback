@@ -31,8 +31,8 @@ DevTools overrides are fragile, userscripts fight minified bundles, and coding a
 
 ```bash
 # Install globally (puts `sliverback` and `git-remote-sliverback` on your PATH)
-npm install -g sliverback
-# Or run on demand: npx sliverback --help
+npm install -g @vitamin-browser/sliverback
+# Or run on demand: npx @vitamin-browser/sliverback --help
 ```
 
 ```bash

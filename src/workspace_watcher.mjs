@@ -16,7 +16,7 @@ import {
   resolveSliverbackAuthToken,
 } from './sliverback_store.mjs';
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', '.sliverback', '.vitamin-handoff']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.sliverback', '.sliverback-handoff', '.vitamin-handoff']);
 const IGNORED_FILES = new Set(['CLAUDE.md', 'HANDOFF_TASK.md', '.mcp.json']);
 const BINARY_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.bmp',

@@ -17,7 +17,7 @@ const {
   normalizeDaemonBase, buildScopedWhitelistPacScript, buildAuthHeaders, daemonRequest, healthFromError, readStatusResponse,
   tokenStateOf: coreTokenStateOf, readDaemonJson, originOf, enabledOriginsOf, originsForSiteKey, snapshotSites,
   getHeader, setHeader, isRewritableStatus, stripSriAttributes, decodeHtmlBytes, rewriteMetaCharset,
-  withUtf8Charset, overrideContentType, encodeBase64Utf8, decodeBase64Bytes, decodeBase64Utf8, hotSwapCssLinks,
+  withUtf8Charset, overrideContentType, encodeBase64Utf8, decodeBase64Bytes, decodeBase64Utf8, hotSwapCssLinks, computeActionBadge,
 } = SliverbackExtCore;
 
 const DEFAULT_PROXY_PORT = 18777;
@@ -294,6 +294,28 @@ function refreshStatus() {
   return run;
 }
 
+async function syncBadgeForTab(tab) {
+  if (!tab?.id || !chrome.action?.setBadgeText) return;
+  const badge = computeActionBadge(mountedSites, tab.pendingUrl || tab.url || '', { killSwitch });
+  try {
+    await chrome.action.setBadgeText({ tabId: tab.id, text: badge.text });
+    if (badge.text && chrome.action.setBadgeBackgroundColor) {
+      await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: badge.color });
+    }
+    if (chrome.action.setTitle) {
+      await chrome.action.setTitle({ tabId: tab.id, title: badge.title });
+    }
+  } catch {}
+}
+
+async function syncAllBadges() {
+  if (!chrome.action?.setBadgeText || !chrome.tabs?.query) return;
+  try {
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(tabs.map((tab) => syncBadgeForTab(tab)));
+  } catch {}
+}
+
 async function doRefreshStatus() {
   let resp;
   try {
@@ -312,6 +334,7 @@ async function doRefreshStatus() {
   enabledOrigins = enabledOriginsOf(mountedSites);
   await persistSession();
   try { await syncDeliveryState(); } catch {}
+  await syncAllBadges();
   return { ...lastHealth, data };
 }
 
@@ -574,7 +597,8 @@ chrome.webNavigation.onBeforeNavigate.addListener((details) => {
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
-  if (change.url || change.status === 'loading') void ready.then(() => syncTabAttachment(tab)).catch(() => {});
+  if (change.url || change.status === 'loading') void ready.then(() => Promise.all([syncTabAttachment(tab), syncBadgeForTab(tab)])).catch(() => {});
+  else if (change.status === 'complete') void ready.then(() => syncBadgeForTab(tab)).catch(() => {});
 });
 
 // MV3 workers sleep after ~30s idle. The alarm wakes a sleeping worker (events alone do not
@@ -671,9 +695,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
       await refreshStatus();
       return data;
     }
+    if (msg?.type === 'ROLLBACK_SITE') {
+      const resp = await daemonFetch('/v1/sites/rollback-publication', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ siteKey: msg.siteKey }),
+      });
+      const data = await readDaemonJson(resp);
+      await refreshStatus();
+      return data;
+    }
     return { ok: false, error: 'unknown_message' };
   })().then(respond, (err) => respond({ ok: false, error: String(err?.message || err) }));
   return true;
+});
+
+chrome.tabs?.onActivated?.addListener(({ tabId }) => {
+  void ready.then(() => chrome.tabs.get(tabId)).then((tab) => tab && syncBadgeForTab(tab)).catch(() => {});
 });
 
 function initWorker() {

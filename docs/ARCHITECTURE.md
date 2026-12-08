@@ -154,7 +154,7 @@ createSliverbackDaemon({
 - **`ctx`** (per request): `req`, `res`, `url` (`URL`), `method`, `requestId`, `origin`, `authenticated`, `owner` (`{ profileId, containerId, storeDir, isDefault }`, defaults `'default'` / `'firefox-default'`), `ownerDir`, `api`, `readJsonBody({ maxBytes })` (route limit by default), `json(status, payload, headers)`, `send(status, body, headers)`, `error(status, code, detail, extra)` (throws), `concurrency(siteKey, body)` → `{ ok, idempotencyKey, expectedRevision, baseRevision, replay?, conflict? }` (`Idempotency-Key` header or `body.idempotencyKey`; `If-Match` or `body.expectedRevision` against the change history's `activeRevision`; `conflict` is a ready 409 body), and `broadcast(event, data)` (owner-stamped).
 - **`api`** (daemon-wide, also `daemon.api`): `baseStoreDir`, `host`, `port`, `url`, `token`, `tokenPath`, `server`, `instanceId`, `broadcast(event, data, { owner })` (applies aliases; stamps `containerId`/`ownerProfile` when `owner` is given), `on(event | '*', (data, { event, owner }) => {})` → unsubscribe, `sseClientCount()`, `resolveOwner(req, { create })`, `ownerFromIds({ profileId, containerId })`, `listSites(ownerDir)`, `getSite(siteKey, ownerDir)`, `findOverrideForUrl(url, ownerDir, { pageUrl, siteKey })`, `invalidateOverrides(ownerDir?)`, `notifyPublication(siteKey, ownerDir, data, { owner, timeoutMs })` → `{ publicationId, rev, browser_loaded, clients }` (broadcasts `push_published` for the live publication and waits for `/v1/sites/publication-loaded`), `getPreview(ownerDir, siteKey)`, `checkConcurrency({ ownerDir, siteKey, req, body, requestId })`, `readJsonBody(req, { maxBytes })`, `httpError(status, code, detail)`.
 - **Events, not hooks.** Plugins react to core work through `api.on`: e.g. `site_purged { siteKey, url }` (with `meta.owner`) to drop their per-site state, `push_published`, `change_rolled_back`, `site_captured`, `site_healed`.
-- **Change history.** Plugins record their own changes with `sliverback/changes` `recordChange()` and a custom `reverseOp.type`; they undo them on their own routes. Core `/v1/changes/rollback` answers `422 unsupported_change_type` for types it does not know.
+- **Change history.** Plugins record their own changes with `@vitamin-browser/sliverback/changes` `recordChange()` and a custom `reverseOp.type`; they undo them on their own routes. Core `/v1/changes/rollback` answers `422 unsupported_change_type` for types it does not know.
 
 ---
 
@@ -162,8 +162,8 @@ createSliverbackDaemon({
 
 Sliverback can also be imported directly in Node.js 22+ ESM projects:
 
-- `sliverback` — main re-export barrel
-- `sliverback/store`, `sliverback/splice`, `sliverback/ast`, `sliverback/merge`, `sliverback/html`
-- `sliverback/daemon`, `sliverback/daemon-client`, `sliverback/daemon-plugins`, `sliverback/sourcemedic`, `sliverback/changes`
-- `sliverback/session`, `sliverback/attach`, `sliverback/firefox-bidi`, `sliverback/proxy`, `sliverback/certs`
-- `sliverback/browser`, `sliverback/watcher`, `sliverback/patch`, `sliverback/setup`, `sliverback/handoff`
+- `@vitamin-browser/sliverback` — main re-export barrel
+- `@vitamin-browser/sliverback/store`, `@vitamin-browser/sliverback/splice`, `@vitamin-browser/sliverback/ast`, `@vitamin-browser/sliverback/merge`, `@vitamin-browser/sliverback/html`
+- `@vitamin-browser/sliverback/daemon`, `@vitamin-browser/sliverback/daemon-client`, `@vitamin-browser/sliverback/daemon-plugins`, `@vitamin-browser/sliverback/sourcemedic`, `@vitamin-browser/sliverback/changes`
+- `@vitamin-browser/sliverback/session`, `@vitamin-browser/sliverback/attach`, `@vitamin-browser/sliverback/firefox-bidi`, `@vitamin-browser/sliverback/proxy`, `@vitamin-browser/sliverback/certs`
+- `@vitamin-browser/sliverback/browser`, `@vitamin-browser/sliverback/watcher`, `@vitamin-browser/sliverback/patch`, `@vitamin-browser/sliverback/setup`, `@vitamin-browser/sliverback/handoff`

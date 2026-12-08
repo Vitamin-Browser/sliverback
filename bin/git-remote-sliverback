@@ -46,6 +46,7 @@ try {
 const LOCAL_EXCLUDES = [
   'CLAUDE.md',
   'HANDOFF_TASK.md',
+  '.sliverback-handoff/',
   '.vitamin-handoff/',
   '*.png',
   '*.sliverback.patch',

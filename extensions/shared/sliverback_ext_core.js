@@ -443,6 +443,25 @@
     return links.length;
   }
 
+  /**
+   * Compute Adblock-style toolbar icon badge `{ text, color, title }` for a browser tab URL.
+   * Returns an empty badge for unmounted tabs so non-mounted browsing stays visually quiet.
+   */
+  function computeActionBadge(sites, tabUrl, { killSwitch = false } = {}) {
+    const orig = originOf(tabUrl || '');
+    if (!orig) return { text: '', color: '#059669', title: 'Sliverback — Mount & Live-Edit Site' };
+    const site = (Array.isArray(sites) ? sites : []).find((s) => originOf(s?.origin || s?.url) === orig);
+    if (!site) return { text: '', color: '#059669', title: 'Sliverback — Mount & Live-Edit Site' };
+    if (killSwitch) return { text: 'OFF', color: '#64748b', title: `Sliverback paused globally (${site.siteKey})` };
+    if (site.enabled === false) return { text: '||', color: '#64748b', title: `Sliverback paused on ${site.siteKey}` };
+    const errs = Number(site.errorCount || 0);
+    if (errs > 0) return { text: errs > 99 ? '99+' : String(errs), color: '#dc2626', title: `Sliverback: ${errs} runtime error(s) on ${site.siteKey}` };
+    if (site.drift?.detected) return { text: '!', color: '#d97706', title: `Sliverback: ${site.siteKey} redeployed upstream — run sliverback pull` };
+    const ov = Number(site.overrideCount || 0);
+    if (ov > 0) return { text: ov > 99 ? '99+' : String(ov), color: '#059669', title: `Sliverback: ${ov} live override(s) on ${site.siteKey}` };
+    return { text: '●', color: '#059669', title: `Sliverback mounted on ${site.siteKey}` };
+  }
+
   globalThis.SliverbackExtCore = Object.freeze({
     DEFAULT_DAEMON,
     STATUS_PATH,
@@ -486,5 +505,6 @@
     decodeBase64Bytes,
     decodeBase64Utf8,
     hotSwapCssLinks,
+    computeActionBadge,
   });
 })();

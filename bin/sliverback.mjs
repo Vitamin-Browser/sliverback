@@ -1509,6 +1509,9 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
         `  daemon:         ${d.daemon.running ? `${d.daemon.authenticated ? 'running' : 'running, but the token is rejected'} at ${d.daemon.url}` : `not running (starts automatically; or: sliverback start -d)`}`,
         `  SourceMedic:    ${d.sourcemedicUrl || 'not configured (built-in normalizer)'}`,
         `  agents:         ${(d.agents || []).map((a) => a.id).join(', ') || 'none detected'}`,
+        ...(d.checks || [])
+          .filter((c) => c && c.status && c.status !== 'pass' && c.status !== 'ok')
+          .map((c) => `  ${String(c.status).toUpperCase()} ${c.id || c.name}: ${c.detail || ''}${c.hint ? `\n      hint: ${c.hint}` : ''}`),
       ],
     });
     return report.ok ? 0 : 1;

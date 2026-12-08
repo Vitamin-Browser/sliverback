@@ -193,6 +193,38 @@ function scrubSensitiveText(input) {
   return s;
 }
 
+/**
+ * Credential scrubbing for recorded text *bodies* (HTML / JS / CSS / JSON). Unlike `scrubSensitiveText` it only
+ * rewrites the secret value itself, with an identifier-safe placeholder, and only in shapes that are credentials
+ * (Authorization schemes, `Cookie:` header lines, JWTs, well-known token prefixes, secret query params, secret JSON
+ * fields), so scripts like `document.cookie = k + "=" + v` and all non-secret bytes stay intact for replay.
+ */
+function scrubSecretsInBody(input) {
+  let s = String(input ?? '');
+  if (!s) return s;
+  s = s.replace(/(authorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1REDACTED');
+  s = s.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/g, '$1REDACTED');
+  s = s.replace(
+    /(\b(?:set-)?cookie:[ \t]*)([A-Za-z0-9_.!#$%&*+^`|~-]+=[^;\s<>"']*(?:;[ \t]*[A-Za-z0-9_.!#$%&*+^`|~-]+(?:=[^;\s<>"']*)?)*)/gi,
+    (_m, head, pairs) => head + pairs.replace(/(^|;[ \t]*)([A-Za-z0-9_.!#$%&*+^`|~-]+)=[^;\s<>"']*/g, '$1$2=REDACTED')
+  );
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, 'REDACTED_JWT');
+  s = s.replace(/\b(?:sk|pk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{12,}\b/g, 'REDACTED_TOKEN');
+  s = s.replace(/([?&](?:token|access_token|refresh_token|api_key|apikey|auth_token|session_id|jwt|secret|password|passwd)=)([^&#\s"'<>\\]+)/gi, '$1REDACTED');
+  s = s.replace(/("(?:authorization|cookie|access_token|refresh_token|id_token|api_key|apiKey|authToken|sessionToken|secret|password)"\s*:\s*")([^"\\]+)(")/gi, '$1REDACTED$3');
+  return s;
+}
+
+/** Deep-scrub every string in a JSON-like value (observations captured from the page). */
+function scrubSecretsDeep(value, depth = 0) {
+  if (typeof value === 'string') return scrubSensitiveText(value);
+  if (!value || typeof value !== 'object' || depth > 12) return value;
+  if (Array.isArray(value)) return value.map((v) => scrubSecretsDeep(v, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = scrubSecretsDeep(v, depth + 1);
+  return out;
+}
+
 function scrubSensitiveUrl(rawUrl) {
   const s = String(rawUrl || '');
   if (!s) return s;
@@ -783,7 +815,13 @@ async function createFirefoxBiDiDriver({
   navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS,
   blockExternalNetwork = false,
 }) {
-  const session = await openFirefoxSession({ viewport, timeoutMs, preScript, navigationTimeoutMs, blockExternalNetwork });
+  const session = await openFirefoxSession({
+    viewport,
+    timeoutMs: Math.max(5000, Number(timeoutMs) || 25000),
+    preScript,
+    navigationTimeoutMs,
+    blockExternalNetwork,
+  });
   try {
     const { bidi } = session;
     const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
@@ -849,7 +887,13 @@ async function createChromiumCdpDriver({
   navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS,
   blockExternalNetwork = false,
 }) {
-  const session = await openChromiumSession({ viewport, timeoutMs, preScript, navigationTimeoutMs, blockExternalNetwork });
+  const session = await openChromiumSession({
+    viewport,
+    timeoutMs: Math.max(5000, Number(timeoutMs) || 25000),
+    preScript,
+    navigationTimeoutMs,
+    blockExternalNetwork,
+  });
   try {
     const { cdp, sessionId } = session;
     const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
@@ -2397,8 +2441,11 @@ function traceResourceKey(rawPathname, rawSearch = '') {
 /**
  * Record an offline deterministic `vitamin_trace_v1` bundle of a live URL,
  * including HTML, same-origin resources (keyed by pathname+search, stored verbatim), DOM observation,
- * networkRequests, consoleErrors, and optional screenshot. Secret scrubbing applies to metadata only
- * (URLs, console output, observation text); asset bodies are never rewritten so recorded JS/HTML stays valid.
+ * networkRequests, consoleErrors, and optional screenshot. No credentials land in a trace: URLs, console output
+ * and observations are scrubbed, and text bodies have credential values (Authorization / Bearer, `Cookie:` lines,
+ * JWTs, API-key prefixes, secret query params / JSON fields) replaced in place by `scrubSecretsInBody`, which
+ * leaves every other byte untouched so recorded JS/HTML stays valid for replay. Request/response headers are not
+ * recorded (only status + content type); binary bodies are stored verbatim (base64).
  */
 export async function recordSiteTrace({
   url = '',
@@ -2518,7 +2565,7 @@ export async function recordSiteTrace({
             const rec = {
               status: 200,
               contentType: ov.contentType || 'text/plain; charset=utf-8',
-              body: ov.body,
+              body: scrubSecretsInBody(ov.body),
             };
             resources[keyPath] = rec;
             return rec;
@@ -2538,7 +2585,7 @@ export async function recordSiteTrace({
         rec = {
           status: resp.status,
           contentType: ct,
-          body: buf.toString('utf8'),
+          body: scrubSecretsInBody(buf.toString('utf8')),
         };
       } else {
         rec = {
@@ -2559,7 +2606,7 @@ export async function recordSiteTrace({
   if (mainRec && typeof mainRec.body === 'string' && !mainRec.encoding) {
     rawHtml = mainRec.body;
   } else {
-    rawHtml = renderedHtml;
+    rawHtml = scrubSecretsInBody(renderedHtml);
     resources[traceResourceKey(parsedUrl.pathname, parsedUrl.search)] = {
       status: 200,
       contentType: 'text/html; charset=utf-8',
@@ -2595,7 +2642,7 @@ export async function recordSiteTrace({
     engine: engineUsed,
     html: rawHtml,
     resources,
-    observation,
+    observation: scrubSecretsDeep(observation),
     formattedObservation: scrubbedFormattedObs,
     networkRequests: scrubbedNetworkRequests,
     consoleErrors: scrubbedConsoleErrors,

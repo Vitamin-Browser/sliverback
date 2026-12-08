@@ -97,6 +97,20 @@ async function refresh() {
         meta.appendChild(err);
       }
       info.append(title, meta);
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;gap:5px;align-items:center;';
+      if (s.overrideCount > 0) {
+        const rbBtn = document.createElement('button');
+        rbBtn.className = 'secondary';
+        rbBtn.textContent = 'Undo';
+        rbBtn.title = 'Roll back latest live publication';
+        rbBtn.onclick = async () => {
+          const res = await browser.runtime.sendMessage({ type: 'ROLLBACK_SITE', siteKey: s.siteKey });
+          $('feedback').textContent = res?.ok ? `Rolled back ${s.siteKey}` : `Rollback: ${res?.error || 'unavailable'}`;
+          await refresh();
+        };
+        actions.appendChild(rbBtn);
+      }
       const btn = document.createElement('button');
       btn.className = 'secondary';
       btn.textContent = s.enabled ? 'Active' : 'Paused';
@@ -104,7 +118,8 @@ async function refresh() {
         await browser.runtime.sendMessage({ type: 'TOGGLE_SITE', siteKey: s.siteKey, enabled: !s.enabled });
         await refresh();
       };
-      row.append(info, btn);
+      actions.appendChild(btn);
+      row.append(info, actions);
       list.appendChild(row);
     }
   }

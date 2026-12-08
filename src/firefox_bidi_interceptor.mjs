@@ -10,6 +10,7 @@
  */
 
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
+import { BidiConnection } from './browser_protocol.mjs';
 import {
   buildCornerPillScript,
   buildCssHotSwapExpression,
@@ -57,82 +58,11 @@ function looksLikeDocumentRequest(request) {
   return /text\/html|application\/xhtml\+xml/i.test(bidiHeader(request?.headers, 'accept'));
 }
 
-class BidiConnection {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl;
-    this.ws = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.eventListeners = new Set();
-    this.closeListeners = new Set();
-    this.closed = false;
-  }
-
-  async connect(timeoutMs = 10_000) {
-    await new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.wsUrl);
-      this.ws = ws;
-      const timer = setTimeout(() => {
-        try { ws.close(); } catch {}
-        reject(new Error(`Firefox BiDi connect timed out: ${this.wsUrl}`));
-      }, timeoutMs);
-      ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      ws.addEventListener('error', (ev) => { clearTimeout(timer); reject(new Error(ev?.message || 'BiDi WS error')); }, { once: true });
-      ws.addEventListener('message', (ev) => {
-        let msg;
-        try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
-        if (msg.id && this.pending.has(msg.id)) {
-          const { resolve: res, reject: rej } = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          if (msg.type === 'error') rej(new Error(`BiDi ${msg.error}: ${msg.message}`));
-          else res(msg.result || {});
-        } else if (msg.type === 'event') {
-          for (const fn of this.eventListeners) {
-            try { fn(msg); } catch {}
-          }
-        }
-      });
-      ws.addEventListener('close', () => {
-        this.closed = true;
-        for (const { reject: rej } of this.pending.values()) rej(new Error('BiDi WS closed'));
-        this.pending.clear();
-        for (const fn of this.closeListeners) { try { fn(); } catch {} }
-      });
-    });
-  }
-
-  send(method, params = {}) {
-    if (!this.ws || this.closed) return Promise.reject(new Error('BiDi connection closed'));
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      try {
-        this.ws.send(JSON.stringify({ id, method, params }));
-      } catch (err) {
-        this.pending.delete(id);
-        reject(err);
-      }
-    });
-  }
-
-  onEvent(fn) {
-    this.eventListeners.add(fn);
-    return () => this.eventListeners.delete(fn);
-  }
-
-  onClose(fn) {
-    this.closeListeners.add(fn);
-    return () => this.closeListeners.delete(fn);
-  }
-
-  close() {
-    this.closed = true;
-    try { this.ws?.close(); } catch {}
-  }
-}
-
 export async function attachSliverbackFirefoxBidi({
-  wsUrl,
+  wsUrl = '',
+  // An already-connected `BidiConnection` (e.g. `launchBrowser().connection`, which has no BiDi session yet) to run
+  // on instead of dialling `wsUrl`. The caller keeps ownership: `close()` stops interception, leaves the socket open.
+  connection = null,
   daemonUrl = 'http://127.0.0.1:47821',
   daemonToken = '',
   lookupOverride = null,
@@ -142,10 +72,10 @@ export async function attachSliverbackFirefoxBidi({
   showPill = false,
   onLog = () => {},
 } = {}) {
-  const bidi = new BidiConnection(wsUrl);
-  await bidi.connect();
+  const ownsConnection = !connection;
+  const bidi = connection || await new BidiConnection(wsUrl, { commandTimeoutMs: 15_000 }).connect(10_000);
 
-  await bidi.send('session.new', { capabilities: {} });
+  if (!bidi.sessionId) await bidi.send('session.new', { capabilities: {} });
   await bidi.send('session.subscribe', {
     events: ['network.beforeRequestSent', 'browsingContext.load', 'log.entryAdded'],
   });
@@ -698,7 +628,7 @@ export async function attachSliverbackFirefoxBidi({
 
   return {
     bidi,
-    wsUrl,
+    wsUrl: String(wsUrl || connection?.wsUrl || ''),
     context: activeContext,
     stats,
     async navigate(url) {
@@ -723,7 +653,7 @@ export async function attachSliverbackFirefoxBidi({
     async close() {
       stopped = true;
       try { sseController?.abort(); } catch {}
-      bidi.close();
+      if (ownsConnection) bidi.close();
     },
   };
 }

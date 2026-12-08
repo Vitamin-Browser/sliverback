@@ -90,3 +90,19 @@ To install into a custom directory instead:
 ```bash
 sliverback setup --install-skill --skill-dir ./my-skills
 ```
+
+---
+
+## Handing a Workspace to an Agent (and Embedding the Handoff)
+
+`sliverback handoff [siteKey-or-url] --agent claude|codex|agy|cursor|windsurf|aider` writes `CLAUDE.md` (plus `HANDOFF_TASK.md` when there is a task) into the workspace and starts the agent with a plain argv (no shell). Terminal agents run in your terminal; with `--json` or no TTY you get the exact command to run instead. `sliverback doctor` lists pass/warn/fail checks. An unsupported Node version is only a warning.
+
+Tools that embed Sliverback extend these through `sliverback/handoff` and `sliverback/setup` instead of forking them:
+
+- `prepareAgentHandoffWorkspace({ workspaceDir | targetDir, url | siteUrl, siteKey, cloneUrl, task, ... })` takes these extra options:
+  - `autoClone` clones first, and `gitHelperDir` is prepended to `PATH` for that clone.
+  - `stagingDir: true | '<name>'` writes the files to `<name>/<uuid>/` (default `.sliverback-handoff/`, git-excluded).
+  - `screenshotPath` and `extraSections` go into `HANDOFF_TASK.md`; `claudeMdSections` go into `CLAUDE.md`.
+  - `extraFiles: { 'rel/path': content | ({ existing }) => content | null }` writes files atomically, for example an embedder's own agent config.
+- `launchAgentHandoff({ agent | agentId, staged, extraArgs, prompt, env, dryRun, interactive })` reuses a prepared result through `staged`.
+- `runSliverbackDoctor({ engines, daemonUrl, startCommand, extraChecks: [async (ctx) => ({ id, ok, status, detail, hint })] })`.

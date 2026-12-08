@@ -14,7 +14,7 @@ const {
   DEFAULT_DAEMON, STATUS_PATH, HTML_TYPE_RE, RELOAD_EVENTS, REFRESH_EVENTS,
   normalizeDaemonBase, daemonRequest, healthFromError, readStatusResponse, tokenStateOf: coreTokenStateOf,
   readDaemonJson, enabledOriginsOf, originsForSiteKey, snapshotSites, getHeader,
-  stripSriAttributes, decodeHtmlBytes, encodeRewrittenHtml, overrideContentType, hotSwapCssLinks,
+  stripSriAttributes, decodeHtmlBytes, encodeRewrittenHtml, overrideContentType, hotSwapCssLinks, computeActionBadge,
 } = SliverbackExtCore;
 
 const LOOKUP_TIMEOUT_MS = 3000;
@@ -73,6 +73,28 @@ function refreshStatus() {
   return run;
 }
 
+async function syncBadgeForTab(tab) {
+  if (!tab?.id || !browser.action?.setBadgeText) return;
+  const badge = computeActionBadge(mountedSites, tab.url || '', { killSwitch });
+  try {
+    await browser.action.setBadgeText({ tabId: tab.id, text: badge.text });
+    if (badge.text && browser.action.setBadgeBackgroundColor) {
+      await browser.action.setBadgeBackgroundColor({ tabId: tab.id, color: badge.color });
+    }
+    if (browser.action.setTitle) {
+      await browser.action.setTitle({ tabId: tab.id, title: badge.title });
+    }
+  } catch {}
+}
+
+async function syncAllBadges() {
+  if (!browser.action?.setBadgeText || !browser.tabs?.query) return;
+  try {
+    const tabs = await browser.tabs.query({});
+    await Promise.all(tabs.map((tab) => syncBadgeForTab(tab)));
+  } catch {}
+}
+
 async function doRefreshStatus() {
   let resp;
   try {
@@ -87,6 +109,7 @@ async function doRefreshStatus() {
   mountedSites = Array.isArray(data.sites) ? data.sites : [];
   enabledOrigins = enabledOriginsOf(mountedSites);
   await persistOrigins();
+  await syncAllBadges();
   return { ...lastHealth, data };
 }
 
@@ -386,8 +409,27 @@ browser.runtime.onMessage.addListener(async (msg) => {
     await refreshStatus();
     return data;
   }
+  if (msg?.type === 'ROLLBACK_SITE') {
+    const resp = await daemonFetch('/v1/sites/rollback-publication', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ siteKey: msg.siteKey }),
+    });
+    const data = await readDaemonJson(resp);
+    await refreshStatus();
+    return data;
+  }
   return { ok: false, error: 'unknown_message' };
 });
+
+try {
+  browser.tabs?.onUpdated?.addListener((_tabId, change, tab) => {
+    if (change.url || change.status === 'complete') void ready.then(() => syncBadgeForTab(tab));
+  });
+  browser.tabs?.onActivated?.addListener(({ tabId }) => {
+    void ready.then(() => browser.tabs.get?.(tabId)).then((tab) => tab && syncBadgeForTab(tab)).catch(() => {});
+  });
+} catch {}
 
 async function ensureKeepaliveAlarm() {
   try {

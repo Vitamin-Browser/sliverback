@@ -252,10 +252,9 @@ function cloneUrlFor(targetUrl, siteKey = '') {
 
 /** Validate a workspace-relative preview path: no absolute paths, `..`, backslashes, NULs or `.git/`. */
 export function validatePreviewRelPath(rawPath) {
-  if (typeof rawPath !== 'string' || !rawPath) return null;
-  const trimmed = rawPath.replace(/^\/+/, '');
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || /^[a-zA-Z]:/.test(trimmed)) return null;
-  const segments = trimmed.split('/');
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.startsWith('/')) return null;
+  if (rawPath.includes('\0') || rawPath.includes('\\') || /^[a-zA-Z]:/.test(rawPath)) return null;
+  const segments = rawPath.split('/');
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..') return null;
   }
@@ -804,9 +803,13 @@ export function createSliverbackDaemon({
     const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin, previewFiles } = index;
     if (overridesByUrl.has(targetUrl)) return overridesByUrl.get(targetUrl);
 
-    // Tier 2: Match ignoring query string / fragment
+    // Tier 2: Match ignoring query string / fragment (for cache-busted JS/CSS assets only —
+    // never cross-match distinct HTML document routes like ?view=alpha vs ?view=beta).
     const noQuery = String(targetUrl || '').split('?')[0].split('#')[0];
     for (const [u, entry] of overridesByUrl.entries()) {
+      const isHtmlDoc = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(entry?.contentType || '') ||
+        /\.html?$/i.test(entry?.virtualPath || '');
+      if (isHtmlDoc) continue;
       if (u.split('?')[0].split('#')[0] === noQuery) return entry;
     }
 
@@ -1184,7 +1187,8 @@ export function createSliverbackDaemon({
       contentType: match.contentType,
       virtualPath: match.virtualPath,
       mode: match.mode,
-      isPreview: match.isPreview,
+      isPreview: Boolean(match.isPreview),
+      preview: Boolean(match.isPreview),
       ...(match.hashFallback ? { hashFallback: true, matchedFromUrl: match.matchedFromUrl } : {}),
       ...(match.wasmHotswap ? { wasm_hotswap: match.wasmHotswap, wasmHotswap: match.wasmHotswap } : {}),
       stripSri: true,

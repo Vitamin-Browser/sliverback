@@ -884,3 +884,25 @@ test('native host installer validates extension IDs, accepts several and bakes a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Adblock-style toolbar icon badges reflect overrides, drift, errors, pause & kill switch', () => {
+  const coreSrc = fs.readFileSync(path.join(EXT_ROOT, 'shared', 'sliverback_ext_core.js'), 'utf8');
+  const ctx = { URL, TextEncoder, TextDecoder, AbortController, AbortSignal, Uint8Array, setTimeout, clearTimeout, console };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(coreSrc, ctx);
+  const { computeActionBadge } = ctx.SliverbackExtCore;
+
+  const baseSite = { siteKey: 'app_test', url: 'https://app.test/', origin: 'https://app.test', enabled: true, overrideCount: 3, errorCount: 0, drift: null };
+  assert.equal(computeActionBadge([baseSite], 'https://other.test/').text, '');
+  assert.deepEqual({ ...computeActionBadge([baseSite], 'https://app.test/dash') }, {
+    text: '3',
+    color: '#059669',
+    title: 'Sliverback: 3 live override(s) on app_test',
+  });
+  assert.equal(computeActionBadge([{ ...baseSite, drift: { detected: true } }], 'https://app.test/').text, '!');
+  assert.equal(computeActionBadge([{ ...baseSite, drift: { detected: true } }], 'https://app.test/').color, '#d97706');
+  assert.equal(computeActionBadge([{ ...baseSite, errorCount: 2 }], 'https://app.test/').text, '2');
+  assert.equal(computeActionBadge([{ ...baseSite, errorCount: 2 }], 'https://app.test/').color, '#dc2626');
+  assert.equal(computeActionBadge([{ ...baseSite, enabled: false }], 'https://app.test/').text, '||');
+  assert.equal(computeActionBadge([baseSite], 'https://app.test/', { killSwitch: true }).text, 'OFF');
+});
