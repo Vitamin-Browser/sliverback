@@ -1,0 +1,348 @@
+#!/usr/bin/env node
+/**
+ * Sliverback Ephemeral Working-Tree Preview Watcher (`workspace_watcher.mjs`).
+ *
+ * Watches a local coding-agent workspace directory and pushes debounced text file
+ * edits to `POST /v1/preview` in memory (ZERO Git commits touched!), enabling
+ * sub-second live browser previewing while iterating. Calling `stop()` closes all
+ * file watchers and calls `DELETE /v1/preview` to restore committed overrides cleanly.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  isSiteKey,
+  parseSliverbackUrl,
+  resolveSliverbackAuthToken,
+} from './sliverback_store.mjs';
+
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.sliverback', '.vitamin-handoff']);
+const IGNORED_FILES = new Set(['CLAUDE.md', 'HANDOFF_TASK.md', '.mcp.json']);
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.bmp',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.mp3', '.mp4', '.webm', '.ogg', '.wav',
+  '.zip', '.tar', '.gz', '.bz2', '.7z', '.pdf', '.wasm', '.exe', '.bin',
+]);
+
+const MAX_PREVIEW_FILES = 100;
+const MAX_PREVIEW_FILE_BYTES = 5 * 1024 * 1024;
+
+function shouldIgnoreRelPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm) return true;
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  for (let i = 0; i < parts.length; i++) {
+    if (IGNORED_DIRS.has(parts[i])) return true;
+  }
+  const base = parts[parts.length - 1];
+  if (IGNORED_FILES.has(base)) return true;
+  if (base.endsWith('~') || base.endsWith('.swp') || base.endsWith('.tmp')) return true;
+  return false;
+}
+
+function isLikelyBinaryBuffer(buf) {
+  const sampleLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Infer `siteKey` from `.sliverback/config.json`, `.sliverback/origin.json`,
+ * or `.git/config` remote URL (`sliverback://...`).
+ */
+export function inferWorkspaceSiteKey(workspaceDir, { storeDir = null } = {}) {
+  const absDir = path.resolve(String(workspaceDir || '.'));
+
+  for (const rel of ['.sliverback/config.json', '.sliverback/origin.json']) {
+    const p = path.join(absDir, rel);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const direct = String(parsed?.siteKey || parsed?.site_key || '').trim();
+      if (direct && isSiteKey(direct)) return direct;
+      const rawUrl = String(parsed?.cloneUrl || parsed?.clone_url || parsed?.url || '').trim();
+      if (rawUrl) {
+        const key = parseSliverbackUrl(rawUrl, { storeDir }).siteKey;
+        if (key && isSiteKey(key)) return key;
+      }
+    } catch {}
+  }
+
+  const gitConfigPath = path.join(absDir, '.git', 'config');
+  if (fs.existsSync(gitConfigPath)) {
+    try {
+      const raw = fs.readFileSync(gitConfigPath, 'utf8');
+      const m = raw.match(/^\s*url\s*=\s*(sliverback(?:::|:\/\/)\S+)\s*$/m);
+      if (m && m[1]) {
+        const key = parseSliverbackUrl(m[1].trim(), { storeDir }).siteKey;
+        if (key && isSiteKey(key)) return key;
+      }
+    } catch {}
+  }
+
+  return '';
+}
+
+/**
+ * Recursively collect editable text files in `workspaceDir` suitable for
+ * ephemeral previewing via `POST /v1/preview`.
+ */
+export function collectWorkspacePreviewFiles(workspaceDir, { maxFiles = MAX_PREVIEW_FILES, maxFileBytes = MAX_PREVIEW_FILE_BYTES } = {}) {
+  const absDir = path.resolve(String(workspaceDir || '.'));
+  const files = {};
+  const collectedPaths = [];
+
+  function walk(curDir, relPrefix) {
+    if (collectedPaths.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(curDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (collectedPaths.length >= maxFiles) break;
+      if (ent.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (IGNORED_DIRS.has(ent.name)) continue;
+        walk(path.join(curDir, ent.name), rel);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (shouldIgnoreRelPath(rel)) continue;
+      const ext = path.posix.extname(ent.name).toLowerCase();
+      if (BINARY_EXTENSIONS.has(ext)) continue;
+
+      const fullPath = path.join(curDir, ent.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile() || st.size > maxFileBytes) continue;
+        const buf = fs.readFileSync(fullPath);
+        if (isLikelyBinaryBuffer(buf)) continue;
+        files[rel] = buf.toString('utf8');
+        collectedPaths.push(rel);
+      } catch {}
+    }
+  }
+
+  walk(absDir, '');
+  return files;
+}
+
+/**
+ * Watch a Sliverback workspace directory and stream debounced working-tree edits
+ * to the daemon's ephemeral preview endpoint (`POST /v1/preview`).
+ */
+export function startWorkspaceWatch({
+  workspaceDir,
+  daemonUrl = 'http://127.0.0.1:47821',
+  daemonToken = '',
+  siteKey = '',
+  debounceMs = 120,
+  onSync = null,
+  storeDir = null,
+} = {}) {
+  if (!workspaceDir) {
+    throw new Error('workspaceDir is required');
+  }
+  const absDir = path.resolve(String(workspaceDir));
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    throw new Error(`Workspace directory does not exist: ${absDir}`);
+  }
+
+  const explicitSiteKey = String(siteKey || '').trim();
+  const resolvedSiteKey = explicitSiteKey || inferWorkspaceSiteKey(absDir, { storeDir });
+  if (!resolvedSiteKey || !isSiteKey(resolvedSiteKey)) {
+    throw new Error(`Unable to determine valid siteKey for workspace: ${absDir}`);
+  }
+
+  const baseUrl = String(daemonUrl || 'http://127.0.0.1:47821').trim().replace(/\/+$/, '');
+  const resolvedToken = resolveSliverbackAuthToken(storeDir, daemonToken);
+  const effectiveDebounce = Math.max(10, Number(debounceMs) || 120);
+
+  function buildHeaders(extra = {}) {
+    const h = { ...extra };
+    if (resolvedToken) {
+      h.Authorization = `Bearer ${resolvedToken}`;
+      h['X-Sliverback-Token'] = resolvedToken;
+    }
+    return h;
+  }
+
+  let stopped = false;
+  let debounceTimer = null;
+  let syncInFlight = false;
+  let resyncQueued = false;
+  const watchers = new Map(); // absPath -> FSWatcher
+
+  async function syncNow() {
+    if (stopped) {
+      return { ok: false, error: 'watcher_stopped', siteKey: resolvedSiteKey, fileCount: 0, elapsedMs: 0, paths: [] };
+    }
+    if (syncInFlight) {
+      resyncQueued = true;
+      return { ok: true, queued: true, siteKey: resolvedSiteKey, fileCount: 0, elapsedMs: 0, paths: [] };
+    }
+    syncInFlight = true;
+    const t0 = Date.now();
+    try {
+      const files = collectWorkspacePreviewFiles(absDir);
+      const paths = Object.keys(files).sort();
+      const resp = await fetch(`${baseUrl}/v1/preview`, {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ siteKey: resolvedSiteKey, files }),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10_000) : undefined,
+      });
+      let data = null;
+      try { data = await resp.json(); } catch {}
+      const elapsedMs = Date.now() - t0;
+      const result = {
+        ok: Boolean(resp.ok && data?.ok !== false),
+        status: resp.status,
+        siteKey: resolvedSiteKey,
+        fileCount: data?.fileCount ?? paths.length,
+        elapsedMs,
+        paths: Array.isArray(data?.paths) ? data.paths : paths,
+        ...(data?.updatedAt ? { updatedAt: data.updatedAt } : {}),
+        ...(!resp.ok || data?.ok === false ? { error: data?.error || `HTTP_${resp.status}` } : {}),
+      };
+      if (typeof onSync === 'function') {
+        try { onSync(result); } catch {}
+      }
+      return result;
+    } catch (err) {
+      const elapsedMs = Date.now() - t0;
+      const result = {
+        ok: false,
+        siteKey: resolvedSiteKey,
+        fileCount: 0,
+        elapsedMs,
+        paths: [],
+        error: String(err?.message || err),
+      };
+      if (typeof onSync === 'function') {
+        try { onSync(result); } catch {}
+      }
+      return result;
+    } finally {
+      syncInFlight = false;
+      if (resyncQueued && !stopped) {
+        resyncQueued = false;
+        scheduleSync();
+      }
+    }
+  }
+
+  function scheduleSync() {
+    if (stopped) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (!stopped) void syncNow();
+    }, effectiveDebounce);
+    if (typeof debounceTimer.unref === 'function') debounceTimer.unref();
+  }
+
+  function onFsEvent(baseRel, _eventType, filename) {
+    if (stopped) return;
+    if (filename) {
+      const rel = baseRel
+        ? `${baseRel}/${String(filename).replace(/\\/g, '/')}`
+        : String(filename).replace(/\\/g, '/');
+      if (shouldIgnoreRelPath(rel)) return;
+    }
+    scheduleSync();
+  }
+
+  function attachFallbackDirectoryWatchers(dirPath, relPrefix = '') {
+    if (stopped || watchers.has(dirPath)) return;
+    try {
+      const w = fs.watch(dirPath, { persistent: true }, (eventType, filename) => {
+        onFsEvent(relPrefix, eventType, filename);
+        if (filename) {
+          const childAbs = path.join(dirPath, String(filename));
+          const childRel = relPrefix ? `${relPrefix}/${String(filename)}` : String(filename);
+          if (!shouldIgnoreRelPath(childRel)) {
+            try {
+              if (fs.existsSync(childAbs) && fs.statSync(childAbs).isDirectory()) {
+                attachFallbackDirectoryWatchers(childAbs, childRel);
+              }
+            } catch {}
+          }
+        }
+      });
+      w.on('error', () => {
+        watchers.delete(dirPath);
+      });
+      watchers.set(dirPath, w);
+    } catch {
+      return;
+    }
+
+    try {
+      for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+        if (IGNORED_DIRS.has(ent.name)) continue;
+        const nextAbs = path.join(dirPath, ent.name);
+        const nextRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        attachFallbackDirectoryWatchers(nextAbs, nextRel);
+      }
+    } catch {}
+  }
+
+  // Prefer native recursive watch, with automatic per-directory fallback if unsupported
+  try {
+    const rootWatcher = fs.watch(absDir, { recursive: true, persistent: true }, (eventType, filename) => {
+      onFsEvent('', eventType, filename);
+    });
+    rootWatcher.on('error', () => {
+      watchers.delete(absDir);
+    });
+    watchers.set(absDir, rootWatcher);
+  } catch {
+    attachFallbackDirectoryWatchers(absDir, '');
+  }
+
+  async function stop() {
+    stopped = true;
+    resyncQueued = false;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    for (const w of watchers.values()) {
+      try { w.close(); } catch {}
+    }
+    watchers.clear();
+    try {
+      const resp = await fetch(`${baseUrl}/v1/preview?siteKey=${encodeURIComponent(resolvedSiteKey)}`, {
+        method: 'DELETE',
+        headers: buildHeaders(),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
+      });
+      let data = null;
+      try { data = await resp.json(); } catch {}
+      return {
+        ok: Boolean(resp.ok && data?.ok !== false),
+        siteKey: resolvedSiteKey,
+        cleared: Boolean(data?.cleared),
+      };
+    } catch (err) {
+      return { ok: false, siteKey: resolvedSiteKey, error: String(err?.message || err) };
+    }
+  }
+
+  return {
+    siteKey: resolvedSiteKey,
+    workspaceDir: absDir,
+    syncNow,
+    stop,
+  };
+}

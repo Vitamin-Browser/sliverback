@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Sliverback — Websites as Git Remotes",
+  "version": "0.1.0",
+  "description": "Mount any live website as a sliverback:// Git repository, edit locally in your coding agent, and live-rewrite it natively via Firefox webRequest.filterResponseData.",
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "webRequestFilterResponse",
+    "storage",
+    "tabs",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_title": "Sliverback — Mount & Live-Edit Site",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sliverback@sliverback.dev",
+      "strict_min_version": "115.0"
+    }
+  }
+}

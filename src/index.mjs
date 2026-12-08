@@ -1,0 +1,22 @@
+/**
+ * Sliverback — Public Programmatic API.
+ *
+ * Treat any live website as a Git remote (`sliverback://...`), recover readable source via
+ * `@vitamin-browser/sourcemedic`, edit locally in any coding agent, and publish live overrides
+ * straight into your browser (`open`, `attach`, `proxy`, Firefox & Chrome extensions).
+ */
+
+export * from './sliverback_store.mjs';
+export * from './reverse_splice_engine.mjs';
+export * from './ast_transform.mjs';
+export * from './ast_three_way_merge.mjs';
+export * from './sourcemedic_bridge.mjs';
+export * from './sliverback_daemon.mjs';
+export * from './change_history.mjs';
+export * from './cdp_interceptor.mjs';
+export * from './managed_session.mjs';
+export * from './chrome_attach.mjs';
+export * from './scoped_mitm_proxy.mjs';
+export * from './browser_driver.mjs';
+export * from './agent_handoff.mjs';
+export * from './workspace_watcher.mjs';

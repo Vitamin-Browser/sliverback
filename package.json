@@ -1,0 +1,68 @@
+{
+  "name": "sliverback",
+  "version": "0.1.0",
+  "description": "Treat any live website as a Git remote: capture & recover source with SourceMedic, edit locally in any coding agent, and git push live overrides straight into your browser.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./store": "./src/sliverback_store.mjs",
+    "./splice": "./src/reverse_splice_engine.mjs",
+    "./ast": "./src/ast_transform.mjs",
+    "./merge": "./src/ast_three_way_merge.mjs",
+    "./prenamer": "./src/deterministic_prenamer.mjs",
+    "./html": "./src/html_assets.mjs",
+    "./source-hooks": "./src/source_hooks.mjs",
+    "./ingestor": "./src/live_site_ingestor.mjs",
+    "./watch-loop": "./src/live_watch_loop.mjs",
+    "./wasm": "./src/wasm_hotswap.mjs",
+    "./sourcemedic": "./src/sourcemedic_bridge.mjs",
+    "./daemon": "./src/sliverback_daemon.mjs",
+    "./daemon-client": "./src/daemon_client.mjs",
+    "./changes": "./src/change_history.mjs",
+    "./browser": "./src/browser_driver.mjs",
+    "./observation": "./src/browser_observation_collector.mjs",
+    "./session": "./src/managed_session.mjs",
+    "./attach": "./src/chrome_attach.mjs",
+    "./proxy": "./src/scoped_mitm_proxy.mjs",
+    "./handoff": "./src/agent_handoff.mjs",
+    "./watcher": "./src/workspace_watcher.mjs",
+    "./git-remote": "./bin/git-remote-sliverback"
+  },
+  "bin": {
+    "sliverback": "./bin/sliverback.mjs",
+    "git-remote-sliverback": "./bin/git-remote-sliverback"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "extensions/firefox/",
+    "extensions/chrome/",
+    "extensions/build.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:extensions": "node extensions/build.mjs",
+    "start": "node bin/sliverback.mjs start"
+  },
+  "dependencies": {
+    "@babel/generator": "^8.1.4",
+    "@babel/parser": "^8.1.3",
+    "@babel/traverse": "^8.1.4",
+    "@babel/types": "^8.1.3",
+    "@jridgewell/gen-mapping": "0.3.13",
+    "@jridgewell/remapping": "^2.3.5",
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "@vitamin-browser/sourcemedic": "file:../sourcemedic",
+    "esbuild": "^0.28.2",
+    "js-beautify": "^2.0.3",
+    "magic-string": "^1.4.5",
+    "parse5": "^7.3.0"
+  }
+}

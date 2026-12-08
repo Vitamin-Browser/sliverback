@@ -1,0 +1,246 @@
+/**
+ * First-class integration bridge between Sliverback and `@vitamin-browser/sourcemedic`.
+ *
+ * Uses `createClient`, `mapAssets`, and `extractSources` from `@vitamin-browser/sourcemedic`
+ * to recover readable, verified JavaScript sources + Source Map v3 files for a mounted site,
+ * reusing prior recoveries across deploys so identifiers stay stable.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { createClient, extractSources } from '@vitamin-browser/sourcemedic';
+import { mapAssets } from '@vitamin-browser/sourcemedic/app';
+import {
+  createImmutableSnapshotRevision,
+  getSiteDir,
+  loadSiteHistory,
+  loadSnapshotFiles,
+} from './sliverback_store.mjs';
+
+export function resolveSourceMedicConfig(overrides = {}) {
+  const baseUrl = String(
+    overrides.baseUrl ||
+    process.env.SOURCEMEDIC_URL ||
+    process.env.SLIVERBACK_SOURCEMEDIC_URL ||
+    ''
+  ).trim().replace(/\/+$/, '');
+  const apiKey = String(
+    overrides.apiKey ||
+    process.env.SOURCEMEDIC_API_KEY ||
+    process.env.SLIVERBACK_SOURCEMEDIC_API_KEY ||
+    ''
+  ).trim();
+  const timeoutMs = Number(
+    overrides.timeoutMs ||
+    process.env.SOURCEMEDIC_TIMEOUT_MS ||
+    120_000
+  );
+  return { baseUrl, apiKey, timeoutMs };
+}
+
+/**
+ * Look up the newest prior SourceMedic map + pre-heal source for a file in a site's snapshot history.
+ */
+export function createSnapshotPriorLookup(siteKey, prevRev, { storeDir = null } = {}) {
+  const hist = loadSiteHistory(siteKey, storeDir);
+  const snapshotsDir = path.join(getSiteDir(siteKey, storeDir), 'snapshots');
+  const snaps = [...(hist?.snapshots || [])].reverse();
+
+  return (relPath) => {
+    const safe = String(relPath || '').replace(/^\/+/, '').replace(/\.\./g, '_');
+    for (const snap of snaps) {
+      if (snap.captureMethod !== 'sourcemedic_heal' || !snap.parent || snap.parent === prevRev) continue;
+      try {
+        const mapPath = path.join(snapshotsDir, snap.rev, '.sliverback', 'sourcemaps', `${safe}.map`);
+        const codePath = path.join(snapshotsDir, snap.parent, relPath);
+        const map = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
+        const code = fs.readFileSync(codePath, 'utf8');
+        if (map?.version === 3 && Array.isArray(map.sourcesContent) && code.trim()) {
+          return { code, source_map: map };
+        }
+      } catch { /* that revision did not map this file */ }
+    }
+    return null;
+  };
+}
+
+/**
+ * Heal all JavaScript assets in a mounted site's latest snapshot using `@vitamin-browser/sourcemedic`,
+ * committing a new immutable snapshot revision with verified `.map` files and updated `AGENTS.md`.
+ */
+export async function healMountedSite(siteKey, {
+  storeDir = null,
+  baseUrl,
+  apiKey,
+  timeoutMs,
+  mode = 'auto',
+  clusterMode = '',
+  screenshotDataUrl = '',
+  files = null,
+  requestId = '',
+  signal,
+  fetch: customFetch,
+  onProgress,
+} = {}) {
+  const cfg = resolveSourceMedicConfig({ baseUrl, apiKey, timeoutMs });
+  if (!cfg.baseUrl && !customFetch) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'sourcemedic_not_configured',
+      detail: 'Set SOURCEMEDIC_URL (e.g. http://127.0.0.1:47822) or pass --sourcemedic-url.',
+      siteKey,
+      healedFiles: [],
+    };
+  }
+
+  const hist = loadSiteHistory(siteKey, storeDir);
+  if (!hist || !hist.latest_upstream) {
+    return { ok: false, status: 404, error: 'site_not_found', siteKey, healedFiles: [] };
+  }
+  const prevRev = hist.latest_upstream;
+  const snapFiles = loadSnapshotFiles(siteKey, prevRev, storeDir);
+  const onlySet = Array.isArray(files) && files.length ? new Set(files.map((f) => String(f).replace(/^\/+/, ''))) : null;
+
+  const assets = [];
+  for (const [rel, content] of Object.entries(snapFiles)) {
+    if (rel.startsWith('.sliverback/')) continue;
+    if (!/\.(?:m?js|cjs|jsx|ts|tsx)$/i.test(rel)) continue;
+    if (onlySet && !onlySet.has(rel)) continue;
+    if (typeof content === 'string' && content.trim()) {
+      assets.push({ path: rel, code: content });
+    }
+  }
+  if (!assets.length) {
+    return { ok: true, status: 200, siteKey, rev: prevRev, prevRev, healedFiles: [] };
+  }
+
+  let pageHtml = typeof snapFiles['index.html'] === 'string' ? snapFiles['index.html'] : '';
+  if (!pageHtml) {
+    const htmlEntry = Object.entries(snapFiles).find(
+      ([rel, val]) => !rel.startsWith('.sliverback/') && /\.html?$/i.test(rel) && typeof val === 'string' && val.trim()
+    );
+    if (htmlEntry) pageHtml = htmlEntry[1];
+  }
+  const page = (pageHtml || hist.url)
+    ? { ...(pageHtml ? { html: pageHtml } : {}), ...(hist.url ? { url: hist.url } : {}) }
+    : undefined;
+
+  const client = createClient({
+    baseUrl: cfg.baseUrl || 'http://127.0.0.1:47822',
+    apiKey: cfg.apiKey || undefined,
+    timeoutMs: cfg.timeoutMs,
+    ...(customFetch ? { fetch: customFetch } : {}),
+  });
+
+  const prior = createSnapshotPriorLookup(siteKey, prevRev, { storeDir });
+  const updatedJsFiles = {};
+  const collectedManifests = {};
+  const collectedSourcemaps = {};
+  const fileErrors = [];
+  let completedFiles = 0;
+
+  onProgress?.({ completedFiles: 0, totalFiles: assets.length, currentFile: assets[0].path, healedFiles: [] });
+
+  let results;
+  try {
+    results = await mapAssets(client, assets, {
+      page,
+      screenshotDataUrl: screenshotDataUrl || undefined,
+      prior,
+      signal,
+      headers: requestId ? { 'X-Request-Id': requestId } : undefined,
+      options: {
+        mode,
+        ...(clusterMode ? { clusterMode } : {}),
+      },
+      onResult: (asset, result) => {
+        completedFiles++;
+        const extracted = extractSources(result, asset.path);
+        if (extracted) {
+          updatedJsFiles[asset.path] = extracted.primaryCode;
+          collectedSourcemaps[asset.path] = extracted.sourceMap;
+          collectedSourcemaps[`${asset.path}.shipped`] = extracted.sourceMap;
+          if (extracted.sources.length > 1) {
+            for (const [sPath, sCode] of Object.entries(extracted.files)) {
+              updatedJsFiles[sPath] = sCode;
+            }
+          }
+          collectedManifests[asset.path] = {
+            virtualPath: extracted.virtualPath,
+            origin: extracted.origin,
+            provenance: extracted.provenance,
+          };
+        } else {
+          fileErrors.push({
+            file: asset.path,
+            error: String(result?.error || 'empty_map_response'),
+          });
+        }
+        onProgress?.({
+          completedFiles,
+          totalFiles: assets.length,
+          currentFile: asset.path,
+          healedFiles: Object.keys(updatedJsFiles),
+        });
+      },
+    });
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 499,
+        cancelled: true,
+        error: 'heal_job_cancelled',
+        siteKey,
+        completedFiles,
+        totalFiles: assets.length,
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      error: String(err?.code || 'sourcemedic_request_failed'),
+      detail: String(err?.message || err),
+      siteKey,
+      healedFiles: [],
+    };
+  }
+
+  if (!Object.keys(updatedJsFiles).length) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'heal_failed_zero_files',
+      siteKey,
+      rev: prevRev,
+      healedFiles: [],
+      errors: fileErrors,
+    };
+  }
+
+  if (loadSiteHistory(siteKey, storeDir)?.latest_upstream !== prevRev) {
+    return { ok: false, status: 409, error: 'snapshot_changed_during_heal', siteKey };
+  }
+
+  const revRes = createImmutableSnapshotRevision(siteKey, updatedJsFiles, {
+    storeDir,
+    manifestsByPath: collectedManifests,
+    sourcemapsByPath: collectedSourcemaps,
+    captureMethod: 'sourcemedic_heal',
+  });
+  if (!revRes.ok) {
+    return { ok: false, status: 500, error: revRes.error || 'revision_commit_failed', siteKey };
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    siteKey,
+    rev: revRes.rev,
+    prevRev,
+    healedFiles: revRes.writtenFiles,
+    mappedCount: results.filter((r) => r?.ok).length,
+    ...(fileErrors.length ? { warnings: fileErrors } : {}),
+  };
+}

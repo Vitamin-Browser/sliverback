@@ -1,0 +1,318 @@
+#!/usr/bin/env node
+/**
+ * `git-remote-sliverback` — Custom Git Remote Helper (`sliverback://...`) for Sliverback.
+ *
+ * Allows ANY coding agent or developer to treat ANY live website as a standard Git repository:
+ *   export PATH="$PWD/sliverback/git-remote:$PATH"
+ *   git clone sliverback://https/example.com/ my-site
+ *   cd my-site && <agent edits src/...> && git commit -am "Improve UX" && git push origin main
+ *
+ * Implements the `gitremote-helpers(7)` import and push commands.
+ */
+
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  parseSliverbackUrl,
+  captureSiteSnapshot,
+  loadSiteHistory,
+  loadSnapshotFiles,
+  materializeAndPublishPush,
+  getSiteDir,
+  resolvePublicationPaths,
+} from '../src/sliverback_store.mjs';
+
+const remoteName = process.argv[2] || 'origin';
+const rawUrl = process.argv[3] || '';
+if (!rawUrl) {
+  process.stderr.write('usage: git-remote-sliverback <remote> <sliverback://url>\n');
+  process.exit(2);
+}
+
+const parsed = parseSliverbackUrl(rawUrl);
+
+function writeStdout(str) {
+  process.stdout.write(str);
+}
+
+function fastImportBlobAndFile(relPath, content) {
+  const buf = Buffer.from(String(content), 'utf8');
+  const cleanPath = relPath.replace(/^\/+/, '');
+  const quotedPath = cleanPath.replace(/["\\\x00-\x1f\x7f]/g, (char) =>
+    char === '"' || char === '\\' ? `\\${char}` : `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`);
+  return `M 100644 inline "${quotedPath}"\ndata ${buf.length}\n${content}\n`;
+}
+
+function readCommitTree(ref) {
+  const oid = execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
+    encoding: 'utf8',
+  }).trim();
+  const maxBuffer = 128 * 1024 * 1024;
+  const entries = execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', oid], {
+    encoding: 'utf8', maxBuffer,
+  }).split('\0').filter(Boolean).map((entry) => {
+    const tab = entry.indexOf('\t');
+    const [mode, type, hash] = entry.slice(0, tab).split(' ');
+    const file = entry.slice(tab + 1);
+    if (type !== 'blob' || !/^100[0-7]{3}$/.test(mode)) {
+      throw new Error(`The live workspace requires regular files: ${file}`);
+    }
+    return { file, hash };
+  });
+  const blobs = execFileSync('git', ['cat-file', '--batch'], {
+    input: entries.map(({ hash }) => `${hash}\n`).join(''), maxBuffer,
+  });
+  const files = Object.create(null);
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let offset = 0;
+  for (const { file, hash } of entries) {
+    const end = blobs.indexOf(0x0a, offset);
+    const [actual, type, size] = blobs.toString('utf8', offset, end).split(' ');
+    const stop = end + 1 + Number(size);
+    if (end < 0 || actual !== hash || type !== 'blob' || !Number.isSafeInteger(stop) || blobs[stop] !== 0x0a) {
+      throw new Error(`Could not read the Git blob for ${file}.`);
+    }
+    try {
+      files[file] = decoder.decode(blobs.subarray(end + 1, stop));
+    } catch {
+      throw new Error(`Live workspaces require UTF-8 text files: ${file}`);
+    }
+    offset = stop + 1;
+  }
+  const message = execFileSync('git', ['log', '-1', '--format=%B', oid], { encoding: 'utf8' }).trim();
+  return { files, message };
+}
+
+/**
+ * Interactive remote-helper command loop over stdin.
+ */
+export async function main() {
+  let cachedSnap = null;
+  let pendingBuf = Buffer.alloc(0);
+  let stdinClosed = false;
+  let waitResolve = null;
+
+  process.stdin.on('data', (chunk) => {
+    pendingBuf = Buffer.concat([pendingBuf, chunk]);
+    if (waitResolve) {
+      const fn = waitResolve;
+      waitResolve = null;
+      fn();
+    }
+  });
+  process.stdin.on('end', () => {
+    stdinClosed = true;
+    if (waitResolve) {
+      const fn = waitResolve;
+      waitResolve = null;
+      fn();
+    }
+  });
+
+  async function nextLine() {
+    while (true) {
+      const nl = pendingBuf.indexOf(0x0a);
+      if (nl >= 0) {
+        const line = pendingBuf.subarray(0, nl).toString('utf8').replace(/\r$/, '');
+        pendingBuf = pendingBuf.subarray(nl + 1);
+        return line;
+      }
+      if (stdinClosed) {
+        if (pendingBuf.length > 0) {
+          const line = pendingBuf.toString('utf8').replace(/\r$/, '');
+          pendingBuf = Buffer.alloc(0);
+          return line;
+        }
+        return null;
+      }
+      await new Promise((r) => { waitResolve = r; });
+    }
+  }
+
+  async function ensureSnapshot({ allowRecapture = false } = {}) {
+    if (cachedSnap) return cachedSnap;
+    const existingHistory = loadSiteHistory(parsed.siteKey);
+    const forceRecapture = allowRecapture && process.env.SLIVERBACK_FORCE_RECAPTURE === '1';
+    if (!forceRecapture && existingHistory?.latest_upstream) {
+      const snapDir = path.join(getSiteDir(parsed.siteKey), 'snapshots', existingHistory.latest_upstream);
+      if (fs.existsSync(snapDir)) {
+        cachedSnap = {
+          ok: true,
+          siteKey: parsed.siteKey,
+          url: existingHistory.url || parsed.targetUrl,
+          rev: existingHistory.latest_upstream,
+          existing: true,
+        };
+        return cachedSnap;
+      }
+    }
+    cachedSnap = await captureSiteSnapshot(rawUrl);
+    return cachedSnap;
+  }
+
+  const importBatch = [];
+
+  while (true) {
+    const line = await nextLine();
+    if (line === null) break;
+    const cmd = line.trim();
+
+    if (cmd === '') {
+      if (importBatch.length > 0) {
+        // Stream `git fast-import` history for all requested refs!
+        const snap = await ensureSnapshot();
+        const history = loadSiteHistory(parsed.siteKey) || {
+          latest_upstream: snap.rev,
+          snapshots: [{ rev: snap.rev, capturedAt: snap.originMeta?.capturedAt }],
+        };
+        const snaps = history.snapshots.length ? history.snapshots : [{ rev: snap.rev, capturedAt: new Date().toISOString() }];
+        writeStdout('feature done\n');
+        writeStdout('feature force\n');
+        let markCounter = 1;
+        const marksByRev = new Map();
+        let previousMark = null;
+        for (const sRec of snaps) {
+          const files = loadSnapshotFiles(parsed.siteKey, sRec.rev);
+          const epochSec = Math.floor(Date.parse(sRec.capturedAt) / 1000) || 1;
+          const msg = `Sliverback live capture ${parsed.targetUrl} (rev ${sRec.rev})`;
+          const msgBuf = Buffer.from(msg, 'utf8');
+          const curMark = markCounter++;
+          const parentMark = sRec.parent === undefined ? previousMark : marksByRev.get(sRec.parent);
+          if (!parentMark) writeStdout(`reset refs/sliverback/${remoteName}/upstream\n\n`);
+          writeStdout(`commit refs/sliverback/${remoteName}/upstream\n`);
+          writeStdout(`mark :${curMark}\n`);
+          writeStdout(`committer Sliverback <sliverback@sliverback.dev> ${epochSec} +0000\n`);
+          writeStdout(`data ${msgBuf.length}\n${msg}\n`);
+          if (parentMark) writeStdout(`from :${parentMark}\n`);
+          writeStdout('deleteall\n');
+          for (const rel of Object.keys(files).sort()) {
+            writeStdout(fastImportBlobAndFile(rel, files[rel]));
+          }
+          writeStdout('\n');
+          marksByRev.set(sRec.rev, curMark);
+          previousMark = curMark;
+        }
+        const upstreamMark = marksByRev.get(history.latest_upstream) || previousMark;
+        if (upstreamMark) writeStdout(`reset refs/sliverback/${remoteName}/upstream\nfrom :${upstreamMark}\n\n`);
+        // Point `main` at the latest live workspace (if pushed) or latest upstream snapshot
+        const targetRefs = new Set(importBatch);
+        if (targetRefs.has('refs/heads/main') && upstreamMark) {
+          const wsDir = resolvePublicationPaths(getSiteDir(parsed.siteKey), history)?.workspace;
+          if (wsDir && fs.existsSync(wsDir)) {
+            const wsFiles = {};
+            const walk = (d, pref = '') => {
+              for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+                const full = path.join(d, ent.name);
+                const rel = pref ? `${pref}/${ent.name}` : ent.name;
+                if (ent.isDirectory()) walk(full, rel);
+                else wsFiles[rel] = fs.readFileSync(full, 'utf8');
+              }
+            };
+            walk(wsDir);
+            if (Object.keys(wsFiles).length > 0) {
+              const epochSec = Math.floor(Date.parse(history.last_push_at) / 1000) || 1;
+              const liveBase = marksByRev.get(history.last_push_base_rev) || upstreamMark;
+              const msg = `Sliverback live agent workspace (${parsed.siteKey})`;
+              const msgBuf = Buffer.from(msg, 'utf8');
+              writeStdout(`commit refs/sliverback/${remoteName}/main\n`);
+              writeStdout(`committer Sliverback <sliverback@sliverback.dev> ${epochSec} +0000\n`);
+              writeStdout(`data ${msgBuf.length}\n${msg}\n`);
+              writeStdout(`from :${liveBase}\n`);
+              writeStdout('deleteall\n');
+              for (const rel of Object.keys(wsFiles).sort()) {
+                writeStdout(fastImportBlobAndFile(rel, wsFiles[rel]));
+              }
+              writeStdout('\n');
+            } else {
+              writeStdout(`reset refs/sliverback/${remoteName}/main\nfrom :${upstreamMark}\n\n`);
+            }
+          } else {
+            writeStdout(`reset refs/sliverback/${remoteName}/main\nfrom :${upstreamMark}\n\n`);
+          }
+        }
+        writeStdout('done\n');
+        importBatch.length = 0;
+        continue;
+      }
+      break;
+    }
+
+    if (cmd === 'capabilities') {
+      writeStdout('import\n');
+      writeStdout('push\n');
+      writeStdout(`refspec refs/heads/*:refs/sliverback/${remoteName}/*\n`);
+      writeStdout('\n');
+      continue;
+    }
+
+    if (cmd === 'list' || cmd === 'list for-push') {
+      await ensureSnapshot({ allowRecapture: cmd === 'list' });
+      writeStdout('? refs/heads/upstream\n');
+      writeStdout('? refs/heads/main\n');
+      writeStdout('@refs/heads/main HEAD\n');
+      writeStdout('\n');
+      continue;
+    }
+
+    if (cmd.startsWith('import ')) {
+      importBatch.push(cmd.slice(7).trim());
+      continue;
+    }
+
+    if (cmd.startsWith('push ')) {
+      const pushes = [];
+      let line = cmd;
+      while (line?.startsWith('push ')) {
+        const [src, dst] = line.slice(5).replace(/^\+/, '').split(':');
+        pushes.push({ src, dst });
+        line = await nextLine();
+      }
+      if (line !== '') throw new Error('Git ended the push command batch unexpectedly.');
+      if (pushes.length !== 1 || !pushes[0].src || pushes[0].dst !== 'refs/heads/main') {
+        process.stderr.write('[sliverback] Only a push to main can publish a live workspace. Branch and tag pushes and deletions are unsupported.\n');
+        for (const { dst } of pushes) writeStdout(`error ${dst} unsupported_ref\n`);
+        writeStdout('\n');
+        continue;
+      }
+
+      try {
+        const { files, message } = readCommitTree(pushes[0].src);
+        const pub = await materializeAndPublishPush(parsed.siteKey, files, { commitMessage: message });
+        if (pub.ok) {
+          const rebaseNote = pub.rebased ? `, rebased=${pub.rebasedFromRev}->${pub.upstreamRev}` : '';
+          process.stderr.write(`[sliverback] Published locally (${pub.mode}, rev=${pub.rev}, changed=${pub.changed_count}${rebaseNote}).\n`);
+          const browserStatus = pub.browser_loaded ? 'Browser loaded the revision.' :
+            pub.daemon_notified ? 'Waiting for browser acknowledgement.' : 'Browser reload could not be requested.';
+          process.stderr.write(`[sliverback] ${browserStatus}\n`);
+          writeStdout('ok refs/heads/main\n');
+        } else {
+          const reason = pub.error === 'workspace_changed'
+            ? 'The workspace changed during verification. Refresh your workspace and retry the push.'
+            : `Pre-Push Verification Gate stopped publication (${pub.error || 'pre_push_gate_rejected'}).`;
+          process.stderr.write(`[sliverback] ${reason}\n`);
+          for (const d of pub.diagnostics || []) {
+            const loc = d.line ? `:${d.line}${d.col ? `:${d.col}` : ''}` : '';
+            process.stderr.write(`  - ${d.file}${loc} [${d.kind}]: ${d.message}\n`);
+          }
+          writeStdout(`error refs/heads/main ${pub.error || pub.diagnostics?.[0]?.kind || 'pre_push_gate_rejected'}\n`);
+        }
+      } catch (error) {
+        process.stderr.write(`[sliverback] ${error.message}\n`);
+        writeStdout('error refs/heads/main publish_failed\n');
+      }
+      writeStdout('\n');
+      continue;
+    }
+
+    if (cmd.startsWith('option ')) {
+      writeStdout('unsupported\n');
+      continue;
+    }
+  }
+}
+
+if (!process.env.SLIVERBACK_EMBEDDED_ENTRY) main().catch((err) => {
+  process.stderr.write(`[git-remote-sliverback] error: ${err?.stack || err}\n`);
+  process.exit(1);
+});

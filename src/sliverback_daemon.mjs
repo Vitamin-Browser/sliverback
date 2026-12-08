@@ -1,0 +1,972 @@
+#!/usr/bin/env node
+/**
+ * Sliverback Core Companion Daemon (`127.0.0.1:47821`).
+ *
+ * Bridges `git-remote-sliverback`, `@vitamin-browser/sourcemedic`, managed/attached
+ * browser sessions, the scoped local MITM proxy, and Firefox/Chrome extensions.
+ *
+ * Security invariants:
+ *   - Loopback-only binding (`127.0.0.1`).
+ *   - Auto-provisioned 256-bit `0600` bearer token (`~/.sliverback/daemon.token`).
+ *   - Strict CORS rejecting untrusted web origins (`403`/`401`).
+ *   - Per-owner (`profileId` / `containerId`) store isolation.
+ *   - Composable via `extraRoutes(ctx)` for higher-level extensions.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  captureSiteSnapshot,
+  ensurePrivateDirectory,
+  getSiteDir,
+  getSliverbackHome,
+  isSiteKey,
+  loadSiteHistory,
+  loadSnapshotFiles,
+  parseSliverbackUrl,
+  resolveOwnerStoreDir,
+  resolvePublicationPaths,
+  rollbackPublication,
+  setSiteEnabled,
+  writeJsonAtomic,
+} from './sliverback_store.mjs';
+import {
+  findChangeById,
+  findChangeByIdempotencyKey,
+  listChanges,
+  recordChange,
+} from './change_history.mjs';
+import { healMountedSite, resolveSourceMedicConfig } from './sourcemedic_bridge.mjs';
+import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
+import { runHeadlessAgentSession } from './browser_driver.mjs';
+
+const DEFAULT_MAX_BODY_BYTES = Number(process.env.SLIVERBACK_MAX_BODY_BYTES || 16 * 1024 * 1024);
+const VALID_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set()) {
+  if (!html || !modifiedUrls.size) return html;
+  const targets = [...modifiedUrls].filter(Boolean);
+  return String(html).replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
+    const urlMatch = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
+    if (!urlMatch) return full;
+    const ref = urlMatch[2];
+    const matched = targets.some((u) => {
+      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
+      try {
+        return new URL(u).pathname === ref.split('?')[0];
+      } catch {
+        return false;
+      }
+    });
+    if (!matched) return full;
+    const cleaned = attrs.replace(/\s+\bintegrity\s*=\s*(["'])[^"']*\1/gi, '');
+    return `<${tag}${cleaned}>`;
+  });
+}
+
+function makeHttpError(statusCode, code, message) {
+  const err = new Error(message || code);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+function resolveRequestId(req) {
+  const incoming = String(req?.headers?.['x-request-id'] || '').trim();
+  return VALID_REQUEST_ID_RE.test(incoming) ? incoming : crypto.randomUUID();
+}
+
+function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+  return new Promise((resolve, reject) => {
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      req.resume();
+      reject(makeHttpError(413, 'payload_too_large', `Request body exceeds ${maxBytes} bytes`));
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (c) => {
+      if (settled) return;
+      total += c.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.resume();
+        reject(makeHttpError(413, 'payload_too_large', `Request body exceeds ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) { resolve({}); return; }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(makeHttpError(400, 'invalid_json', 'Request body must be valid JSON'));
+      }
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function safeTokenEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function isTrustedOrigin(origin) {
+  if (!origin) return true;
+  if (/^(?:moz-extension|chrome-extension|safari-web-extension):\/\//i.test(origin)) return true;
+  try {
+    const u = new URL(origin);
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function guessContentType(filePath, url = '') {
+  const sample = String(filePath || url || '').split('?')[0].toLowerCase();
+  if (sample.endsWith('.html') || sample.endsWith('.htm')) return 'text/html; charset=utf-8';
+  if (sample.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (sample.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (sample.endsWith('.svg')) return 'image/svg+xml';
+  if (sample.endsWith('.wasm')) return 'application/wasm';
+  if (sample.endsWith('.js') || sample.endsWith('.mjs') || sample.endsWith('.cjs')) return 'application/javascript; charset=utf-8';
+  return 'text/plain; charset=utf-8';
+}
+
+export function createSliverbackDaemon({
+  port = Number(process.env.SLIVERBACK_PORT || 47821),
+  host = '127.0.0.1',
+  storeDir = null,
+  token = null,
+  requireToken = true,
+  strictCors = true,
+  sourcemedicUrl = '',
+  sourcemedicApiKey = '',
+  extraRoutes = null,
+  onStart = null,
+  onStop = null,
+} = {}) {
+  const baseStoreDir = getSliverbackHome(storeDir);
+  ensurePrivateDirectory(baseStoreDir);
+
+  const tokenPath = path.join(baseStoreDir, 'daemon.token');
+  let activeToken = String(token || process.env.SLIVERBACK_AUTH_TOKEN || process.env.SLIVERBACK_DAEMON_TOKEN || '').trim();
+  if (!activeToken && requireToken) {
+    try {
+      if (fs.existsSync(tokenPath)) activeToken = fs.readFileSync(tokenPath, 'utf8').trim();
+    } catch {}
+    if (!activeToken) {
+      activeToken = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(tokenPath, `${activeToken}\n`, { encoding: 'utf8', mode: 0o600 });
+    }
+  }
+
+  let activeSourceMedicUrl = String(sourcemedicUrl || resolveSourceMedicConfig().baseUrl || '').trim().replace(/\/+$/, '');
+  let activeSourceMedicApiKey = String(sourcemedicApiKey || resolveSourceMedicConfig().apiKey || '').trim();
+
+  const sseClients = new Set();
+  const ephemeralPreviews = new Map(); // `${ownerDir}::${siteKey}` -> { files, updatedAt, urlMap }
+  const healJobs = new Map(); // jobId -> job state
+  let boundPort = port;
+  let server = null;
+
+  function resolveOwnerDir(req, { create = false } = {}) {
+    const profileId = String(req?.headers?.['x-sliverback-profile'] || req?.headers?.['x-vitamin-profile'] || '').trim();
+    const containerId = String(req?.headers?.['x-sliverback-container'] || req?.headers?.['x-vitamin-container'] || '').trim();
+    return resolveOwnerStoreDir(baseStoreDir, { profileId, containerId, create });
+  }
+
+  function listSitesInStore(ownerDir = baseStoreDir) {
+    const sitesRoot = path.join(ownerDir, 'sites');
+    if (!fs.existsSync(sitesRoot)) return [];
+    const out = [];
+    for (const ent of fs.readdirSync(sitesRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !isSiteKey(ent.name)) continue;
+      const hist = loadSiteHistory(ent.name, ownerDir);
+      if (!hist) continue;
+      const siteDir = getSiteDir(ent.name, ownerDir);
+      const pubPaths = resolvePublicationPaths(siteDir, hist);
+      const manifestPath = pubPaths?.manifest;
+      let overrideUrls = [];
+      try {
+        if (manifestPath && fs.existsSync(manifestPath)) {
+          const parsedOv = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const ovMap = (parsedOv && typeof parsedOv.overrides === 'object' && parsedOv.overrides) ? parsedOv.overrides : parsedOv;
+          overrideUrls = Object.entries(ovMap || {})
+            .filter(([, entry]) => entry && typeof entry.body === 'string' && entry.changed !== false)
+            .map(([u]) => u);
+        }
+      } catch {}
+      out.push({
+        siteKey: ent.name,
+        url: hist.url || '',
+        origin: hist.origin || '',
+        enabled: hist.enabled !== false,
+        latestUpstream: hist.latest_upstream || null,
+        latestPush: hist.latest_push || null,
+        activePublication: hist.active_publication || null,
+        overrideCount: overrideUrls.length,
+        overrideUrls,
+        cloneUrl: `sliverback://${String(hist.url || `https://${ent.name}/`).replace('://', '/')}`,
+        privacy: hist.privacy || { allowModelPageData: false },
+      });
+    }
+    return out.sort((a, b) => a.siteKey.localeCompare(b.siteKey));
+  }
+
+  function loadAllActiveOverrides(ownerDir = baseStoreDir) {
+    const overridesByUrl = new Map();
+    const sourcemapsByUrl = new Map();
+    const modifiedOrigins = new Map(); // origin -> Set<url>
+
+    for (const site of listSitesInStore(ownerDir)) {
+      if (!site.enabled) continue;
+      const siteDir = getSiteDir(site.siteKey, ownerDir);
+      const hist = loadSiteHistory(site.siteKey, ownerDir);
+      if (!hist) continue;
+      const pubPaths = resolvePublicationPaths(siteDir, hist);
+      const manifestPath = pubPaths?.manifest;
+
+      const addOriginUrl = (u) => {
+        try {
+          const orig = new URL(u).origin;
+          if (!modifiedOrigins.has(orig)) modifiedOrigins.set(orig, new Set());
+          modifiedOrigins.get(orig).add(u);
+        } catch {}
+      };
+
+      try {
+        if (manifestPath && fs.existsSync(manifestPath)) {
+          const parsedOv = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const ovMap = (parsedOv && typeof parsedOv.overrides === 'object' && parsedOv.overrides) ? parsedOv.overrides : parsedOv;
+          for (const [assetUrl, entry] of Object.entries(ovMap || {})) {
+            if (!entry || typeof entry.body !== 'string' || entry.changed === false) continue;
+            overridesByUrl.set(assetUrl, {
+              siteKey: site.siteKey,
+              url: assetUrl,
+              body: entry.body,
+              contentType: entry.content_type || entry.contentType || guessContentType(entry.virtual_path || entry.virtualPath, assetUrl),
+              virtualPath: entry.virtual_path || entry.virtualPath || '',
+              mode: entry.mode || 'override',
+              isPreview: false,
+            });
+            addOriginUrl(assetUrl);
+          }
+        }
+      } catch {}
+
+      // Overlay ephemeral working-tree preview (`sliverback watch`) on top of committed overrides
+      const prevKey = `${ownerDir}::${site.siteKey}`;
+      const preview = ephemeralPreviews.get(prevKey);
+      if (preview && preview.overrides) {
+        for (const [assetUrl, entry] of Object.entries(preview.overrides)) {
+          overridesByUrl.set(assetUrl, {
+            siteKey: site.siteKey,
+            url: assetUrl,
+            body: entry.body,
+            contentType: entry.contentType || guessContentType(entry.virtualPath, assetUrl),
+            virtualPath: entry.virtualPath || '',
+            mode: 'ephemeral_preview',
+            isPreview: true,
+          });
+          addOriginUrl(assetUrl);
+        }
+      }
+
+      // Source maps from latest snapshot
+      if (hist.latest_upstream && hist.asset_map) {
+        const smDir = path.join(siteDir, 'snapshots', hist.latest_upstream, '.sliverback', 'sourcemaps');
+        if (fs.existsSync(smDir)) {
+          for (const [assetUrl, vp] of Object.entries(hist.asset_map)) {
+            const safe = String(vp || '').replace(/^\/+/, '').replace(/\.\./g, '_');
+            const smFile = path.join(smDir, `${safe}.map`);
+            if (fs.existsSync(smFile)) {
+              sourcemapsByUrl.set(assetUrl, smFile);
+            }
+          }
+        }
+      }
+    }
+
+    return { overridesByUrl, sourcemapsByUrl, modifiedOrigins };
+  }
+
+  function findOverrideForUrl(targetUrl, ownerDir = baseStoreDir) {
+    const { overridesByUrl, modifiedOrigins } = loadAllActiveOverrides(ownerDir);
+    if (overridesByUrl.has(targetUrl)) return overridesByUrl.get(targetUrl);
+    // Match ignoring query string if exact match missed
+    const noQuery = String(targetUrl || '').split('?')[0].split('#')[0];
+    for (const [u, entry] of overridesByUrl.entries()) {
+      if (u.split('?')[0].split('#')[0] === noQuery) return entry;
+    }
+    // Check if this is an HTML document on a modified origin (needs SRI strip even if index.html wasn't edited)
+    try {
+      const orig = new URL(targetUrl).origin;
+      if (modifiedOrigins.has(orig)) {
+        return {
+          passthroughHtmlSriStrip: true,
+          modifiedUrls: [...modifiedOrigins.get(orig)],
+        };
+      }
+    } catch {}
+    return null;
+  }
+
+  function broadcastSse(event, data = {}) {
+    const frame = `event: ${event}\ndata: ${JSON.stringify({ ...data, timestamp: new Date().toISOString() })}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(frame); } catch { sseClients.delete(res); }
+    }
+  }
+
+  function sendJson(res, statusCode, payload, { requestId = '', origin = '' } = {}) {
+    const headers = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    };
+    if (requestId) headers['X-Request-Id'] = requestId;
+    if (origin && isTrustedOrigin(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+    }
+    res.writeHead(statusCode, headers);
+    res.end(JSON.stringify(payload));
+  }
+
+  function isAuthorized(req, urlObj) {
+    if (!requireToken) return true;
+    const authHdr = String(req.headers.authorization || '').trim();
+    const bearer = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : '';
+    const hdrTok = String(req.headers['x-sliverback-token'] || '').trim();
+    const queryTok = String(urlObj.searchParams.get('token') || '').trim();
+    const supplied = hdrTok || bearer || queryTok;
+    return safeTokenEqual(supplied, activeToken);
+  }
+
+  async function handleRequest(req, res) {
+    const requestId = resolveRequestId(req);
+    const origin = String(req.headers.origin || '').trim();
+    const u = new URL(req.url || '/', `http://${host}:${boundPort || 47821}`);
+
+    if (strictCors && origin && !isTrustedOrigin(origin)) {
+      sendJson(res, 403, { ok: false, error: 'forbidden_origin' }, { requestId });
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      const headers = {
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Sliverback-Token, X-Request-Id, X-Sliverback-Profile, X-Sliverback-Container, X-Vitamin-Profile, X-Vitamin-Container',
+        'Access-Control-Max-Age': '600',
+      };
+      if (origin && isTrustedOrigin(origin)) {
+        headers['Access-Control-Allow-Origin'] = origin;
+        headers['Vary'] = 'Origin';
+      }
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
+
+    const isPublic = u.pathname === '/v1/status' && u.searchParams.get('readiness') !== '1';
+    if (!isPublic && !isAuthorized(req, u)) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized' }, { requestId, origin });
+      return;
+    }
+
+    const ownerDir = resolveOwnerDir(req, { create: false });
+
+    try {
+      // Allow downstream layers (e.g. extensions/plugins) to intercept or extend routes cleanly
+      if (typeof extraRoutes === 'function') {
+        const handled = await extraRoutes({
+          req, res, url: u, requestId, origin, ownerDir, baseStoreDir,
+          sendJson: (status, payload) => sendJson(res, status, payload, { requestId, origin }),
+          readJsonBody: () => readJsonBody(req),
+          broadcastSse,
+          listSites: () => listSitesInStore(ownerDir),
+          loadAllActiveOverrides: () => loadAllActiveOverrides(ownerDir),
+          findOverrideForUrl: (targetUrl) => findOverrideForUrl(targetUrl, ownerDir),
+        });
+        if (handled) return;
+      }
+
+      if (u.pathname === '/v1/status' && req.method === 'GET') {
+        const sites = listSitesInStore(ownerDir);
+        sendJson(res, 200, {
+          ok: true,
+          service: 'sliverback-daemon',
+          port: boundPort,
+          storeDir: ownerDir,
+          authRequired: Boolean(requireToken),
+          sourcemedic: {
+            configured: Boolean(activeSourceMedicUrl),
+            baseUrl: activeSourceMedicUrl || null,
+          },
+          sseClients: sseClients.size,
+          sites,
+        }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/events' && req.method === 'GET') {
+        const headers = {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Request-Id': requestId,
+        };
+        if (origin && isTrustedOrigin(origin)) headers['Access-Control-Allow-Origin'] = origin;
+        res.writeHead(200, headers);
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, port: boundPort })}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (u.pathname === '/v1/override-manifest' && req.method === 'GET') {
+        const sites = listSitesInStore(ownerDir);
+        const manifest = sites.map((s) => ({
+          siteKey: s.siteKey,
+          url: s.url,
+          origin: s.origin,
+          enabled: s.enabled,
+          overrideUrls: s.overrideUrls,
+          hasPreview: ephemeralPreviews.has(`${ownerDir}::${s.siteKey}`),
+        }));
+        sendJson(res, 200, { ok: true, sites: manifest }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/override' && req.method === 'GET') {
+        const targetUrl = String(u.searchParams.get('url') || '').trim();
+        if (!targetUrl) {
+          sendJson(res, 400, { ok: false, error: 'missing_url' }, { requestId, origin });
+          return;
+        }
+        const match = findOverrideForUrl(targetUrl, ownerDir);
+        if (!match) {
+          sendJson(res, 404, { ok: false, hit: false, error: 'no_override' }, { requestId, origin });
+          return;
+        }
+        if (match.passthroughHtmlSriStrip) {
+          sendJson(res, 200, {
+            ok: true,
+            hit: false,
+            stripSriUrls: match.modifiedUrls,
+            relaxCsp: true,
+          }, { requestId, origin });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          hit: true,
+          siteKey: match.siteKey,
+          url: match.url,
+          body: match.body,
+          contentType: match.contentType,
+          virtualPath: match.virtualPath,
+          mode: match.mode,
+          isPreview: match.isPreview,
+          relaxCsp: true,
+        }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/sourcemap' && req.method === 'GET') {
+        const targetUrl = String(u.searchParams.get('url') || '').trim();
+        const { sourcemapsByUrl } = loadAllActiveOverrides(ownerDir);
+        const smFile = sourcemapsByUrl.get(targetUrl);
+        if (!smFile || !fs.existsSync(smFile)) {
+          sendJson(res, 404, { ok: false, error: 'sourcemap_not_found' }, { requestId, origin });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Request-Id': requestId,
+        });
+        res.end(fs.readFileSync(smFile));
+        return;
+      }
+
+      if (u.pathname === '/v1/capture' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const rawUrl = String(body.url || '').trim();
+        if (!rawUrl) {
+          sendJson(res, 400, { ok: false, error: 'missing_url' }, { requestId, origin });
+          return;
+        }
+        const parsed = parseSliverbackUrl(rawUrl, { storeDir: ownerDir });
+        const snap = await captureSiteSnapshot(parsed.targetUrl, {
+          storeDir: ownerDir,
+          useChrome: body.useChrome === true,
+          privilegedCapture: body.privilegedCapture || (body.html ? {
+            url: parsed.targetUrl,
+            html: body.html,
+            scripts: body.scripts || [],
+            styles: body.styles || [],
+            inlineScripts: body.inlineScripts || [],
+          } : null),
+          manifestsByPath: body.manifestsByPath || {},
+        });
+        const cloneUrl = `sliverback://${parsed.targetUrl.replace('://', '/')}`;
+        let healResult = null;
+        if (body.heal && activeSourceMedicUrl) {
+          healResult = await healMountedSite(parsed.siteKey, {
+            storeDir: ownerDir,
+            baseUrl: body.sourcemedicUrl || activeSourceMedicUrl,
+            apiKey: body.sourcemedicApiKey || activeSourceMedicApiKey,
+            requestId,
+          });
+        }
+        broadcastSse('site_captured', { siteKey: parsed.siteKey, url: parsed.targetUrl, rev: healResult?.rev || snap.rev });
+        sendJson(res, 200, {
+          ok: true,
+          siteKey: parsed.siteKey,
+          url: parsed.targetUrl,
+          cloneUrl,
+          rev: healResult?.rev || snap.rev,
+          captureMethod: snap.captureMethod,
+          files: Object.keys(snap.files || {}),
+          ...(healResult ? { heal: healResult } : {}),
+        }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/snapshot' && req.method === 'GET') {
+        const siteKey = String(u.searchParams.get('siteKey') || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const hist = loadSiteHistory(siteKey, ownerDir);
+        if (!hist) {
+          sendJson(res, 404, { ok: false, error: 'site_not_found' }, { requestId, origin });
+          return;
+        }
+        const rev = String(u.searchParams.get('rev') || hist.latest_upstream || '');
+        const files = rev ? loadSnapshotFiles(siteKey, rev, ownerDir) : {};
+        sendJson(res, 200, { ok: true, siteKey, rev, history: hist, files }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/site-source' && req.method === 'GET') {
+        const siteKey = String(u.searchParams.get('siteKey') || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const hist = loadSiteHistory(siteKey, ownerDir);
+        if (!hist || !hist.latest_upstream) {
+          sendJson(res, 404, { ok: false, error: 'site_not_found' }, { requestId, origin });
+          return;
+        }
+        const files = loadSnapshotFiles(siteKey, hist.latest_upstream, ownerDir);
+        sendJson(res, 200, {
+          ok: true,
+          siteKey,
+          url: hist.url,
+          rev: hist.latest_upstream,
+          files: Object.keys(files).filter((f) => !f.startsWith('.sliverback/')).sort(),
+        }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/heal-site' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const smUrl = String(body.sourcemedicUrl || activeSourceMedicUrl || '').trim();
+        const smKey = String(body.sourcemedicApiKey || activeSourceMedicApiKey || '').trim();
+        if (body.async) {
+          const jobId = `heal_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+          const ctrl = new AbortController();
+          const job = {
+            jobId,
+            siteKey,
+            status: 'running',
+            completedFiles: 0,
+            totalFiles: 0,
+            healedFiles: [],
+            startedAt: new Date().toISOString(),
+            controller: ctrl,
+          };
+          healJobs.set(jobId, job);
+          void healMountedSite(siteKey, {
+            storeDir: ownerDir,
+            baseUrl: smUrl,
+            apiKey: smKey,
+            mode: body.mode || 'auto',
+            clusterMode: body.clusterMode || '',
+            screenshotDataUrl: body.screenshotDataUrl || '',
+            files: body.files || null,
+            requestId,
+            signal: ctrl.signal,
+            onProgress: (p) => Object.assign(job, p),
+          }).then((result) => {
+            job.status = result.cancelled ? 'cancelled' : (result.ok ? 'completed' : 'failed');
+            job.result = result;
+            job.finishedAt = new Date().toISOString();
+            if (result.ok) broadcastSse('site_healed', { siteKey, rev: result.rev, healedFiles: result.healedFiles });
+          });
+          sendJson(res, 202, { ok: true, jobId, siteKey, status: 'running' }, { requestId, origin });
+          return;
+        }
+
+        const result = await healMountedSite(siteKey, {
+          storeDir: ownerDir,
+          baseUrl: smUrl,
+          apiKey: smKey,
+          mode: body.mode || 'auto',
+          clusterMode: body.clusterMode || '',
+          screenshotDataUrl: body.screenshotDataUrl || '',
+          files: body.files || null,
+          requestId,
+        });
+        if (result.ok) {
+          broadcastSse('site_healed', { siteKey, rev: result.rev, healedFiles: result.healedFiles });
+        }
+        sendJson(res, result.status || (result.ok ? 200 : 500), result, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname.startsWith('/v1/heal-jobs/')) {
+        const rest = u.pathname.slice('/v1/heal-jobs/'.length);
+        const [jobId, action] = rest.split('/');
+        const job = healJobs.get(jobId);
+        if (!job) {
+          sendJson(res, 404, { ok: false, error: 'heal_job_not_found' }, { requestId, origin });
+          return;
+        }
+        if (action === 'cancel' && req.method === 'POST') {
+          job.controller?.abort();
+          job.status = 'cancelled';
+          sendJson(res, 200, { ok: true, jobId, status: 'cancelled' }, { requestId, origin });
+          return;
+        }
+        const { controller: _c, ...publicJob } = job;
+        sendJson(res, 200, { ok: true, ...publicJob }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/toggle' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const hist = loadSiteHistory(siteKey, ownerDir);
+        if (!hist) {
+          sendJson(res, 404, { ok: false, error: 'site_not_found' }, { requestId, origin });
+          return;
+        }
+        const nextEnabled = typeof body.enabled === 'boolean' ? body.enabled : hist.enabled === false;
+        setSiteEnabled(siteKey, nextEnabled, { storeDir: ownerDir });
+        broadcastSse('site_toggled', { siteKey, enabled: nextEnabled });
+        sendJson(res, 200, { ok: true, siteKey, enabled: nextEnabled }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/notify-push' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const change = recordChange(ownerDir, siteKey, {
+          kind: 'git_push',
+          summary: String(body.message || 'Published Git revision'),
+          baseRevision: body.prevPublicationId || null,
+          resultingRevision: body.publicationId || body.rev || null,
+          requestId,
+        });
+        broadcastSse('push_published', {
+          siteKey,
+          publicationId: body.publicationId || null,
+          overrideCount: Number(body.overrideCount || 0),
+          overrideUrls: body.overrideUrls || [],
+          message: body.message || '',
+        });
+        sendJson(res, 200, { ok: true, siteKey, acknowledged: sseClients.size > 0, clients: sseClients.size, change }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/sites/publication-loaded' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        broadcastSse('publication_loaded', body);
+        sendJson(res, 200, { ok: true }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/sites/rollback-publication' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const resRb = rollbackPublication(siteKey, {
+          storeDir: ownerDir,
+          expectedPublicationId: body.expectedPublicationId,
+        });
+        if (!resRb.ok) {
+          sendJson(res, 400, resRb, { requestId, origin });
+          return;
+        }
+        broadcastSse('push_published', { siteKey, rollback: true, publicationId: resRb.publicationId || null });
+        sendJson(res, 200, resRb, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/sites/purge' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const siteDir = getSiteDir(siteKey, ownerDir);
+        ephemeralPreviews.delete(`${ownerDir}::${siteKey}`);
+        if (fs.existsSync(siteDir)) fs.rmSync(siteDir, { recursive: true, force: true });
+        broadcastSse('site_purged', { siteKey });
+        sendJson(res, 200, { ok: true, siteKey, purged: true }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/sites/privacy' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const hist = loadSiteHistory(siteKey, ownerDir);
+        if (!hist) {
+          sendJson(res, 404, { ok: false, error: 'site_not_found' }, { requestId, origin });
+          return;
+        }
+        hist.privacy = { allowModelPageData: Boolean(body.allowModelPageData) };
+        writeJsonAtomic(path.join(getSiteDir(siteKey, ownerDir), 'history.json'), hist);
+        sendJson(res, 200, { ok: true, siteKey, privacy: hist.privacy }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/changes' && req.method === 'GET') {
+        const siteKey = String(u.searchParams.get('siteKey') || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const limit = Math.max(1, Math.min(200, Number(u.searchParams.get('limit') || 50)));
+        const changes = listChanges(ownerDir, siteKey, { limit });
+        sendJson(res, 200, { ok: true, siteKey, changes }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/changes/rollback' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const target = body.changeId ? findChangeById(ownerDir, siteKey, body.changeId) : null;
+        if (body.idempotencyKey) {
+          const existing = findChangeByIdempotencyKey(ownerDir, siteKey, body.idempotencyKey);
+          if (existing) {
+            sendJson(res, 200, { ok: true, idempotent: true, change: existing }, { requestId, origin });
+            return;
+          }
+        }
+        const rb = rollbackPublication(siteKey, { storeDir: ownerDir });
+        if (!rb.ok) {
+          sendJson(res, 400, rb, { requestId, origin });
+          return;
+        }
+        const change = recordChange(ownerDir, siteKey, {
+          kind: 'rollback',
+          summary: target ? `Rolled back ${target.id}` : 'Rolled back latest publication',
+          resultingRevision: rb.publicationId || null,
+          requestId,
+          idempotencyKey: body.idempotencyKey || '',
+        });
+        broadcastSse('push_published', { siteKey, rollback: true });
+        sendJson(res, 200, { ok: true, ...rb, change }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/preview' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const siteKey = String(body.siteKey || '').trim();
+        if (!isSiteKey(siteKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_site_key' }, { requestId, origin });
+          return;
+        }
+        const hist = loadSiteHistory(siteKey, ownerDir);
+        if (!hist) {
+          sendJson(res, 404, { ok: false, error: 'site_not_found' }, { requestId, origin });
+          return;
+        }
+        const assetMap = hist.asset_map || {};
+        const pathToUrl = Object.create(null);
+        for (const [assetUrl, vp] of Object.entries(assetMap)) {
+          pathToUrl[String(vp).replace(/^\/+/, '')] = assetUrl;
+        }
+        const overrides = Object.create(null);
+        for (const [rel, content] of Object.entries(body.files || {})) {
+          if (typeof content !== 'string') continue;
+          const clean = String(rel).replace(/^\/+/, '');
+          const assetUrl = pathToUrl[clean] || (clean === 'index.html' ? hist.url : '');
+          if (!assetUrl) continue;
+          overrides[assetUrl] = {
+            body: content,
+            contentType: guessContentType(clean, assetUrl),
+            virtualPath: clean,
+          };
+        }
+        ephemeralPreviews.set(`${ownerDir}::${siteKey}`, { overrides, updatedAt: Date.now() });
+        broadcastSse('preview_updated', { siteKey, overrideUrls: Object.keys(overrides) });
+        sendJson(res, 200, { ok: true, siteKey, overrideCount: Object.keys(overrides).length }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/preview' && req.method === 'DELETE') {
+        const siteKey = String(u.searchParams.get('siteKey') || '').trim();
+        if (siteKey) {
+          ephemeralPreviews.delete(`${ownerDir}::${siteKey}`);
+        } else {
+          for (const k of [...ephemeralPreviews.keys()]) {
+            if (k.startsWith(`${ownerDir}::`)) ephemeralPreviews.delete(k);
+          }
+        }
+        broadcastSse('preview_cleared', { siteKey: siteKey || '*' });
+        sendJson(res, 200, { ok: true, cleared: true }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/agents/detected' && req.method === 'GET') {
+        sendJson(res, 200, detectInstalledAgents(), { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/agents/handoff' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await launchAgentHandoff({
+          agent: body.agent || 'auto',
+          workspaceDir: body.workspaceDir,
+          siteKey: body.siteKey || '',
+          url: body.url || '',
+          cloneUrl: body.cloneUrl || '',
+          task: body.task || '',
+          daemonUrl: `http://${host}:${boundPort}`,
+          dryRun: Boolean(body.dryRun),
+          prepareOnly: Boolean(body.prepareOnly),
+        });
+        sendJson(res, out.ok ? 200 : 400, out, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/agent/screenshot' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await runHeadlessAgentSession(body);
+        sendJson(res, result.ok ? 200 : 400, result, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/tools/doctor' && req.method === 'GET') {
+        sendJson(res, 200, await runSliverbackDoctor(), { requestId, origin });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'not_found', path: u.pathname }, { requestId, origin });
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err?.code || 'internal_error',
+        detail: String(err?.message || err),
+      }, { requestId, origin });
+    }
+  }
+
+  return {
+    get token() { return activeToken; },
+    get tokenPath() { return tokenPath; },
+    get storeDir() { return baseStoreDir; },
+    get port() { return boundPort; },
+    setSourceMedicConfig({ baseUrl, apiKey } = {}) {
+      if (baseUrl !== undefined) activeSourceMedicUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
+      if (apiKey !== undefined) activeSourceMedicApiKey = String(apiKey || '').trim();
+    },
+    listSites: (dir) => listSitesInStore(dir || baseStoreDir),
+    loadAllActiveOverrides: (dir) => loadAllActiveOverrides(dir || baseStoreDir),
+    findOverrideForUrl: (targetUrl, dir) => findOverrideForUrl(targetUrl, dir || baseStoreDir),
+    broadcastSse,
+    async start() {
+      server = http.createServer((req, res) => { void handleRequest(req, res); });
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          const addr = server.address();
+          boundPort = typeof addr === 'object' && addr ? addr.port : port;
+          writeJsonAtomic(path.join(baseStoreDir, 'daemon.json'), {
+            port: boundPort,
+            host,
+            pid: process.pid,
+            startedAt: new Date().toISOString(),
+          });
+          resolve();
+        });
+      });
+      if (typeof onStart === 'function') await onStart({ port: boundPort, host, token: activeToken, storeDir: baseStoreDir });
+      return { port: boundPort, host, token: activeToken, tokenPath };
+    },
+    async stop() {
+      for (const res of sseClients) {
+        try { res.end(); } catch {}
+      }
+      sseClients.clear();
+      if (typeof onStop === 'function') await onStop();
+      if (server) {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(() => resolve()));
+        server = null;
+      }
+    },
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const daemon = createSliverbackDaemon({
+    requireToken: process.env.SLIVERBACK_INSECURE_NO_AUTH !== '1',
+    strictCors: process.env.SLIVERBACK_INSECURE_NO_AUTH !== '1',
+  });
+  daemon.start().then((info) => {
+    process.stdout.write(JSON.stringify({ ok: true, service: 'sliverback-daemon', ...info }) + '\n');
+  });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => daemon.stop().then(() => process.exit(0)));
+  }
+}

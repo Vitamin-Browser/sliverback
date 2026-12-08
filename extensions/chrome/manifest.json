@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "125",
+  "name": "Sliverback — Websites as Git Remotes",
+  "version": "0.1.0",
+  "description": "Mount any live website as a sliverback:// Git repository, edit locally in your coding agent, and apply live overrides via chrome.debugger CDP or scoped local MITM proxy.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "activeTab",
+    "webNavigation",
+    "debugger",
+    "proxy",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Sliverback — Mount & Live-Edit Site",
+    "default_popup": "popup.html"
+  }
+}

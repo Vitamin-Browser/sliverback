@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Sliverback</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; width: 350px; margin: 0; padding: 14px; background: #0f1115; color: #e6e9ef; font-size: 13px; }
+    h1 { font-size: 15px; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #1f2937; color: #9ca3af; }
+    .badge.ok { background: #064e3b; color: #6ee7b7; }
+    .badge.err { background: #7f1d1d; color: #fca5a5; }
+    .card { background: #161922; border: 1px solid #262b38; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+    button.secondary { background: #272d3d; color: #d1d5db; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+    input, select { width: 100%; box-sizing: border-box; background: #0f1115; color: #e6e9ef; border: 1px solid #30374a; border-radius: 6px; padding: 5px 8px; font-size: 12px; margin-top: 4px; }
+    code { display: block; background: #0b0d11; padding: 6px; border-radius: 6px; font-size: 11px; word-break: break-all; margin-top: 6px; color: #93c5fd; }
+    .site { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid #232836; }
+    .site:last-child { border-bottom: 0; }
+    .muted { color: #9ca3af; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <h1>Sliverback <span id="statusBadge" class="badge">Connecting…</span></h1>
+  <div class="card">
+    <div id="tabUrl" class="muted">Loading current tab…</div>
+    <div class="row">
+      <button id="mountBtn">Mount Site</button>
+      <button id="copyBtn" class="secondary">Copy git clone</button>
+      <button id="healBtn" class="secondary">Heal (SourceMedic)</button>
+    </div>
+    <code id="cloneCmd" style="display:none;"></code>
+    <div id="feedback" class="muted" style="margin-top:6px;"></div>
+  </div>
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:4px;">Chromium Delivery Mode</div>
+    <select id="deliveryMode">
+      <option value="debugger">chrome.debugger CDP (zero proxy; shows debug banner)</option>
+      <option value="proxy">Scoped MITM Proxy PAC (DevTools friendly; requires sliverback proxy)</option>
+    </select>
+    <div id="modeNote" class="muted" style="margin-top:5px;"></div>
+  </div>
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:4px;">Mounted Sites</div>
+    <div id="sitesList" class="muted">None yet.</div>
+  </div>
+  <details class="card">
+    <summary style="cursor:pointer;font-weight:600;">Daemon & Proxy Settings</summary>
+    <input id="daemonBase" placeholder="http://127.0.0.1:47821" />
+    <input id="daemonToken" type="password" placeholder="Bearer token (~/.sliverback/daemon.token)" />
+    <input id="proxyPort" type="number" placeholder="18777" />
+    <div class="row">
+      <label class="muted"><input id="killSwitch" type="checkbox" style="width:auto;" /> Pause all overrides</label>
+      <button id="saveBtn" class="secondary" style="margin-left:auto;">Save</button>
+    </div>
+  </details>
+  <script src="popup.js"></script>
+</body>
+</html>
