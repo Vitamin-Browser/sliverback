@@ -1,8 +1,10 @@
 # Sliverback
 
-**Treat any live website as a Git remote.**
+**A modern, agentic Greasemonkey: make the web your own.**
 
-Clone any live website with `sliverback clone` (or `git clone sliverback://...`), recover readable source code and byte-accurate Source Maps via [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic), edit locally in Claude Code, Codex, Cursor, or your editor, verify visually in a real browser, and `git push` live overrides straight into Chrome or Firefox—with CSS hot-swap, security gating, 3-way AST rebasing, and instant rollback.
+Greasemonkey let you rewrite the web with userscripts. Sliverback does it with your coding agent. Ask Claude Code, Codex or Cursor to add the feature a site is missing, remove what annoys you, or fix what's broken, and the change goes live in your own browser and stays there, on real sites, with their real code.
+
+It works by treating any live website as a Git remote. Clone any live website with `sliverback clone` (or `git clone sliverback://...`), recover readable source code and byte-accurate Source Maps via [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic), edit locally in Claude Code, Codex, Cursor, or your editor, verify visually in a real browser, and `git push` live overrides straight into Chrome or Firefox—with CSS hot-swap, security gating, 3-way AST rebasing, and instant rollback.
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Sliverback live workflow: clone a live website, edit locally, git push live overrides, and hot-swap CSS without losing SPA state" width="960" />
@@ -12,7 +14,7 @@ Clone any live website with `sliverback clone` (or `git clone sliverback://...`)
 
 ## Why Sliverback?
 
-DevTools overrides are fragile, userscripts fight minified bundles, and coding agents have no clean way to read, edit, and verify live websites. **Sliverback turns the live web into a normal Git repository** so both humans and coding agents can work with tools they already master:
+Userscripts were the original way to make a site your own, but they bolt code onto the outside of minified bundles they can't read, and they break whenever the site changes. DevTools overrides vanish with the tab. And coding agents have no clean way to read, edit and verify a live website. **Sliverback turns the live web into a normal Git repository**: your agent edits the site's actual (recovered, readable) source, checks the result in a real browser, and pushes it live, so you and your agent can work with tools you already know:
 
 - **Prototype fixes on live production apps** without waiting for local stacks, Docker compose, or staging deploys—then share your exact commits as a `.sliverback.patch` file.
 - **Customize tools you use every day**: add keyboard shortcuts, declutter noisy banners, ship dark mode, or patch broken third-party UIs—surviving reloads, SRI hashes, CSP headers, and even upstream asset-hash redeploys.
