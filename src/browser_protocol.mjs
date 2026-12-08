@@ -724,7 +724,7 @@ export function buildBrowserLaunchArgs({
  * @param {{width:number,height:number}} [opts.windowSize]  Chromium `--window-size`
  * @param {boolean} [opts.noSandbox]          Chromium `--no-sandbox` (default: auto for root / containers)
  * @param {boolean} [opts.blockExternalNetwork]  route all non-loopback traffic to a dead proxy
- * @param {number} [opts.startupTimeoutMs=15000]
+ * @param {number} [opts.startupTimeoutMs=30000]
  * @param {number|(() => number)} [opts.commandTimeoutMs=30000]  default per-command timeout of the connection
  * @param {number} [opts.gracefulCloseMs]     how long `close()` waits after the protocol close command
  *                                            (default 1500, 5000 for persistent profiles)
@@ -745,7 +745,7 @@ export async function launchBrowser({
   windowSize = null,
   noSandbox = undefined,
   blockExternalNetwork = false,
-  startupTimeoutMs = 15000,
+  startupTimeoutMs = 30000,
   commandTimeoutMs = 30000,
   gracefulCloseMs = undefined,
 } = {}) {
@@ -767,7 +767,7 @@ export async function launchBrowser({
     if (!bin) throw browserNotFoundError(eng, bins);
   }
 
-  const deadline = Date.now() + (Number(startupTimeoutMs) > 0 ? Number(startupTimeoutMs) : 15000);
+  const deadline = Date.now() + (Number(startupTimeoutMs) > 0 ? Number(startupTimeoutMs) : 30000);
   const remaining = () => Math.max(1, deadline - Date.now());
   const temporaryProfile = !profileDir;
   const dir = temporaryProfile
@@ -850,7 +850,9 @@ export async function launchBrowser({
       const startCode = isFirefox ? 'firefox_bidi_start_timeout' : 'chrome_start_timeout';
       const timer = setTimeout(
         () => reject(codedError(startCode, `${startCode}: ${output.slice(-260)}`)),
-        Math.min(isFirefox ? 15000 : 12000, remaining())
+        // The caller's startup budget is the limit: cold starts (first run, fresh font/profile
+        // caches, small CI machines) routinely take longer than a warm launch.
+        remaining()
       );
       const re = isFirefox ? /WebDriver BiDi listening on (ws:\/\/[^\s]+)/i : /DevTools listening on (ws:\/\/[^\s]+)/;
       const check = () => {
