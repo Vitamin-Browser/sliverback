@@ -7,12 +7,22 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      dist_tag_version:
+        description: 'Move a dist-tag instead of verifying: the published version to point it at (e.g. 0.1.0-alpha.0)'
+        required: false
+        default: ''
+      dist_tag:
+        description: 'The dist-tag to move'
+        required: false
+        default: latest
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_dispatch' || inputs.dist_tag_version == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -76,3 +86,27 @@ jobs:
           assets=(extensions/dist/*.zip extensions/dist/*.xpi)
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             $([[ "$NPM_DIST_TAG" == next ]] && echo --prerelease) "${assets[@]}"
+
+  # Moving a dist-tag needs 2FA from a terminal; through Trusted Publishing (whose entry allows
+  # `npm dist-tag` for this workflow file) it needs none. Run from the Actions tab or
+  # `gh workflow run release.yml -f dist_tag_version=<version> -f dist_tag=latest`.
+  dist-tag:
+    if: github.event_name == 'workflow_dispatch' && inputs.dist_tag_version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - name: Move the dist-tag with npm Trusted Publishing
+        env:
+          VERSION: ${{ inputs.dist_tag_version }}
+          TAG: ${{ inputs.dist_tag }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "::error::not a version: $VERSION"; exit 1; }
+          [[ "$TAG" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::not a dist-tag: $TAG"; exit 1; }
+          npx --yes npm@latest dist-tag add "@vitamin-browser/sliverback@$VERSION" "$TAG"
+          npx --yes npm@latest dist-tag ls @vitamin-browser/sliverback
