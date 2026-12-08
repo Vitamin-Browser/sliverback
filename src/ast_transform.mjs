@@ -139,7 +139,12 @@ export function applyJsManifest(normalizedCode, bindingsMap = {}, {
   const hasProps = propRenames && Object.keys(propRenames).length > 0;
   if (!hasBindings && !hasProps) {
     stats.syntax_verified = true;
-    return { ok: true, code: src, sourcemap: normSourceMap, stats };
+    const identityMap = normSourceMap || new MagicString(src).generateMap({
+      source: virtualPath,
+      includeContent: true,
+      hires: true,
+    });
+    return { ok: true, code: src, sourcemap: identityMap, stats };
   }
 
   let ast;
@@ -149,15 +154,18 @@ export function applyJsManifest(normalizedCode, bindingsMap = {}, {
     return { ok: false, code: src, sourcemap: null, stats, error: String(err?.message || err) };
   }
 
-  // Collect bindings by name (and line-keyed `name@line` if supplied)
+  // Collect bindings by scope-prefixed `s0:name`, line-keyed `name@line`, or plain `name`
   const visitedScopes = new Set();
   const renamesToApply = [];
+  let nextScopeIdx = 0;
   const collectScope = (scope) => {
     if (!scope || visitedScopes.has(scope)) return;
     visitedScopes.add(scope);
+    const scopeId = `s${nextScopeIdx++}`;
     for (const [name, binding] of Object.entries(scope.bindings)) {
       const line = binding.identifier?.loc?.start?.line;
       const target =
+        bindingsMap[`${scopeId}:${name}`] ||
         (line && bindingsMap[`${name}@${line}`]) ||
         bindingsMap[name];
       if (!target || typeof target !== 'string' || target === name) continue;

@@ -554,5 +554,7 @@ export function createScopedMitmProxy({
   };
 }
 
-// Backwards-compatible alias for Vitamin callers previously importing `createCompanionDaemon`
-export const createCompanionDaemon = createScopedMitmProxy;
+// Backwards-compatible alias for legacy blind-tunnel callers
+export function createCompanionDaemon(opts = {}) {
+  return createScopedMitmProxy({ enableHttpsMitm: false, ...opts });
+}
