@@ -285,6 +285,10 @@ export async function main() {
           const browserStatus = pub.browser_loaded ? 'Browser loaded the revision.' :
             pub.daemon_notified ? 'Waiting for browser acknowledgement.' : 'Browser reload could not be requested.';
           process.stderr.write(`[sliverback] ${browserStatus}\n`);
+          for (const err of pub.recent_errors || []) {
+            process.stderr.write(`[sliverback:browser:${err.kind || 'error'}] ${err.message}\n`);
+            if (err.hint) process.stderr.write(`  hint: ${err.hint}\n`);
+          }
           writeStdout('ok refs/heads/main\n');
         } else {
           const reason = pub.error === 'workspace_changed'

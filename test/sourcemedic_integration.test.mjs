@@ -29,7 +29,7 @@ test('heals mounted site via @vitamin-browser/sourcemedic and reuses prior on su
     }
   });
   await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
-  t.after(() => site.close());
+  t.after(() => { site.closeAllConnections?.(); site.close(); });
   const siteUrl = `http://127.0.0.1:${site.address().port}/`;
 
   // Mock SourceMedic HTTP service validating `@vitamin-browser/sourcemedic` app-map wire contract

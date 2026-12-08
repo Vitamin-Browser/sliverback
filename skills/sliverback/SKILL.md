@@ -51,4 +51,9 @@ git add -A && git commit -m "Describe the change" && git push origin main
 | `sliverback screenshot --out ./shot.png` | Render current workspace edits over the live site to PNG |
 | `sliverback diff --out-dir ./diff` | Capture before/after PNGs + pixel diff against upstream |
 | `sliverback changes --json` | List recorded pushes and rollbacks |
+| `sliverback clone --from-browser [dir]` | Clone an already-logged-in, auth-gated, or dynamically loaded tab straight from open Chrome |
+| `sliverback capture-live --merge` | Capture lazy SPA route chunks loaded in your open browser and merge them into the current site |
+| `sliverback logs [--follow] [--json]` | Inspect live browser console errors, uncaught exceptions, and SSR hydration warnings |
+| `sliverback export-patch --out fix.patch` | Export shareable commits as a portable `.sliverback.patch` bundle |
+| `sliverback import-patch fix.patch --push` | Apply a shared patch (with 3-way merge) and optionally push live |
 | `sliverback rollback-publication` | Instantly restore the previous publication |

@@ -91,7 +91,7 @@ export async function attachSliverbackFirefoxBidi({
 
   await bidi.send('session.new', { capabilities: {} });
   await bidi.send('session.subscribe', {
-    events: ['network.beforeRequestSent', 'browsingContext.load'],
+    events: ['network.beforeRequestSent', 'browsingContext.load', 'log.entryAdded'],
   });
 
   const tree = await bidi.send('browsingContext.getTree', {});
@@ -138,6 +138,25 @@ export async function attachSliverbackFirefoxBidi({
   await bidi.send('network.addIntercept', { phases: ['beforeRequestSent'] });
 
   bidi.onEvent(async (ev) => {
+    if (ev.method === 'log.entryAdded') {
+      const p = ev.params || {};
+      const level = String(p.level || 'info');
+      const text = String(p.text || '');
+      if (daemonUrl && (level === 'error' || /hydration|did not match|mismatch/i.test(text))) {
+        void fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/telemetry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({
+            level,
+            kind: p.type === 'javascript' ? 'exception' : 'console_error',
+            message: text,
+            url: p.source?.context || '',
+          }),
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
+      return;
+    }
     if (ev.method !== 'network.beforeRequestSent') return;
     const params = ev.params || {};
     if (!params.isBlocked) return;
@@ -175,13 +194,16 @@ export async function attachSliverbackFirefoxBidi({
         return;
       }
 
-      if (Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length) {
-        // Fetch upstream HTML, strip SRI & <meta CSP>, drop CSP response headers
+      if ((Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length)) {
+        // Fetch upstream HTML, strip SRI & <meta CSP>, splice nonce-safe inline scripts, drop CSP headers
         const up = await fetch(reqUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
         const ct = up.headers.get('content-type') || '';
         if (/^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct)) {
           const rawHtml = await up.text();
-          const cleaned = rewriteHtmlForOverrides(rawHtml, new Set(ov.stripSriUrls), { stripMetaCsp: true });
+          const cleaned = rewriteHtmlForOverrides(rawHtml, new Set(ov.stripSriUrls || []), {
+            stripMetaCsp: true,
+            inlinePatches: ov.inlinePatches || [],
+          });
           const headers = [];
           for (const [k, v] of up.headers.entries()) {
             const lk = k.toLowerCase();

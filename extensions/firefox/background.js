@@ -59,9 +59,23 @@ async function daemonFetch(urlPath, init = {}, timeoutMs = API_TIMEOUT_MS) {
   });
 }
 
-function stripSriAttributes(html, modifiedUrls = []) {
+function spliceInlineScripts(html, inlinePatches = []) {
+  if (!html || !inlinePatches.length) return html;
+  const byIdx = new Map(inlinePatches.map((p) => [p.index, p.body]));
+  const NON_JS = /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap|speculationrules|text\/(?:template|html|plain)|x-shader\/)/i;
+  let idx = 0;
+  return String(html).replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, inner) => {
+    if (/\bsrc\s*=\s*/i.test(attrs) || NON_JS.test(attrs) || !inner.trim()) return full;
+    const cur = idx++;
+    if (!byIdx.has(cur)) return full;
+    return `<script${attrs}>${String(byIdx.get(cur)).replace(/<\/script/gi, '<\\/script')}</script>`;
+  });
+}
+
+function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
   if (!html) return html;
   let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
+  if (inlinePatches.length) out = spliceInlineScripts(out, inlinePatches);
   if (!modifiedUrls.length) return out;
   return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
@@ -235,13 +249,12 @@ browser.webRequest.onBeforeRequest.addListener(
       for (const c of state.chunks) { combined.set(c, off); off += c.length; }
 
       if (
-        Array.isArray(ov?.stripSriUrls) &&
-        ov.stripSriUrls.length &&
+        ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length)) &&
         /^(?:text\/html|application\/xhtml\+xml)\b/i.test(state.contentType || (details.type === 'main_frame' ? 'text/html' : ''))
       ) {
         const decoder = new TextDecoder(parseCharset(state.contentType));
         const html = decoder.decode(combined);
-        const cleaned = stripSriAttributes(html, ov.stripSriUrls);
+        const cleaned = stripSriAttributes(html, ov.stripSriUrls || [], ov.inlinePatches || []);
         filter.write(encoder.encode(cleaned));
         filter.close();
         return;

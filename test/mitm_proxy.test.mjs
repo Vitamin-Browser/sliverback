@@ -92,7 +92,7 @@ test('scoped local HTTPS MITM proxy enforces host allowlist, signs leaf certs, r
     }
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
-  t.after(() => upstream.close());
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close(); });
   const upPort = upstream.address().port;
 
   const proxy = createScopedMitmProxy({

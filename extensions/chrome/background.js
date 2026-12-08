@@ -57,9 +57,23 @@ function buildScopedPacScript(hostnames = [], port = DEFAULT_PROXY_PORT) {
   ].join('\n');
 }
 
-function stripSriAttributes(html, modifiedUrls = []) {
+function spliceInlineScripts(html, inlinePatches = []) {
+  if (!html || !inlinePatches.length) return html;
+  const byIdx = new Map(inlinePatches.map((p) => [p.index, p.body]));
+  const NON_JS = /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap|speculationrules|text\/(?:template|html|plain)|x-shader\/)/i;
+  let idx = 0;
+  return String(html).replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, inner) => {
+    if (/\bsrc\s*=\s*/i.test(attrs) || NON_JS.test(attrs) || !inner.trim()) return full;
+    const cur = idx++;
+    if (!byIdx.has(cur)) return full;
+    return `<script${attrs}>${String(byIdx.get(cur)).replace(/<\/script/gi, '<\\/script')}</script>`;
+  });
+}
+
+function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
   if (!html) return html;
   let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
+  if (inlinePatches.length) out = spliceInlineScripts(out, inlinePatches);
   if (!modifiedUrls.length) return out;
   return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
@@ -352,11 +366,12 @@ async function handlePausedFetch(source, event) {
     }
 
     const ct = (responseHeaders.find((h) => String(h?.name || '').toLowerCase() === 'content-type')?.value || '');
-    if (Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length && /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct)) {
+    const hasHtmlPatch = (Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length);
+    if (hasHtmlPatch && /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct)) {
       const bodyRes = await send('Fetch.getResponseBody', { requestId });
       const rawHtml = bodyRes.base64Encoded ? decodeBase64Utf8(bodyRes.body || '') : String(bodyRes.body || '');
       if (rawHtml.length <= MAX_FILTER_BYTES) {
-        const cleaned = stripSriAttributes(rawHtml, ov.stripSriUrls);
+        const cleaned = stripSriAttributes(rawHtml, ov.stripSriUrls || [], ov.inlinePatches || []);
         const headers = responseHeaders.filter((h) => {
           const l = String(h?.name || '').toLowerCase();
           return !STRIP_HEADERS.has(l) && !CSP_HEADERS.has(l);

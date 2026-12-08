@@ -18,6 +18,8 @@ export * from './firefox_bidi_interceptor.mjs';
 export * from './managed_session.mjs';
 export * from './chrome_attach.mjs';
 export * from './scoped_mitm_proxy.mjs';
+export * from './x509_certs.mjs';
+export * from './patch_share.mjs';
 export * from './browser_driver.mjs';
 export * from './agent_handoff.mjs';
 export * from './workspace_watcher.mjs';

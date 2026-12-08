@@ -36,7 +36,7 @@ test('git clone sliverback:// -> edit -> git push -> live override & rollback', 
     }
   });
   await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
-  t.after(() => site.close());
+  t.after(() => { site.closeAllConnections?.(); site.close(); });
   const sitePort = site.address().port;
   const siteUrl = `http://127.0.0.1:${sitePort}/`;
 

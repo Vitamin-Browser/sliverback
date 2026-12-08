@@ -47,6 +47,15 @@ When you run `git push origin main`, `git-remote-sliverback` invokes the integra
 
 If the upstream website deploys `v2` while your workspace is still based on `v1`, `git push origin main` automatically runs **3-way AST rebase** (`threeWayRebaseSiteFiles`) pairing renamed declarations structurally. If both you and upstream edited the exact same statement, the push reports the conflict instead of silently clobbering either side.
 
+## Auth-Gated Apps, Lazy SPA Routes & Live Console Feedback
+
+- **Auth-gated or WAF-protected sites**: Have the user open the site in Chrome (with `chrome://inspect/#remote-debugging` or `sliverback open`), then run `sliverback clone --from-browser ./site`. Sliverback snapshots the already-logged-in DOM, stylesheets, static scripts, and **all dynamically loaded chunks** via CDP `Debugger.scriptParsed` — zero bot challenges or login hurdles.
+- **Lazy SPA routes**: After navigating to a sub-route in the open browser, run `sliverback capture-live --merge` followed by `git pull` to merge newly loaded lazy chunks into your workspace.
+- **Content-hashed bundles across deploys**: Overrides match exact URLs first, then fall back to bundler-hash-normalized stems (`app.3f9a1c2e.js` -> `app.*.js`) on the same origin so upstream hash rotations don't silently break live overrides.
+- **SSR hydration & CSP nonces**: When you edit `src/inline_*.js` without modifying `index.html`, Sliverback surgically splices ONLY the inline script body into the **fresh live server HTML**, preserving fresh per-request `nonce="..."` attributes, CSRF meta tags, and `__NEXT_DATA__` payloads.
+- **Live browser error logs**: Run `sliverback logs --json` (or `sliverback logs --follow`) after `git push` to inspect uncaught exceptions, `console.error`, and SSR hydration mismatch hints directly in your terminal. `git push` also prints any immediate reload errors inline.
+- **Sharing edits**: Run `sliverback export-patch --out my-fix.sliverback.patch` to share a patch file; another developer applies it via `sliverback import-patch my-fix.sliverback.patch --push`.
+
 ## Installing the Agent Skill
 
 Copy or symlink `skills/sliverback/SKILL.md` into your agent's skills directory (for example `~/.claude/skills/sliverback/SKILL.md` or `.agents/skills/sliverback/SKILL.md`) so the agent knows the Sliverback loop immediately in any project.

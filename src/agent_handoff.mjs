@@ -317,16 +317,12 @@ export async function runSliverbackDoctor({ env = process.env } = {}) {
   try {
     gitVersion = execFileSync('git', ['--version'], { encoding: 'utf8', timeout: 3000 }).trim();
   } catch {}
-  let opensslVersion = null;
-  try {
-    opensslVersion = execFileSync('openssl', ['version'], { encoding: 'utf8', timeout: 3000 }).trim();
-  } catch {}
   const helperPath = path.join(BIN_DIR, 'git-remote-sliverback');
   return {
     ok: Boolean(gitVersion && (browsers.chromium || browsers.firefox)),
     node: process.version,
     git: gitVersion,
-    openssl: opensslVersion,
+    certs: 'pure-node-x509 (zero openssl binary required)',
     gitRemoteHelper: { path: helperPath, exists: fs.existsSync(helperPath) },
     browsers,
     sourcemedicUrl: env.SOURCEMEDIC_URL || env.SLIVERBACK_SOURCEMEDIC_URL || null,

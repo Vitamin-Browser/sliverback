@@ -15,18 +15,17 @@
  *     mounted origins.
  */
 
-import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { threeWayAstMerge, scanPatchSecurity } from './ast_three_way_merge.mjs';
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
+import { generateHostLeafCert, generateRootCa } from './x509_certs.mjs';
 
 const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-csrf-token|x-xsrf-token)$/i;
 const HOP_BY_HOP_HEADERS = new Set([
@@ -58,7 +57,8 @@ export function buildScopedWhitelistPacScript(whitelistedHosts = [], proxyPort =
 }
 
 /**
- * Generate (once) a local self-signed Root CA under `caDir` using `openssl`.
+ * Generate (once) a local self-signed Root CA under `caDir` using pure Node.js `node:crypto`
+ * (zero `openssl` binary required — works identically on Linux, macOS, and Windows).
  */
 export function ensureLocalCa(caDir) {
   ensurePrivateDirectory(caDir);
@@ -73,46 +73,22 @@ export function ensureLocalCa(caDir) {
       created: false,
     };
   }
-  const tmpCfg = path.join(caDir, `ca.${process.pid}.cnf`);
-  fs.writeFileSync(tmpCfg, [
-    '[req]',
-    'distinguished_name = dn',
-    'x509_extensions = v3_ca',
-    'prompt = no',
-    '[dn]',
-    'CN = Sliverback Local Development CA',
-    'O = Sliverback Local Proxy',
-    '[v3_ca]',
-    'basicConstraints = critical,CA:TRUE,pathlen:0',
-    'keyUsage = critical,keyCertSign,cRLSign',
-    'subjectKeyIdentifier = hash',
-  ].join('\n'), { mode: 0o600 });
-
-  try {
-    execFileSync('openssl', [
-      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-      '-keyout', keyPath,
-      '-out', certPath,
-      '-days', '3650',
-      '-sha256',
-      '-config', tmpCfg,
-    ], { stdio: 'pipe', timeout: 15_000 });
-    if (process.platform !== 'win32') fs.chmodSync(keyPath, 0o600);
-  } finally {
-    fs.rmSync(tmpCfg, { force: true });
-  }
+  const generated = generateRootCa();
+  fs.writeFileSync(keyPath, generated.key, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(certPath, generated.cert, { encoding: 'utf8', mode: 0o644 });
+  if (process.platform !== 'win32') fs.chmodSync(keyPath, 0o600);
 
   return {
     keyPath,
     certPath,
-    key: fs.readFileSync(keyPath, 'utf8'),
-    cert: fs.readFileSync(certPath, 'utf8'),
+    key: generated.key,
+    cert: generated.cert,
     created: true,
   };
 }
 
 /**
- * Sign a short-lived SAN leaf certificate for one allowlisted hostname using the local Root CA.
+ * Sign a short-lived SAN leaf certificate for one allowlisted hostname using pure Node.js `node:crypto`.
  */
 export function issueHostCertificate(hostname, ca, cache = new Map()) {
   const norm = String(hostname || '').trim().toLowerCase();
@@ -120,51 +96,13 @@ export function issueHostCertificate(hostname, ca, cache = new Map()) {
     throw new Error(`Invalid hostname for leaf certificate: ${hostname}`);
   }
   if (cache.has(norm)) return cache.get(norm);
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-cert-'));
-  try {
-    const keyFile = path.join(tmpDir, 'leaf.key');
-    const csrFile = path.join(tmpDir, 'leaf.csr');
-    const crtFile = path.join(tmpDir, 'leaf.crt');
-    const extFile = path.join(tmpDir, 'leaf.ext');
-    const isIp = net.isIP(norm) !== 0;
-    const san = isIp ? `IP:${norm}` : `DNS:${norm}`;
-
-    fs.writeFileSync(extFile, [
-      'basicConstraints = CA:FALSE',
-      'keyUsage = digitalSignature, keyEncipherment',
-      'extendedKeyUsage = serverAuth',
-      `subjectAltName = ${san}`,
-    ].join('\n'), { mode: 0o600 });
-
-    execFileSync('openssl', [
-      'req', '-newkey', 'rsa:2048', '-nodes',
-      '-keyout', keyFile,
-      '-out', csrFile,
-      '-subj', `/CN=${norm}`,
-    ], { stdio: 'pipe', timeout: 10_000 });
-
-    execFileSync('openssl', [
-      'x509', '-req',
-      '-in', csrFile,
-      '-CA', ca.certPath,
-      '-CAkey', ca.keyPath,
-      '-CAcreateserial',
-      '-out', crtFile,
-      '-days', '30',
-      '-sha256',
-      '-extfile', extFile,
-    ], { stdio: 'pipe', timeout: 10_000 });
-
-    const entry = {
-      key: fs.readFileSync(keyFile, 'utf8'),
-      cert: fs.readFileSync(crtFile, 'utf8'),
-    };
-    cache.set(norm, entry);
-    return entry;
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  const entry = generateHostLeafCert(norm, {
+    caKeyPem: ca.key,
+    caCertPem: ca.cert,
+    validDays: 30,
+  });
+  cache.set(norm, entry);
+  return entry;
 }
 
 export function getCaTrustInstructions(certPath, platform = process.platform) {
@@ -348,8 +286,9 @@ export function createScopedMitmProxy({
       });
 
       const ct = String(upstreamRes.headers['content-type'] || '');
+      const hasInlinePatches = Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length > 0;
       const needsHtmlRewrite = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct) &&
-        Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0;
+        ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0) || hasInlinePatches);
 
       const outHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
@@ -385,7 +324,10 @@ export function createScopedMitmProxy({
         upstreamRes.pipe(res);
         return;
       }
-      const cleaned = rewriteHtmlForOverrides(Buffer.concat(chunks).toString('utf8'), new Set(ov.stripSriUrls), { stripMetaCsp: true });
+      const cleaned = rewriteHtmlForOverrides(Buffer.concat(chunks).toString('utf8'), new Set(ov?.stripSriUrls || []), {
+        stripMetaCsp: true,
+        inlinePatches: ov?.inlinePatches || [],
+      });
       const outBuf = Buffer.from(cleaned, 'utf8');
       outHeaders['cache-control'] = 'no-store, max-age=0';
       outHeaders['content-length'] = String(outBuf.length);

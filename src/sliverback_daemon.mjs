@@ -46,14 +46,65 @@ import { runHeadlessAgentSession } from './browser_driver.mjs';
 const DEFAULT_MAX_BODY_BYTES = Number(process.env.SLIVERBACK_MAX_BODY_BYTES || 16 * 1024 * 1024);
 const VALID_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
-export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true } = {}) {
+/**
+ * Normalize bundler content hashes out of JS/CSS asset URLs so overrides survive upstream
+ * redeploys where only the filename hash changed (e.g. `app.3f9a1c2e.js` -> `app.9b8c7d6e.js`).
+ */
+export function normalizeBundlerHashUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const stripped = u.pathname.replace(
+      /([.-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}(?=\.(?:[cm]?js|css)$)/i,
+      '$1*',
+    );
+    if (stripped === u.pathname) return '';
+    return `${u.origin}${stripped}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Surgically splice edited inline `<script>` bodies into a FRESH live server HTML response,
+ * preserving every original tag attribute (including per-request CSP `nonce="..."`, `id`, `type`)
+ * and leaving live SSR payloads (`__NEXT_DATA__`, CSRF meta tags, live DOM) 100% untouched!
+ */
+export function spliceInlineScriptsIntoLiveHtml(liveHtml, inlinePatches = []) {
+  if (!liveHtml || !Array.isArray(inlinePatches) || !inlinePatches.length) return liveHtml;
+  const byIndex = new Map();
+  for (const p of inlinePatches) {
+    if (Number.isInteger(p?.index) && typeof p.body === 'string') {
+      byIndex.set(p.index, p.body);
+    }
+  }
+  if (!byIndex.size) return liveHtml;
+
+  const NON_JS_TYPE = /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap|speculationrules|text\/(?:template|html|plain)|x-shader\/)/i;
+  let inlineIdx = 0;
+  return String(liveHtml).replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, inner) => {
+    if (/\bsrc\s*=\s*/i.test(attrs)) return full;
+    if (NON_JS_TYPE.test(attrs)) return full;
+    if (!inner || !inner.trim()) return full;
+    const idx = inlineIdx++;
+    if (!byIndex.has(idx)) return full;
+    // Escape `</script` inside replacement body so HTML parsing never terminates early
+    const safeBody = byIndex.get(idx).replace(/<\/script/gi, '<\\/script');
+    return `<script${attrs}>${safeBody}</script>`;
+  });
+}
+
+export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true, inlinePatches = [] } = {}) {
   if (!html) return html;
   let out = String(html);
   if (stripMetaCsp) {
     out = out.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
   }
+  if (Array.isArray(inlinePatches) && inlinePatches.length) {
+    out = spliceInlineScriptsIntoLiveHtml(out, inlinePatches);
+  }
   if (!modifiedUrls || !modifiedUrls.size) return out;
   const targets = [...modifiedUrls].filter(Boolean);
+  const targetNormalized = targets.map((u) => normalizeBundlerHashUrl(u)).filter(Boolean);
   return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
     const urlMatch = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
     if (!urlMatch) return full;
@@ -61,7 +112,11 @@ export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMet
     const matched = targets.some((u) => {
       if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
       try {
-        return new URL(u).pathname === ref.split('?')[0];
+        const up = new URL(u).pathname;
+        const rp = ref.split('?')[0];
+        if (up === rp) return true;
+        const rn = rp.replace(/([.-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}(?=\.(?:[cm]?js|css)$)/i, '$1*');
+        return targetNormalized.some((tn) => tn.endsWith(rn));
       } catch {
         return false;
       }
@@ -191,8 +246,43 @@ export function createSliverbackDaemon({
   const ephemeralPreviews = new Map(); // `${ownerDir}::${siteKey}` -> { files, updatedAt, urlMap }
   const healJobs = new Map(); // jobId -> job state
   const pendingPubAcks = new Map(); // ackKey -> Set<resolve>
+  const telemetryBySite = new Map(); // siteKey -> Array<logEntry> (bounded ring buffer, max 200)
   let boundPort = port;
   let server = null;
+
+  const MAX_LOGS_PER_SITE = 200;
+  function recordTelemetryEvent(entry = {}) {
+    const siteKey = String(entry.siteKey || '_global').trim() || '_global';
+    const message = String(entry.message || '').slice(0, 2000);
+    const isHydration = /hydration|did not match|minified react error #(418|423|425)|mismatch/i.test(message);
+    const record = {
+      id: crypto.randomUUID().slice(0, 12),
+      siteKey,
+      level: String(entry.level || (entry.kind === 'exception' ? 'error' : 'info')),
+      kind: isHydration ? 'hydration_mismatch' : String(entry.kind || 'console'),
+      message,
+      url: String(entry.url || ''),
+      stack: entry.stack ? String(entry.stack).slice(0, 2000) : '',
+      hint: isHydration
+        ? 'SSR hydration mismatch detected — prefer editing src/*.js, src/inline_*.js, or styles/*.css rather than replacing index.html.'
+        : String(entry.hint || ''),
+      timestamp: new Date().toISOString(),
+    };
+    if (!telemetryBySite.has(siteKey)) telemetryBySite.set(siteKey, []);
+    const list = telemetryBySite.get(siteKey);
+    list.push(record);
+    if (list.length > MAX_LOGS_PER_SITE) list.splice(0, list.length - MAX_LOGS_PER_SITE);
+    broadcastSse('browser_log', record);
+    return record;
+  }
+
+  function getTelemetryLogs(siteKey = '', { limit = 50, since = '' } = {}) {
+    const all = siteKey
+      ? (telemetryBySite.get(siteKey) || [])
+      : [...telemetryBySite.values()].flat().sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    const filtered = since ? all.filter((e) => e.timestamp >= since) : all;
+    return filtered.slice(-Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
 
   function waitForPublicationAck(siteKey, publicationId, timeoutMs = 1500) {
     if (sseClients.size === 0) return Promise.resolve(false);
@@ -211,6 +301,7 @@ export function createSliverbackDaemon({
         resolve(val);
       };
       const timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
       if (!pendingPubAcks.has(ackKey)) pendingPubAcks.set(ackKey, new Set());
       pendingPubAcks.get(ackKey).add(done);
     });
@@ -272,6 +363,7 @@ export function createSliverbackDaemon({
     const overridesByUrl = new Map();
     const sourcemapsByUrl = new Map();
     const modifiedOrigins = new Map(); // origin -> Set<url>
+    const inlinePatchesByOrigin = new Map(); // origin -> Array<{ index, body }>
 
     for (const site of listSitesInStore(ownerDir)) {
       if (!site.enabled) continue;
@@ -289,12 +381,60 @@ export function createSliverbackDaemon({
         } catch {}
       };
 
+      const addInlinePatch = (originStr, index, body) => {
+        if (!originStr || !Number.isInteger(index) || typeof body !== 'string') return;
+        if (!inlinePatchesByOrigin.has(originStr)) inlinePatchesByOrigin.set(originStr, []);
+        const list = inlinePatchesByOrigin.get(originStr);
+        const existingIdx = list.findIndex((p) => p.index === index);
+        if (existingIdx >= 0) list[existingIdx] = { index, body };
+        else list.push({ index, body });
+      };
+
+      // Check if an edited workspace modified inline scripts without modifying index.html directly
+      const siteOrigin = hist.origin || (() => { try { return new URL(hist.url).origin; } catch { return ''; } })();
+      let hasDirectHtmlEdit = false;
       try {
         if (manifestPath && fs.existsSync(manifestPath)) {
           const parsedOv = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
           const ovMap = (parsedOv && typeof parsedOv.overrides === 'object' && parsedOv.overrides) ? parsedOv.overrides : parsedOv;
+          const pubWs = pubPaths?.workspace;
+          const baseSnapFiles = hist.latest_upstream ? loadSnapshotFiles(site.siteKey, hist.latest_upstream, ownerDir) : {};
+          const inlineSlotsPath = pubWs ? path.join(pubWs, '.sliverback', 'inline_scripts.json') : '';
+          let inlineSlots = null;
+          try {
+            if (inlineSlotsPath && fs.existsSync(inlineSlotsPath)) {
+              inlineSlots = JSON.parse(fs.readFileSync(inlineSlotsPath, 'utf8'));
+            }
+          } catch {}
+
+          // Detect edited inline script files vs direct index.html edit so SSR pages preserve live nonces & __NEXT_DATA__!
+          const editedInlineIndices = [];
+          if (pubWs && inlineSlots && typeof inlineSlots === 'object') {
+            const wsHtmlPath = path.join(pubWs, 'index.html');
+            const wsHtml = fs.existsSync(wsHtmlPath) ? fs.readFileSync(wsHtmlPath, 'utf8') : null;
+            hasDirectHtmlEdit = wsHtml !== null && typeof baseSnapFiles['index.html'] === 'string' && wsHtml !== baseSnapFiles['index.html'];
+            if (!hasDirectHtmlEdit) {
+              for (const [relPath, slotMeta] of Object.entries(inlineSlots)) {
+                const wsFile = path.join(pubWs, relPath);
+                if (!fs.existsSync(wsFile)) continue;
+                const wsBody = fs.readFileSync(wsFile, 'utf8');
+                const slotIdx = Number.isInteger(slotMeta) ? slotMeta : slotMeta?.index;
+                if (wsBody !== baseSnapFiles[relPath] && Number.isInteger(slotIdx)) {
+                  editedInlineIndices.push({ index: slotIdx, body: wsBody });
+                }
+              }
+            }
+          }
+
           for (const [assetUrl, entry] of Object.entries(ovMap || {})) {
             if (!entry || typeof entry.body !== 'string' || entry.changed === false) continue;
+            // If this HTML override was synthesized ONLY from edited inline scripts, deliver it as a
+            // nonce-preserving, SSR-hydration-safe live splice instead of freezing stale HTML!
+            const isDocUrl = assetUrl === hist.url && (entry.virtualPath === 'index.html' || entry.virtual_path === 'index.html');
+            if (isDocUrl && !hasDirectHtmlEdit && editedInlineIndices.length > 0 && siteOrigin) {
+              for (const patch of editedInlineIndices) addInlinePatch(siteOrigin, patch.index, patch.body);
+              continue;
+            }
             overridesByUrl.set(assetUrl, {
               siteKey: site.siteKey,
               url: assetUrl,
@@ -342,24 +482,39 @@ export function createSliverbackDaemon({
       }
     }
 
-    return { overridesByUrl, sourcemapsByUrl, modifiedOrigins };
+    return { overridesByUrl, sourcemapsByUrl, modifiedOrigins, inlinePatchesByOrigin };
   }
 
   function findOverrideForUrl(targetUrl, ownerDir = baseStoreDir) {
-    const { overridesByUrl, modifiedOrigins } = loadAllActiveOverrides(ownerDir);
+    const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin } = loadAllActiveOverrides(ownerDir);
     if (overridesByUrl.has(targetUrl)) return overridesByUrl.get(targetUrl);
-    // Match ignoring query string if exact match missed
+
+    // Tier 2: Match ignoring query string / fragment
     const noQuery = String(targetUrl || '').split('?')[0].split('#')[0];
     for (const [u, entry] of overridesByUrl.entries()) {
       if (u.split('?')[0].split('#')[0] === noQuery) return entry;
     }
-    // Check if this is an HTML document on a modified origin (needs SRI strip even if index.html wasn't edited)
+
+    // Tier 3: Content-hash-resilient stem match (survives upstream bundler hash rotations!)
+    const targetHashStem = normalizeBundlerHashUrl(targetUrl);
+    if (targetHashStem) {
+      for (const [u, entry] of overridesByUrl.entries()) {
+        if (normalizeBundlerHashUrl(u) === targetHashStem) {
+          return { ...entry, hashFallback: true, matchedFromUrl: u };
+        }
+      }
+    }
+
+    // Check if this is an HTML document on a modified origin (needs SRI strip / nonce-safe inline splice)
     try {
       const orig = new URL(targetUrl).origin;
-      if (modifiedOrigins.has(orig)) {
+      const mods = modifiedOrigins.get(orig);
+      const inlinePatches = inlinePatchesByOrigin?.get(orig) || [];
+      if ((mods && mods.size) || inlinePatches.length) {
         return {
           passthroughHtmlSriStrip: true,
-          modifiedUrls: [...modifiedOrigins.get(orig)],
+          modifiedUrls: mods ? [...mods] : [],
+          ...(inlinePatches.length ? { inlinePatches, preserveNonces: true } : {}),
         };
       }
     } catch {}
@@ -508,6 +663,7 @@ export function createSliverbackDaemon({
             ok: true,
             hit: false,
             stripSriUrls: match.modifiedUrls,
+            ...(match.inlinePatches?.length ? { inlinePatches: match.inlinePatches, preserveNonces: true } : {}),
             relaxCsp: true,
           }, { requestId, origin });
           return;
@@ -522,8 +678,24 @@ export function createSliverbackDaemon({
           virtualPath: match.virtualPath,
           mode: match.mode,
           isPreview: match.isPreview,
+          ...(match.hashFallback ? { hashFallback: true, matchedFromUrl: match.matchedFromUrl } : {}),
           relaxCsp: true,
         }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/telemetry' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const rec = recordTelemetryEvent(body);
+        sendJson(res, 200, { ok: true, event: rec }, { requestId, origin });
+        return;
+      }
+
+      if (u.pathname === '/v1/logs' && req.method === 'GET') {
+        const siteKey = String(u.searchParams.get('siteKey') || '').trim();
+        const limit = Number(u.searchParams.get('limit') || 50);
+        const since = String(u.searchParams.get('since') || '').trim();
+        sendJson(res, 200, { ok: true, siteKey: siteKey || null, logs: getTelemetryLogs(siteKey, { limit, since }) }, { requestId, origin });
         return;
       }
 
@@ -552,16 +724,49 @@ export function createSliverbackDaemon({
           return;
         }
         const parsed = parseSliverbackUrl(rawUrl, { storeDir: ownerDir });
+        const privSnap = body.privilegedSnapshot || body.privilegedCapture || (body.html ? {
+          url: parsed.targetUrl,
+          html: body.html,
+          scripts: body.scripts || [],
+          styles: body.styles || [],
+          inlineScripts: body.inlineScripts || [],
+        } : null);
+
+        // When `mergeDynamic: true` and the site already exists, retain previously captured scripts/styles
+        // while adding any newly discovered lazy chunks from this route!
+        let mergedPrivSnap = privSnap;
+        if (body.mergeDynamic && privSnap) {
+          const existingHist = loadSiteHistory(parsed.siteKey, ownerDir);
+          if (existingHist?.latest_upstream) {
+            const prevFiles = loadSnapshotFiles(parsed.siteKey, existingHist.latest_upstream, ownerDir);
+            const prevAssetMap = existingHist.asset_map || {};
+            const seenScriptUrls = new Set((privSnap.scripts || []).map((s) => s?.src || s?.url).filter(Boolean));
+            const seenStyleUrls = new Set((privSnap.styles || []).map((s) => s?.url || s?.href).filter(Boolean));
+            const extraScripts = [];
+            const extraStyles = [];
+            for (const [assetUrl, vp] of Object.entries(prevAssetMap)) {
+              const code = prevFiles[vp];
+              if (typeof code !== 'string') continue;
+              if (/\.(?:m|c)?js$/i.test(vp) && !seenScriptUrls.has(assetUrl)) {
+                extraScripts.push({ src: assetUrl, code });
+                seenScriptUrls.add(assetUrl);
+              } else if (/\.css$/i.test(vp) && !seenStyleUrls.has(assetUrl)) {
+                extraStyles.push({ url: assetUrl, code });
+                seenStyleUrls.add(assetUrl);
+              }
+            }
+            mergedPrivSnap = {
+              ...privSnap,
+              scripts: [...(privSnap.scripts || []), ...extraScripts],
+              styles: [...(privSnap.styles || []), ...extraStyles],
+            };
+          }
+        }
+
         const snap = await captureSiteSnapshot(parsed.targetUrl, {
           storeDir: ownerDir,
           useChrome: body.useChrome === true,
-          privilegedCapture: body.privilegedCapture || (body.html ? {
-            url: parsed.targetUrl,
-            html: body.html,
-            scripts: body.scripts || [],
-            styles: body.styles || [],
-            inlineScripts: body.inlineScripts || [],
-          } : null),
+          privilegedSnapshot: mergedPrivSnap,
           manifestsByPath: body.manifestsByPath || {},
         });
         const cloneUrl = `sliverback://${parsed.targetUrl.replace('://', '/')}`;
@@ -740,6 +945,7 @@ export function createSliverbackDaemon({
           resultingRevision: body.publicationId || body.rev || null,
           requestId,
         });
+        const pushStartedAt = new Date().toISOString();
         const ackPromise = waitForPublicationAck(siteKey, body.publicationId || '', 1500);
         broadcastSse('push_published', {
           siteKey,
@@ -750,12 +956,17 @@ export function createSliverbackDaemon({
           message: body.commitMessage || body.message || '',
         });
         const browserLoaded = await ackPromise;
+        // Brief window to collect any immediate runtime/hydration errors on reload
+        if (browserLoaded) await new Promise((r) => setTimeout(r, 120));
+        const recentErrors = getTelemetryLogs(siteKey, { limit: 10, since: pushStartedAt })
+          .filter((e) => e.level === 'error' || e.kind === 'hydration_mismatch');
         sendJson(res, 200, {
           ok: true,
           siteKey,
           acknowledged: browserLoaded,
           browser_loaded: browserLoaded,
           clients: sseClients.size,
+          recentErrors,
           change,
         }, { requestId, origin });
         return;

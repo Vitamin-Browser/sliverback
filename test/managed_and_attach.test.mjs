@@ -50,7 +50,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     }
   });
   await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
-  t.after(() => site.close());
+  t.after(() => { site.closeAllConnections?.(); site.close(); });
   const siteUrl = `http://127.0.0.1:${site.address().port}/`;
 
   // Capture & publish a live override

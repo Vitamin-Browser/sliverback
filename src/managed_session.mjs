@@ -67,6 +67,7 @@ export async function openManagedBrowser({
   daemonToken = '',
   lookupOverride = null,
   autoReload = true,
+  showPill = true,
   onLog = () => {},
 } = {}) {
   const binaries = discoverBrowserBinaries();
@@ -110,6 +111,7 @@ export async function openManagedBrowser({
         daemonToken,
         lookupOverride,
         autoReload,
+        showPill,
         onLog,
       });
 

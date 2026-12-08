@@ -456,6 +456,19 @@ export async function captureSiteSnapshot(
       assetMap[parsed.targetUrl] = 'index.html';
       rawByUrl[parsed.targetUrl] = files['index.html'];
     }
+    const claimedPrivStyles = new Set();
+    for (const st of privilegedSnapshot.styles || []) {
+      const rawHref = st?.url || st?.href || '';
+      if (!rawHref || typeof st?.code !== 'string') continue;
+      try {
+        const absUrl = new URL(rawHref, base).toString();
+        if (assetMap[absUrl]) continue;
+        const vp = assetVirtualPath(new URL(absUrl), base, 'styles', claimedPrivStyles);
+        files[vp] = st.code;
+        assetMap[absUrl] = vp;
+        rawByUrl[absUrl] = st.code;
+      } catch {}
+    }
     let shotPath = null;
     if (typeof privilegedSnapshot.screenshotDataUrl === 'string' && privilegedSnapshot.screenshotDataUrl.startsWith('data:image/png;base64,')) {
       shotPath = path.join(siteDir, 'latest_screenshot.png');
@@ -1397,7 +1410,12 @@ async function notifyPublication(event, { storeDir, daemonUrl, daemonToken }) {
     });
     if (!response.ok) return pending;
     const result = await response.json();
-    return { ...pending, daemon_notified: result.ok === true, browser_loaded: result.browser_loaded === true };
+    return {
+      ...pending,
+      daemon_notified: result.ok === true,
+      browser_loaded: result.browser_loaded === true,
+      recent_errors: Array.isArray(result.recentErrors) ? result.recentErrors : [],
+    };
   } catch {
     return pending;
   }
