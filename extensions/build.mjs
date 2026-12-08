@@ -187,17 +187,42 @@ function createZipArchive(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+// Icons are committed assets: only generate the ones that are missing so a build never rewrites
+// (and dirties) tracked files in the source tree.
 function ensureIcons(srcDir) {
   const iconsDir = path.join(srcDir, 'icons');
   fs.mkdirSync(iconsDir, { recursive: true });
   const relPaths = [];
   for (const size of ICON_SIZES) {
     const rel = `icons/${size}.png`;
-    fs.writeFileSync(path.join(srcDir, rel), renderSliverbackIconPng(size));
+    const abs = path.join(srcDir, rel);
+    if (!fs.existsSync(abs)) fs.writeFileSync(abs, renderSliverbackIconPng(size));
     relPaths.push(rel);
   }
   return relPaths;
 }
+
+function readManifest(name) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, name, 'manifest.json'), 'utf8'));
+  if (manifest.manifest_version !== 3) throw new Error(`${name}/manifest.json must be MV3`);
+  return manifest;
+}
+
+// Both stores reject mismatched/stale versions late; fail the build early instead.
+function validateVersions() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  const versions = { 'package.json': pkg.version, 'firefox/manifest.json': readManifest('firefox').version, 'chrome/manifest.json': readManifest('chrome').version };
+  const distinct = new Set(Object.values(versions));
+  if (distinct.size !== 1) {
+    throw new Error(`extension versions out of sync: ${JSON.stringify(versions)}`);
+  }
+}
+
+// Shared by both targets (and by downstream extensions via the `sliverback/extension-core`
+// package export). It lives once in `extensions/shared/` and is copied into each build, so the
+// unpacked extensions to load are `extensions/dist/{firefox,chrome}`.
+const SHARED_DIR = path.join(__dirname, 'shared');
+const SHARED_FILES = ['sliverback_ext_core.js'];
 
 function buildTarget(name, baseFiles, archiveName) {
   const srcDir = path.join(__dirname, name);
@@ -206,14 +231,25 @@ function buildTarget(name, baseFiles, archiveName) {
   fs.mkdirSync(outDir, { recursive: true });
 
   const iconFiles = ensureIcons(srcDir);
-  const files = [...baseFiles, ...iconFiles];
+  const files = [...SHARED_FILES, ...baseFiles, ...iconFiles];
+  const sourceOf = (rel) => (SHARED_FILES.includes(rel) ? path.join(SHARED_DIR, rel) : path.join(srcDir, rel));
 
-  const manifest = JSON.parse(fs.readFileSync(path.join(srcDir, 'manifest.json'), 'utf8'));
-  if (manifest.manifest_version !== 3) throw new Error(`${name}/manifest.json must be MV3`);
+  const manifest = readManifest(name);
+  for (const rel of [...SHARED_FILES, ...baseFiles]) {
+    if (!fs.existsSync(sourceOf(rel))) throw new Error(`${name}: missing ${rel}`);
+    if (fs.existsSync(path.join(srcDir, rel)) && SHARED_FILES.includes(rel)) {
+      throw new Error(`${name}/${rel} shadows extensions/shared/${rel}; edit the shared copy instead`);
+    }
+  }
+
+  const background = manifest.background || {};
+  for (const rel of [...(background.scripts || []), ...(background.service_worker ? [background.service_worker] : [])]) {
+    if (!files.includes(rel)) throw new Error(`${name}: manifest background script ${rel} is not packaged`);
+  }
 
   const zipEntries = [];
   for (const rel of files) {
-    const src = path.join(srcDir, rel);
+    const src = sourceOf(rel);
     const dst = path.join(outDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
@@ -237,6 +273,7 @@ function buildTarget(name, baseFiles, archiveName) {
   };
 }
 
+validateVersions();
 const results = [
   buildTarget('firefox', ['manifest.json', 'background.js', 'popup.html', 'popup.js'], 'sliverback-firefox.xpi'),
   buildTarget('chrome', ['manifest.json', 'background.js', 'popup.html', 'popup.js'], 'sliverback-chrome.zip'),

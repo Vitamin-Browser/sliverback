@@ -1,37 +1,93 @@
 # Browser Delivery Modes & Real-World Hardening
 
-Every browser handles live response rewriting differently. Sliverback supports four delivery modes so you can pick the right trade-off for your workflow.
+Every browser exposes different network-interception capabilities. Sliverback supports four delivery modes so you can choose the exact trade-off between zero setup, daily-driver browsing, DevTools compatibility, and local CA trust.
 
-## Comparison
+---
 
-| Mode | Command / Target | Daily Browser? | DevTools Works? | Zero Banner? | Zero Local CA? | Cache / SW Bypass |
+## Mode Comparison
+
+| Mode | Command / Artifact | Daily Browser? | DevTools Works? | Zero Debug Banner? | Zero Local CA? | Cache / SW Bypass |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Managed Chromium** *(default)* | `sliverback open` | Persistent `~/.sliverback/profiles/chromium` | Yes | Yes | Yes | Built-in (`Network.setCacheDisabled` + `setBypassServiceWorker`) |
 | **Managed Firefox** | `sliverback open --engine firefox` | Persistent `~/.sliverback/profiles/firefox` | Yes | Yes | Yes | Built-in (`user.js` cache/SW prefs + BiDi intercept) |
-| **Attach to Chrome 144+** | `sliverback attach` | Yes (your logged-in Chrome) | Yes | Native consent prompt | Yes | Built-in, scoped strictly to mounted origins |
-| **Firefox Extension** | `extensions/dist/firefox` | Yes | Yes | Yes | Yes | `webRequest.filterResponseData` + `bypassCache` reload |
-| **Chrome MV3 (`debugger`)** | `extensions/dist/chrome` | Yes | Detaches on conflict | Shows Chrome debug bar | Yes | `chrome.debugger` CDP `Fetch` on mounted origins |
-| **Scoped HTTPS MITM Proxy** | `sliverback proxy` + Chrome `proxy` mode / PAC | Yes | Yes | Yes | Local CA (`~/.sliverback/ca/ca.crt`) | Strips `If-None-Match`/`If-Modified-Since`, streams SSE/media |
+| **Attach to Chrome 144+** | `sliverback attach` | Yes (your logged-in Chrome) | Yes | Native consent prompt | Yes | Built-in, strictly on mounted tabs (`armOnlyMounted: true`) |
+| **Firefox MV3 Extension** | `extensions/dist/sliverback-firefox.xpi` | Yes | Yes | Yes | Yes | `webRequest.filterResponseData` + `bypassCache` reload |
+| **Chrome MV3 (`debugger`)** | `extensions/dist/sliverback-chrome.zip` | Yes | Detaches on conflict | Shows Chrome bar | Yes | `chrome.debugger` CDP `Fetch` on mounted origins |
+| **Scoped HTTPS MITM Proxy** | `sliverback proxy` + Chrome `proxy` mode / PAC | Yes | Yes | Yes | Trust `~/.sliverback/ca/ca.crt` | Strips `If-None-Match`/`If-Modified-Since`, streams SSE/media |
 
-## Real-World Edge Cases Handled Automatically
+---
 
-1. **Subresource Integrity (`integrity="sha384-..."`)**: Overriding a production `<script>` or `<link>` normally triggers an SRI hash mismatch and blocks execution. Every Sliverback delivery mode strips `integrity="..."` *exclusively* on tags matching overridden assets on mounted origins.
-2. **Content-Security-Policy (HTTP headers & `<meta http-equiv="Content-Security-Policy">`)**: Both HTTP CSP headers and inline `<meta>` CSP tags are stripped strictly on mounted origins with active overrides so modified bundles and inline scripts execute cleanly.
-3. **Immutable caches (`Cache-Control: max-age=31536000, immutable`) & `304 Not Modified`**:
-   - CDP sessions disable HTTP cache and bypass Service Workers on armed tabs.
-   - The MITM proxy strips `If-None-Match` and `If-Modified-Since` on mounted hosts and returns `Cache-Control: no-store, max-age=0` on overrides and rewritten HTML.
-4. **Scoped interception for privacy & performance**:
-   - `sliverback attach` scopes `Fetch.enable` patterns strictly to mounted, enabled origins (dynamically updated over SSE). Unmounted tabs (banking, mail, media) never pause a single request.
-   - `sliverback proxy` routes only mounted/allowlisted hostnames through `127.0.0.1:<port>` in `/pac.js` (`DIRECT` for everything else) and refuses non-allowlisted `CONNECT` tunnels with `403 Forbidden`.
-   - Non-HTML passthrough responses in the MITM proxy are streamed directly (`pipe`) so `text/event-stream` (SSE) and large downloads never buffer or hang.
-5. **Real browser acknowledgement & live error streaming on `git push`**: Connected CDP sessions, Firefox BiDi sessions, and extensions POST `/v1/sites/publication-loaded` after reloading matching tabs so `git push origin main` reports whether the browser actually loaded the new revision — and surfaces any immediate runtime or SSR hydration errors inline (also available via `sliverback logs --follow`).
-6. **Pure-Node X.509 certificates (zero `openssl` dependency)**: `sliverback proxy` generates its `0600` local Root CA and per-host SAN leaf certificates using Node.js built-in `node:crypto` (`src/x509_certs.mjs`), working identically across Linux, macOS, and Windows without bundling platform `openssl` binaries.
-7. **Nonce-preserving, SSR-hydration-safe inline `<script>` splicing**: Editing extracted inline scripts (`src/inline_*.js`) splices directly into fresh live server HTML, keeping fresh per-request `nonce="..."` attributes and `__NEXT_DATA__` / CSRF payloads intact instead of freezing stale HTML.
-8. **Content-hash-resilient override matching & live dynamic chunk capture**: Overrides automatically fall back to content-hash-stripped URL stems (`app.<hash>.js` -> `app.*.js`) across upstream deploys, and `sliverback clone --from-browser` / `sliverback capture-live --merge` capture already-logged-in pages and dynamically loaded lazy SPA chunks directly from open tabs.
-9. **Subtle dismissible Shadow DOM corner pill**: Enabled by default in `sliverback open` (`--no-pill` to disable), mounted in a closed Shadow DOM host so it never collides with page CSS or React/Vue hydration, with a one-click Pause/Resume button backed securely by CDP `Runtime.addBinding` (zero tokens exposed to page JS).
+## Choosing & Configuring Each Mode
 
-## Remaining Real-World Limitations to Know
+### 1. Managed Persistent Browser (`sliverback open`) — Default
+Zero extensions, zero certificates, persistent logins under `~/.sliverback/profiles/<engine>`:
 
-- **Certificate-pinned or HSTS-locked corporate setups**: On managed laptops where user root CAs are blocked, prefer `sliverback open`, `sliverback attach` (Chrome 144+), or the Firefox extension over `sliverback proxy`.
-- **Anti-bot / WAF sites**: Automated headless capture (`--chrome`) can trigger bot challenges on strict WAFs. For auth-gated or WAF-protected sites, capture from your logged-in tab via the Chrome/Firefox extension or sign in once inside `sliverback open`'s persistent profile.
-- **Chrome MV3 `debugger` mode vs. DevTools**: Stock Chrome only allows one debugger per tab, so opening DevTools detaches the extension in `debugger` mode. Switch the Chrome extension popup to **Scoped MITM Proxy** mode (or use `sliverback attach` / `sliverback open` / Firefox) when inspecting with DevTools.
+```bash
+sliverback open                      # auto-selects Chromium or Firefox
+sliverback open --engine firefox     # Firefox 145+ WebDriver BiDi
+sliverback open --no-pill            # disable the closed Shadow DOM corner pill
+```
+
+Both Chromium CDP and Firefox BiDi support:
+- Live response overrides across the site origin and captured CDN `assetOrigins`
+- CSS-only HMR-lite hot swap (swaps `<link rel="stylesheet">` without reloading SPA state)
+- Closed Shadow DOM corner pill with live error count, `redeployed` drift badge, and dismiss button
+- Real `/v1/sites/publication-loaded` acknowledgement + live console/exception/hydration telemetry
+
+### 2. Attach to Running Chrome 144+ (`sliverback attach`)
+Keep your existing logged-in Chrome profile with zero profile copying or cookie decryption:
+1. Open `chrome://inspect/#remote-debugging` in Chrome 144+ and enable remote debugging.
+2. Run `sliverback attach` (or `sliverback attach list` to inspect discovered `DevToolsActivePort` sockets).
+3. Approve Chrome's native consent dialog.
+
+`sliverback attach` defaults to `armOnlyMounted: true`—it only attaches `Runtime`/`Debugger`/`Network` and `Fetch.enable` on tabs whose origin is mounted and enabled, leaving banking, mail, and unmounted tabs completely untouched.
+
+### 3. Scoped Local HTTPS MITM Proxy (`sliverback proxy`)
+Best option for Chrome daily-driver users who want **both** full DevTools compatibility **and** zero debugger banner:
+
+```bash
+sliverback proxy trust-ca    # generates 0600 ~/.sliverback/ca/ca.crt via pure Node crypto
+sliverback proxy start       # starts proxy on 127.0.0.1:18777 + serves /pac.js
+```
+
+- **Zero `openssl` binary required:** `src/x509_certs.mjs` signs the local Root CA and per-host SAN leaf certificates directly with Node.js `node:crypto` on Linux, macOS, and Windows.
+- **Fail-closed host allowlist:** `/pac.js` routes *only* mounted origins (including captured CDN `assetOrigins`) and explicit `--allow` hosts to `127.0.0.1:18777` (`DIRECT` for everything else). Direct `CONNECT` requests for non-allowlisted hosts are refused with `403 Forbidden`.
+- **Zero-buffering passthrough:** Non-HTML responses stream directly (`pipe`) so `text/event-stream` (SSE) and large media never hang.
+
+### 4. Standalone MV3 Browser Extensions (`extensions/`)
+Build, syntax-check, generate PNG icons (`16/32/48/128px`), and package store-ready archives:
+
+```bash
+npm run build:extensions
+# -> extensions/dist/sliverback-firefox.xpi  (and unpacked extensions/dist/firefox/)
+# -> extensions/dist/sliverback-chrome.zip   (and unpacked extensions/dist/chrome/)
+```
+
+- **Daemon auth token:** Run `sliverback token` and paste it into the extension popup settings, **or** register the Chrome Native Messaging host for zero-copy-paste auto-connect across Chrome, Chromium, Brave, and Edge (Linux, macOS, and Windows):
+  ```bash
+  python3 extensions/chrome/native-host/install_native_host.py <32-char-extension-id>
+  # Optional flags: --browser chrome|chromium|brave|edge|all  --node /abs/path/to/node
+  ```
+- **CSS HMR-lite in both extensions:** Both Firefox (`browser.scripting.executeScript`) and Chrome (`chrome.scripting.executeScript`) hot-swap edited `<link rel="stylesheet">` tags (including bundler-hash-stem matches) without reloading the tab.
+- **Extension popup badges:** Both popups display per-site override counts, `redeployed` amber drift badges, and crimson `<N> err` error counts from `/v1/status`.
+- **Privacy policy:** See [`extensions/PRIVACY.md`](../extensions/PRIVACY.md).
+
+---
+
+## Real-World Web Hazards Handled Automatically
+
+1. **Subresource Integrity (`integrity="sha384-..."`)**: Every delivery mode strips `integrity="..."` *exclusively* on `<script>` and `<link>` tags matching overridden URLs (including cross-origin CDN scripts referenced from the main HTML document).
+2. **Content-Security-Policy (HTTP headers & `<meta CSP>`)**: Both HTTP CSP headers and `<meta http-equiv="Content-Security-Policy">` tags are stripped strictly on mounted origins with active overrides.
+3. **Immutable caches & `304 Not Modified`**: CDP disables HTTP cache & bypasses Service Workers on armed tabs; Firefox sets cache/SW prefs in the managed profile; the MITM proxy strips `If-None-Match`/`If-Modified-Since` and sets `Cache-Control: no-store, max-age=0`.
+4. **Nonce-preserving, SSR-hydration-safe inline `<script>` splicing**: Editing `src/inline_*.js` without editing `index.html` splices *only* the inline script body into fresh live server HTML, keeping fresh per-request `nonce="..."` attributes and `__NEXT_DATA__` / CSRF payloads intact.
+5. **Cross-origin CDN subdomains**: Sibling subdomains (`cdn.example.com`) and explicit `--include-hosts` origins automatically widen `Fetch.enable`, `/pac.js`, MITM allowlists, and extension origin filters.
+6. **HTML charset fidelity**: Non-UTF-8 pages (e.g., `windows-1252` or BOM-marked HTML) are decoded honoring WHATWG precedence (BOM -> `Content-Type` charset -> `<meta charset>` prescan) and re-encoded consistently as UTF-8.
+7. **Content-hash rotations across redeploys**: Tier-3 stem fallback (`app.<hash>.js` -> `app.*.js`) keeps overrides active and triggers drift nudges until you run `sliverback pull`.
+
+---
+
+## Known Limitations
+
+- **Certificate-pinned or enterprise-locked OS trust stores:** Where installing a local user CA is restricted, use `sliverback open`, `sliverback attach` (Chrome 144+), or the Firefox extension instead of `sliverback proxy`.
+- **Strict WAF / bot challenges during static capture:** Capture directly from your logged-in tab via `sliverback clone --from-browser` (or sign in once inside `sliverback open`'s persistent profile).
+- **Chrome MV3 `debugger` mode vs. DevTools:** Chrome permits only one debugger attachment per tab, so opening DevTools detaches `debugger` mode. Switch the Chrome extension popup to **Scoped MITM Proxy** mode (or use `sliverback open`, `sliverback attach`, or Firefox) when inspecting with DevTools.

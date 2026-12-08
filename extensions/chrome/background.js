@@ -9,13 +9,32 @@
  *      banner and 100% DevTools compatibility.
  */
 
-const DEFAULT_DAEMON = 'http://127.0.0.1:47821';
+// Shared, browser-agnostic logic (extensions/shared/sliverback_ext_core.js; copied next to this
+// file by extensions/build.mjs).
+importScripts('sliverback_ext_core.js');
+const {
+  DEFAULT_DAEMON, STATUS_PATH, HTML_TYPE_RE, RELOAD_EVENTS, REFRESH_EVENTS,
+  normalizeDaemonBase, buildScopedWhitelistPacScript, buildAuthHeaders, daemonRequest, healthFromError, readStatusResponse,
+  tokenStateOf: coreTokenStateOf, readDaemonJson, originOf, enabledOriginsOf, originsForSiteKey, snapshotSites,
+  getHeader, setHeader, isRewritableStatus, stripSriAttributes, decodeHtmlBytes, rewriteMetaCharset,
+  withUtf8Charset, overrideContentType, encodeBase64Utf8, decodeBase64Bytes, decodeBase64Utf8, hotSwapCssLinks,
+} = SliverbackExtCore;
+
 const DEFAULT_PROXY_PORT = 18777;
 const NATIVE_HOST = 'dev.sliverback.host';
 const LOOKUP_TIMEOUT_MS = 3000;
 const MAX_FILTER_BYTES = 10 * 1024 * 1024;
 const STRIP_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding']);
 const CSP_HEADERS = new Set(['content-security-policy', 'content-security-policy-report-only']);
+const KEEPALIVE_ALARM = 'sliverback-keepalive';
+const SSE_BACKOFF_MIN_MS = 1000;
+const SSE_BACKOFF_MAX_MS = 30000;
+// The daemon sends an SSE comment heartbeat every ~15s; treat silence beyond this as a dead stream.
+const SSE_STALE_MS = 50000;
+// The host may have to spawn the daemon (up to ~8s) before it can answer.
+const NATIVE_HOST_TIMEOUT_MS = 12000;
+const NATIVE_HOST_RETRY_MS = 30000;
+const SESSION_KEY = 'sliverbackSession';
 
 let daemonBase = DEFAULT_DAEMON;
 let daemonToken = '';
@@ -24,132 +43,70 @@ let proxyPort = DEFAULT_PROXY_PORT;
 let killSwitch = false;
 let mountedSites = [];
 let enabledOrigins = new Set();
+let proxyWarning = '';
+// { ok, reachable, tokenRejected, status, error } from the last token-checked health probe.
+let lastHealth = { ok: false, reachable: false, tokenRejected: false, status: 0, error: 'not_checked' };
+let lastNativeAttempt = 0;
 
-const attachedTabs = new Map(); // tabId -> { target, origin }
+const attachedTabs = new Map(); // tabId -> { target, origin, patternKey }
+const tabSyncChains = new Map(); // tabId -> Promise (serializes attach/detach per tab)
+
+// MV3 service workers are killed after ~30s idle and restarted on any event, so every handler
+// waits on these before touching state: `configReady` (storage loaded), `ready` (+ status refreshed).
+let configReady = Promise.resolve();
+let ready = Promise.resolve();
+
 let sseAbort = null;
+let sseGen = 0;
+let sseState = 'idle'; // 'idle' | 'connecting' | 'open'
+let sseLastActivity = 0;
+let sseBackoffMs = SSE_BACKOFF_MIN_MS;
+let sseRetryTimer = null;
 
-function normalizeDaemonBase(raw) {
-  const s = String(raw || '').trim().replace(/\/+$/, '');
-  if (!s) return DEFAULT_DAEMON;
-  try {
-    const u = new URL(s);
-    if (['http:', 'https:'].includes(u.protocol) && ['127.0.0.1', 'localhost', '::1'].includes(u.hostname)) {
-      return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
-    }
-  } catch {}
-  return DEFAULT_DAEMON;
-}
-
-function originOf(urlStr) {
-  try { return new URL(urlStr).origin; } catch { return ''; }
-}
-
-function buildScopedPacScript(hostnames = [], port = DEFAULT_PROXY_PORT) {
-  const safe = [...new Set(hostnames.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean))];
-  const cond = safe.map((h) => `shExpMatch(host, ${JSON.stringify(h)})`).join(' || ') || 'false';
-  return [
-    'function FindProxyForURL(url, host) {',
-    '  host = (host || "").toLowerCase();',
-    '  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return "DIRECT";',
-    `  if (${cond}) return "PROXY 127.0.0.1:${Number(port) || DEFAULT_PROXY_PORT}; DIRECT";`,
-    '  return "DIRECT";',
-    '}',
-  ].join('\n');
-}
-
-function spliceInlineScripts(html, inlinePatches = []) {
-  if (!html || !inlinePatches.length) return html;
-  const byIdx = new Map(inlinePatches.map((p) => [p.index, p.body]));
-  const NON_JS = /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap|speculationrules|text\/(?:template|html|plain)|x-shader\/)/i;
-  let idx = 0;
-  return String(html).replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, inner) => {
-    if (/\bsrc\s*=\s*/i.test(attrs) || NON_JS.test(attrs) || !inner.trim()) return full;
-    const cur = idx++;
-    if (!byIdx.has(cur)) return full;
-    return `<script${attrs}>${String(byIdx.get(cur)).replace(/<\/script/gi, '<\\/script')}</script>`;
-  });
-}
-
-function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
-  if (!html) return html;
-  let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
-  if (inlinePatches.length) out = spliceInlineScripts(out, inlinePatches);
-  if (!modifiedUrls.length) return out;
-  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
-    const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
-    if (!m) return full;
-    const ref = m[2];
-    const matched = modifiedUrls.some((u) => {
-      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
-      try { return new URL(u).pathname === ref.split('?')[0]; } catch { return false; }
-    });
-    if (!matched) return full;
-    return `<${tag}${attrs.replace(/\s+\bintegrity\s*=\s*(["'])[^"']*\1/gi, '')}>`;
-  });
-}
-
-function encodeBase64Bytes(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 32768) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  }
-  return btoa(bin);
-}
-
-function encodeBase64Utf8(str) {
-  return encodeBase64Bytes(new TextEncoder().encode(String(str || '')));
-}
-
-function decodeBase64Utf8(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder('utf-8').decode(bytes);
-}
-
-function authHeaders(extra = {}) {
-  const h = { ...extra };
-  if (daemonToken) {
-    h['Authorization'] = `Bearer ${daemonToken}`;
-    h['X-Sliverback-Token'] = daemonToken;
-  }
-  return h;
-}
-
-async function tryNativeHostConnect() {
+async function tryNativeHostConnect({ force = false } = {}) {
   if (!chrome.runtime?.connectNative) return false;
+  const now = Date.now();
+  if (!force && lastNativeAttempt && now - lastNativeAttempt < NATIVE_HOST_RETRY_MS) return false;
+  lastNativeAttempt = now;
   return new Promise((resolve) => {
+    let port = null;
+    let done = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      // Always release the port: a connected port keeps the Python host process alive forever.
+      try { port?.disconnect(); } catch {}
+      resolve(ok);
+    };
     try {
-      const port = chrome.runtime.connectNative(NATIVE_HOST);
-      let done = false;
+      port = chrome.runtime.connectNative(NATIVE_HOST);
       port.onMessage.addListener((msg) => {
-        if (done) return;
-        done = true;
         if (msg?.ok && Number.isInteger(msg.port) && msg.token) {
           daemonBase = `http://127.0.0.1:${msg.port}`;
           daemonToken = String(msg.token).trim();
-          resolve(true);
+          // Persist so a restarted service worker does not need to respawn the host.
+          try { Promise.resolve(chrome.storage.local.set({ daemonBase, daemonToken })).catch(() => {}); } catch {}
+          finish(true);
         } else {
-          resolve(false);
+          finish(false);
         }
       });
       port.onDisconnect.addListener(() => {
-        if (!done) { done = true; resolve(false); }
+        void chrome.runtime.lastError; // mark as checked
+        finish(false);
       });
+      timer = setTimeout(() => finish(false), NATIVE_HOST_TIMEOUT_MS);
       port.postMessage({ operation: 'connect' });
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
 
 async function daemonFetch(urlPath, init = {}, timeoutMs = 15000) {
-  const signal = init.signal || AbortSignal.timeout(timeoutMs);
-  return fetch(`${daemonBase}${urlPath}`, {
-    ...init,
-    headers: authHeaders(init.headers),
-    signal,
-  });
+  return daemonRequest(daemonBase, daemonToken, urlPath, init, timeoutMs);
 }
 
 async function loadConfig() {
@@ -161,7 +118,42 @@ async function loadConfig() {
   if (stored?.deliveryMode === 'proxy' || stored?.deliveryMode === 'debugger') deliveryMode = stored.deliveryMode;
   if (Number(stored?.proxyPort) > 0) proxyPort = Number(stored.proxyPort);
   killSwitch = Boolean(stored?.killSwitch);
-  if (!daemonToken) await tryNativeHostConnect();
+}
+
+// Snapshot of mounted state so a restarted service worker can keep arming/serving tabs before
+// (or without) a successful status refresh.
+async function persistSession() {
+  try {
+    await chrome.storage?.session?.set({
+      // `overrideUrls` can be huge and is only needed live; everything else fits easily.
+      [SESSION_KEY]: { origins: [...enabledOrigins], sites: snapshotSites(mountedSites) },
+    });
+  } catch {}
+}
+
+async function restoreSession() {
+  try {
+    const stored = await chrome.storage?.session?.get(SESSION_KEY);
+    const snap = stored?.[SESSION_KEY];
+    if (snap && Array.isArray(snap.origins)) enabledOrigins = new Set(snap.origins.filter((o) => typeof o === 'string'));
+    if (snap && Array.isArray(snap.sites)) mountedSites = snap.sites;
+  } catch {}
+}
+
+// After a service-worker restart `attachedTabs` is empty although Chrome may still hold our debugger
+// sessions. Probe every attached page target: only a session owned by this extension answers.
+async function adoptExistingDebuggerSessions() {
+  if (!chrome.debugger?.getTargets) return;
+  let targets = [];
+  try { targets = await chrome.debugger.getTargets(); } catch { return; }
+  for (const t of targets || []) {
+    if (!t?.attached || typeof t.tabId !== 'number' || attachedTabs.has(t.tabId)) continue;
+    const target = { tabId: t.tabId };
+    try {
+      await chrome.debugger.sendCommand(target, 'Network.enable');
+      attachedTabs.set(t.tabId, { target, origin: '', patternKey: '' });
+    } catch {}
+  }
 }
 
 async function detachAllTabs() {
@@ -174,22 +166,68 @@ async function detachAllTabs() {
 async function syncProxySettings() {
   if (!chrome.proxy?.settings) return;
   if (killSwitch || deliveryMode !== 'proxy' || !enabledOrigins.size) {
+    proxyWarning = '';
     await chrome.proxy.settings.clear({ scope: 'regular' }).catch(() => {});
+    return;
+  }
+  const readLevel = async () => {
+    try { return (await chrome.proxy.settings.get?.({ incognito: false }))?.levelOfControl || ''; } catch { return ''; }
+  };
+  if (await readLevel() === 'not_controllable') {
+    proxyWarning = 'Browser proxy settings are locked by policy; Sliverback cannot route mounted hosts. Use debugger mode instead.';
     return;
   }
   const hosts = [];
   for (const orig of enabledOrigins) {
     try { hosts.push(new URL(orig).hostname.toLowerCase()); } catch {}
   }
-  const pac = buildScopedPacScript(hosts, proxyPort);
-  await chrome.proxy.settings.set({
-    value: { mode: 'pac_script', pacScript: { data: pac } },
-    scope: 'regular',
-  }).catch(() => {});
+  const pac = buildScopedWhitelistPacScript(hosts, proxyPort);
+  try {
+    await chrome.proxy.settings.set({
+      value: { mode: 'pac_script', pacScript: { data: pac } },
+      scope: 'regular',
+    });
+    void chrome.runtime.lastError; // mark as checked when the callback-style error surface is used
+  } catch (err) {
+    proxyWarning = `Could not set the browser proxy: ${String(err?.message || err)}`;
+    return;
+  }
+  const level = await readLevel();
+  proxyWarning = level && level !== 'controlled_by_this_extension'
+    ? 'Another extension controls the browser proxy, so Sliverback proxy mode is NOT active. Disable that extension or use debugger mode.'
+    : '';
 }
 
-async function syncTabAttachment(tab) {
-  if (!tab?.id || tab.incognito) return;
+function buildFetchPatterns(fallbackOrigin = '') {
+  const origins = [...enabledOrigins];
+  if (!origins.length && fallbackOrigin) origins.push(fallbackOrigin);
+  return origins.sort().map((o) => ({
+    urlPattern: `${o.replace(/[\\*?]/g, '\\$&')}/*`,
+    requestStage: 'Response',
+  }));
+}
+
+async function attachDebugger(target) {
+  try {
+    await chrome.debugger.attach(target, '1.3');
+    return true;
+  } catch {
+    // Possibly still our own session from before a service-worker restart: a live one answers commands.
+    try { await chrome.debugger.sendCommand(target, 'Network.enable'); return true; } catch { return false; }
+  }
+}
+
+// Arm an attached tab: bypass HTTP cache + Service Workers (so overrides always win) and pause
+// responses only for mounted origins. Fetch.enable replaces any previous patterns.
+async function armDebuggerTab(target, patterns) {
+  const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
+  await send('Network.enable').catch(() => {});
+  await send('Network.setCacheDisabled', { cacheDisabled: true }).catch(() => {});
+  await send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
+  await send('Fetch.enable', { patterns });
+}
+
+async function doSyncTab(tab) {
   const orig = originOf(tab.pendingUrl || tab.url || '');
   const shouldAttach = !killSwitch && deliveryMode === 'debugger' && Boolean(orig && enabledOrigins.has(orig));
   const current = attachedTabs.get(tab.id);
@@ -202,28 +240,36 @@ async function syncTabAttachment(tab) {
     return;
   }
 
-  if (current && current.origin === orig) return;
-  const target = { tabId: tab.id };
+  const patterns = buildFetchPatterns(orig);
+  const patternKey = JSON.stringify(patterns);
+  if (current && current.origin === orig && current.patternKey === patternKey) return;
+
+  const target = current?.target || { tabId: tab.id };
   if (!current) {
-    try {
-      await chrome.debugger.attach(target, '1.3');
-      attachedTabs.set(tab.id, { target, origin: orig });
-    } catch {
-      return;
-    }
-  } else {
-    current.origin = orig;
+    if (!(await attachDebugger(target))) return;
+    attachedTabs.set(tab.id, { target, origin: orig, patternKey: '' });
   }
-  const patterns = [...enabledOrigins].map((o) => ({
-    urlPattern: `${o.replace(/[\\*?]/g, '\\$&')}/*`,
-    requestStage: 'Response',
-  }));
-  await chrome.debugger.sendCommand(target, 'Fetch.enable', {
-    patterns: patterns.length ? patterns : [{ urlPattern: `${orig.replace(/[\\*?]/g, '\\$&')}/*`, requestStage: 'Response' }],
-  }).catch(async () => {
+  const st = attachedTabs.get(tab.id);
+  if (!st) return; // detached by the user/DevTools while we were attaching
+  st.origin = orig;
+  try {
+    await armDebuggerTab(target, patterns);
+    st.patternKey = patternKey;
+  } catch {
     attachedTabs.delete(tab.id);
     await chrome.debugger.detach(target).catch(() => {});
-  });
+  }
+}
+
+// Serialize attach/detach/re-arm per tab: navigation events fire in bursts.
+function syncTabAttachment(tab) {
+  if (!tab?.id || tab.incognito) return Promise.resolve();
+  const prev = tabSyncChains.get(tab.id) || Promise.resolve();
+  const next = prev.then(() => doSyncTab(tab), () => doSyncTab(tab));
+  tabSyncChains.set(tab.id, next);
+  const cleanup = () => { if (tabSyncChains.get(tab.id) === next) tabSyncChains.delete(tab.id); };
+  next.then(cleanup, cleanup);
+  return next;
 }
 
 async function syncDeliveryState() {
@@ -233,32 +279,40 @@ async function syncDeliveryState() {
     return;
   }
   const tabs = await chrome.tabs.query({});
+  const live = new Set(tabs.map((t) => t.id));
+  for (const tabId of [...attachedTabs.keys()]) {
+    if (!live.has(tabId)) attachedTabs.delete(tabId);
+  }
   await Promise.all(tabs.map((tab) => syncTabAttachment(tab).catch(() => {})));
 }
 
-async function refreshStatus() {
+let refreshChain = Promise.resolve();
+// Serialized so concurrent callers (SSE, popup, alarms) never interleave state updates.
+function refreshStatus() {
+  const run = refreshChain.then(doRefreshStatus, doRefreshStatus);
+  refreshChain = run.then(() => {}, () => {});
+  return run;
+}
+
+async function doRefreshStatus() {
+  let resp;
   try {
-    let resp = await daemonFetch('/v1/status', { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
+    resp = await daemonFetch(STATUS_PATH, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
     if (resp.status === 401 && await tryNativeHostConnect()) {
-      resp = await daemonFetch('/v1/status', { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
+      resp = await daemonFetch(STATUS_PATH, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
     }
-    if (!resp.ok) return { ok: false, status: resp.status };
-    const data = await resp.json();
-    mountedSites = Array.isArray(data.sites) ? data.sites : [];
-    const nextOrigins = new Set();
-    for (const s of mountedSites) {
-      if (!s.enabled) continue;
-      for (const raw of [s.url, ...(s.assetOrigins || []), ...(s.overrideUrls || [])]) {
-        const o = originOf(raw);
-        if (o) nextOrigins.add(o);
-      }
-    }
-    enabledOrigins = nextOrigins;
-    await syncDeliveryState();
-    return { ok: true, data };
   } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
+    lastHealth = healthFromError(err);
+    return lastHealth;
   }
+  const { health, data } = await readStatusResponse(resp, Boolean(daemonToken));
+  lastHealth = health;
+  if (!health.ok) return lastHealth;
+  mountedSites = Array.isArray(data.sites) ? data.sites : [];
+  enabledOrigins = enabledOriginsOf(mountedSites);
+  await persistSession();
+  try { await syncDeliveryState(); } catch {}
+  return { ...lastHealth, data };
 }
 
 async function hotSwapCssInTab(tabId, changedUrls) {
@@ -267,27 +321,7 @@ async function hotSwapCssInTab(tabId, changedUrls) {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       args: [changedUrls || []],
-      func: (targets) => {
-        const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].filter((el) => {
-          try {
-            const lu = new URL(el.href, location.href);
-            return targets.some((t) => {
-              try { const tu = new URL(t, location.href); return tu.origin + tu.pathname === lu.origin + lu.pathname; }
-              catch { return el.href.split('?')[0] === String(t).split('?')[0]; }
-            });
-          } catch { return false; }
-        });
-        const stamp = String(Date.now());
-        for (const oldLink of links) {
-          const next = oldLink.cloneNode(false);
-          next.removeAttribute('integrity');
-          try { const u = new URL(oldLink.href, location.href); u.searchParams.set('_sb_hmr', stamp); next.href = u.href; }
-          catch { next.href = oldLink.href + '?_sb_hmr=' + stamp; }
-          next.addEventListener('load', () => oldLink.remove(), { once: true });
-          oldLink.parentNode?.insertBefore(next, oldLink.nextSibling);
-        }
-        return links.length;
-      },
+      func: hotSwapCssLinks,
     });
     return Number(results?.[0]?.result || 0);
   } catch {
@@ -296,88 +330,134 @@ async function hotSwapCssInTab(tabId, changedUrls) {
 }
 
 async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '', { cssOnly = false, changedUrls = [] } = {}) {
-  const origins = new Set();
-  for (const s of mountedSites) {
-    if (siteKey && s.siteKey !== siteKey) continue;
-    const o = originOf(s.url);
-    if (o) origins.add(o);
-  }
+  const origins = originsForSiteKey(mountedSites, siteKey);
+  // Never fall back to "every tab": mail/banking tabs must not be reloaded by a stray event.
+  if (!origins.size) return 0;
   const tabs = await chrome.tabs.query({});
   let reloaded = 0;
   let hmrSwapped = 0;
   for (const tab of tabs) {
-    if (!tab.id || !tab.url) continue;
-    const o = originOf(tab.url);
-    if (!origins.size || origins.has(o)) {
-      if (cssOnly && changedUrls.length) {
-        const swapped = await hotSwapCssInTab(tab.id, changedUrls);
-        if (swapped > 0) {
-          hmrSwapped++;
-          reloaded++;
-          continue;
-        }
+    if (!tab.id || !tab.url || tab.incognito) continue;
+    if (!origins.has(originOf(tab.url))) continue;
+    if (cssOnly && changedUrls.length) {
+      const swapped = await hotSwapCssInTab(tab.id, changedUrls);
+      if (swapped > 0) {
+        hmrSwapped++;
+        reloaded++;
+        continue;
       }
-      await chrome.tabs.reload(tab.id, { bypassCache: true }).catch(() => {});
-      reloaded++;
     }
+    await chrome.tabs.reload(tab.id, { bypassCache: true }).catch(() => {});
+    reloaded++;
   }
-  if (siteKey && reloaded > 0) {
+  if (siteKey && siteKey !== '*' && reloaded > 0) {
     void daemonFetch('/v1/sites/publication-loaded', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ siteKey, publicationId, rev, reloaded, hmrCss: hmrSwapped > 0 }),
     }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
+  return reloaded;
+}
+
+// Any extension API call resets the service worker's idle timer (fetch streams alone do not).
+function keepWorkerAlive() {
+  try {
+    const p = chrome.runtime?.getPlatformInfo?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch {}
+}
+
+async function handleSseEvent(evName, dataStr) {
+  if (evName === 'connected') {
+    await refreshStatus(); // state may have changed while we were disconnected
+    return;
+  }
+  if (RELOAD_EVENTS.includes(evName)) {
+    let parsed = {};
+    try { parsed = JSON.parse(dataStr); } catch {}
+    await refreshStatus();
+    if (!killSwitch) {
+      await reloadMatchingTabs(parsed.siteKey || '', parsed.publicationId || '', parsed.rev || '', {
+        cssOnly: Boolean(parsed.cssOnly),
+        changedUrls: Array.isArray(parsed.changedUrls) ? parsed.changedUrls : [],
+      });
+    }
+  } else if (REFRESH_EVENTS.includes(evName)) {
+    await refreshStatus();
+  }
+}
+
+function scheduleSseReconnect(gen) {
+  if (gen !== sseGen) return;
+  clearTimeout(sseRetryTimer);
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(sseBackoffMs * 2, SSE_BACKOFF_MAX_MS);
+  sseRetryTimer = setTimeout(() => { if (gen === sseGen) startSseLoop(); }, delay);
+}
+
+async function runSseConnection(signal, gen) {
+  sseState = 'connecting';
+  sseLastActivity = Date.now();
+  try {
+    const resp = await fetch(`${daemonBase}/v1/events`, { headers: buildAuthHeaders(daemonToken), signal });
+    if (gen !== sseGen) return;
+    if (!resp.ok || !resp.body) throw new Error(`events_http_${resp.status}`);
+    sseState = 'open';
+    sseLastActivity = Date.now();
+    sseBackoffMs = SSE_BACKOFF_MIN_MS;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseLastActivity = Date.now();
+      keepWorkerAlive(); // also fires for `: ping` heartbeat comments
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let evName = 'message';
+        let dataStr = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+        }
+        try { await handleSseEvent(evName, dataStr); } catch {}
+      }
+    }
+  } catch {
+    // network error, daemon restart, 401, abort: fall through to reconnect
+  } finally {
+    if (gen === sseGen) {
+      sseState = 'idle';
+      if (!signal.aborted) scheduleSseReconnect(gen);
+    }
+  }
 }
 
 function startSseLoop() {
   if (sseAbort) { try { sseAbort.abort(); } catch {} }
+  clearTimeout(sseRetryTimer);
+  sseRetryTimer = null;
+  const gen = ++sseGen;
   sseAbort = new AbortController();
-  const signal = sseAbort.signal;
-
-  void (async () => {
-    try {
-      const resp = await fetch(`${daemonBase}/v1/events`, { headers: authHeaders(), signal });
-      if (!resp.ok || !resp.body) return;
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          let evName = 'message';
-          let dataStr = '';
-          for (const line of block.split('\n')) {
-            if (line.startsWith('event:')) evName = line.slice(6).trim();
-            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-          }
-          if (['push_published', 'preview_updated', 'preview_cleared', 'site_toggled'].includes(evName)) {
-            let parsed = {};
-            try { parsed = JSON.parse(dataStr); } catch {}
-            await refreshStatus();
-            if (!killSwitch) {
-              await reloadMatchingTabs(parsed.siteKey || '', parsed.publicationId || '', parsed.rev || '', {
-                cssOnly: Boolean(parsed.cssOnly),
-                changedUrls: Array.isArray(parsed.changedUrls) ? parsed.changedUrls : [],
-              });
-            }
-          } else if (['site_captured', 'site_healed', 'site_drift_detected'].includes(evName)) {
-            await refreshStatus();
-          }
-        }
-      }
-    } catch {}
-  })();
+  void runSseConnection(sseAbort.signal, gen);
 }
 
-// CDP Fetch response interception in `debugger` mode
+// Called by the keep-alive alarm (and on worker start): reconnect if the stream died or went silent.
+function ensureSse() {
+  if (sseState !== 'idle' && Date.now() - sseLastActivity < SSE_STALE_MS) return;
+  startSseLoop();
+}
+
+// CDP Fetch response interception in `debugger` mode. Every paused request MUST be continued or
+// fulfilled, so there is deliberately no "is this tab known?" gate: after a service-worker restart
+// `attachedTabs` is empty while Chrome still pauses requests for our live sessions.
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (method !== 'Fetch.requestPaused' || !attachedTabs.has(source.tabId)) return;
+  if (method !== 'Fetch.requestPaused') return;
   void handlePausedFetch(source, params);
 });
 
@@ -385,49 +465,58 @@ chrome.debugger.onDetach.addListener(({ tabId }) => {
   attachedTabs.delete(tabId);
 });
 
+const OVERRIDE_DROP_HEADERS = new Set([...STRIP_HEADERS, ...CSP_HEADERS, 'location', 'content-range', 'accept-ranges']);
+
 async function handlePausedFetch(source, event) {
-  const { requestId, request, responseStatusCode, responseHeaders = [] } = event;
+  const { requestId, request, responseStatusCode, responseErrorReason, responseHeaders = [] } = event;
   const reqUrl = request?.url || '';
   const send = (m, p = {}) => chrome.debugger.sendCommand(source, m, p);
-  const continueResp = () => send('Fetch.continueResponse', { requestId }).catch(() => {});
+  const atResponseStage = responseStatusCode !== undefined || Boolean(responseErrorReason);
+  const continueResp = () => (atResponseStage
+    ? send('Fetch.continueResponse', { requestId })
+    : send('Fetch.continueRequest', { requestId })).catch(() => {});
 
   try {
+    await configReady; // token/base URL must be loaded after a service-worker cold start
+    if (killSwitch) { await continueResp(); return; }
     const resp = await daemonFetch(`/v1/override?url=${encodeURIComponent(reqUrl)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
     if (!resp.ok) { await continueResp(); return; }
     const ov = await resp.json();
 
     if (ov?.hit && typeof ov.body === 'string') {
-      const headers = responseHeaders.filter((h) => {
-        const l = String(h?.name || '').toLowerCase();
-        return !STRIP_HEADERS.has(l) && !CSP_HEADERS.has(l);
-      });
-      if (ov.contentType) {
-        const idx = headers.findIndex((h) => String(h.name || '').toLowerCase() === 'content-type');
-        if (idx >= 0) headers[idx] = { name: 'Content-Type', value: ov.contentType };
-        else headers.push({ name: 'Content-Type', value: ov.contentType });
-      }
-      headers.push({ name: 'Cache-Control', value: 'no-store' });
+      const headers = responseHeaders.filter((h) => !OVERRIDE_DROP_HEADERS.has(String(h?.name || '').toLowerCase()));
+      if (ov.contentType) setHeader(headers, 'Content-Type', overrideContentType(ov.contentType));
+      setHeader(headers, 'Cache-Control', 'no-store');
       headers.push({ name: 'X-Sliverback-Override', value: '1' });
       await send('Fetch.fulfillRequest', {
         requestId,
-        responseCode: responseStatusCode || 200,
+        // An upstream 304/404 for a URL we override must not leak into the override response.
+        responseCode: 200,
         responseHeaders: headers,
         body: encodeBase64Utf8(ov.body),
       });
       return;
     }
 
-    const ct = (responseHeaders.find((h) => String(h?.name || '').toLowerCase() === 'content-type')?.value || '');
+    const ct = getHeader(responseHeaders, 'content-type');
     const hasHtmlPatch = (Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length);
-    if (hasHtmlPatch && /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct)) {
+    if (hasHtmlPatch && HTML_TYPE_RE.test(ct) && isRewritableStatus(responseStatusCode)) {
       const bodyRes = await send('Fetch.getResponseBody', { requestId });
-      const rawHtml = bodyRes.base64Encoded ? decodeBase64Utf8(bodyRes.body || '') : String(bodyRes.body || '');
-      if (rawHtml.length <= MAX_FILTER_BYTES) {
-        const cleaned = stripSriAttributes(rawHtml, ov.stripSriUrls || [], ov.inlinePatches || []);
+      const bytes = bodyRes.base64Encoded
+        ? decodeBase64Bytes(bodyRes.body || '')
+        : new TextEncoder().encode(String(bodyRes.body || ''));
+      const decoded = bytes.length <= MAX_FILTER_BYTES ? decodeHtmlBytes(bytes, ct) : null;
+      if (decoded) {
+        let cleaned = stripSriAttributes(decoded.text, ov.stripSriUrls || [], ov.inlinePatches || []);
         const headers = responseHeaders.filter((h) => {
           const l = String(h?.name || '').toLowerCase();
           return !STRIP_HEADERS.has(l) && !CSP_HEADERS.has(l);
         });
+        if (decoded.charset !== 'utf-8') {
+          // We always emit UTF-8: tell the browser, and keep in-document declarations consistent.
+          cleaned = rewriteMetaCharset(cleaned);
+          setHeader(headers, 'Content-Type', withUtf8Charset(ct));
+        }
         await send('Fetch.fulfillRequest', {
           requestId,
           responseCode: responseStatusCode || 200,
@@ -478,31 +567,62 @@ async function captureActiveTabViaDebugger(tabId) {
 
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId !== 0) return;
-  chrome.tabs.get(details.tabId).then((tab) => syncTabAttachment({ ...tab, pendingUrl: details.url })).catch(() => {});
+  ready
+    .then(() => chrome.tabs.get(details.tabId))
+    .then((tab) => syncTabAttachment({ ...tab, pendingUrl: details.url }))
+    .catch(() => {});
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
-  if (change.url || change.status === 'loading') void syncTabAttachment(tab).catch(() => {});
+  if (change.url || change.status === 'loading') void ready.then(() => syncTabAttachment(tab)).catch(() => {});
 });
+
+// MV3 workers sleep after ~30s idle. The alarm wakes a sleeping worker (events alone do not
+// revive a dead SSE stream) and re-establishes the daemon connection if it dropped.
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm?.name !== KEEPALIVE_ALARM) return;
+  keepWorkerAlive();
+  void ready.then(() => ensureSse()).catch(() => {});
+});
+
+async function ensureKeepaliveAlarm() {
+  if (!chrome.alarms?.create) return;
+  try {
+    const existing = await chrome.alarms.get?.(KEEPALIVE_ALARM);
+    if (!existing) await chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch {}
+}
+
+function tokenStateOf(health) {
+  return coreTokenStateOf(health, Boolean(daemonToken));
+}
 
 chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
   (async () => {
+    await ready;
     if (msg?.type === 'GET_STATE') {
       const st = await refreshStatus();
       return {
         ok: true,
         connected: st.ok,
+        reachable: Boolean(st.reachable),
+        tokenRejected: Boolean(st.tokenRejected),
+        tokenState: tokenStateOf(st),
+        healthError: st.ok ? '' : String(st.error || ''),
         daemonBase,
         hasToken: Boolean(daemonToken),
         deliveryMode,
         proxyPort,
+        proxyWarning,
         killSwitch,
         sites: mountedSites,
         attachedTabs: attachedTabs.size,
+        eventsConnected: sseState === 'open',
       };
     }
     if (msg?.type === 'SAVE_CONFIG') {
       daemonBase = normalizeDaemonBase(msg.daemonBase);
+      // An empty token field means "keep the stored token", not "wipe it".
       if (typeof msg.daemonToken === 'string' && msg.daemonToken.trim()) daemonToken = msg.daemonToken.trim();
       if (msg.deliveryMode === 'proxy' || msg.deliveryMode === 'debugger') deliveryMode = msg.deliveryMode;
       if (Number(msg.proxyPort) > 0) proxyPort = Number(msg.proxyPort);
@@ -510,7 +630,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
       await chrome.storage.local.set({ daemonBase, daemonToken, deliveryMode, proxyPort, killSwitch });
       startSseLoop();
       const st = await refreshStatus();
-      return { ok: st.ok, connected: st.ok, deliveryMode, proxyPort, sites: mountedSites };
+      return {
+        ok: st.ok, connected: st.ok, tokenState: tokenStateOf(st), deliveryMode, proxyPort, proxyWarning, sites: mountedSites,
+      };
     }
     if (msg?.type === 'MOUNT_TAB') {
       let body = { url: msg.url, heal: Boolean(msg.heal) };
@@ -525,7 +647,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       }, 30000);
-      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      const data = await readDaemonJson(resp);
       await refreshStatus();
       return data;
     }
@@ -535,7 +657,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ siteKey: msg.siteKey, enabled: msg.enabled }),
       });
-      const data = await resp.json().catch(() => ({ ok: false }));
+      const data = await readDaemonJson(resp);
       await refreshStatus();
       return data;
     }
@@ -545,7 +667,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ siteKey: msg.siteKey }),
       }, 120_000);
-      const data = await resp.json().catch(() => ({ ok: false }));
+      const data = await readDaemonJson(resp);
       await refreshStatus();
       return data;
     }
@@ -554,7 +676,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
   return true;
 });
 
-void loadConfig().then(() => {
-  void refreshStatus();
-  startSseLoop();
-});
+function initWorker() {
+  // Each step is isolated: one failing step (e.g. no native host) must not leave `ready` half-done.
+  const step = async (fn) => { try { await fn(); } catch {} };
+  configReady = loadConfig().catch(() => {});
+  ready = configReady.then(async () => {
+    await step(restoreSession);
+    await step(async () => { if (!daemonToken) await tryNativeHostConnect(); });
+    await step(startSseLoop);
+    await step(adoptExistingDebuggerSessions);
+    await step(ensureKeepaliveAlarm);
+    await step(refreshStatus);
+  });
+}
+
+initWorker();

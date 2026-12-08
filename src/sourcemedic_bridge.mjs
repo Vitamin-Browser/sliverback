@@ -8,8 +8,52 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createClient, extractSources } from '@vitamin-browser/sourcemedic';
-import { mapAssets } from '@vitamin-browser/sourcemedic/app';
+
+let sourceMedicModule = null;
+
+/**
+ * Load named exports of `@vitamin-browser/sourcemedic/app` lazily (browser capture helpers).
+ * Throws an Error with code `sourcemedic_unavailable` naming the missing package or exports.
+ */
+export async function loadSourceMedicApp(names = []) {
+  let app;
+  try {
+    app = await import('@vitamin-browser/sourcemedic/app');
+  } catch (error) {
+    throw Object.assign(new Error(`@vitamin-browser/sourcemedic/app is unavailable (${error.message}). Install @vitamin-browser/sourcemedic >= 0.1.0-alpha.2.`), { code: 'sourcemedic_unavailable' });
+  }
+  const missing = names.filter((name) => typeof app[name] !== 'function');
+  if (missing.length) {
+    throw Object.assign(new Error(`The installed @vitamin-browser/sourcemedic/app lacks ${missing.join(', ')}; upgrade to >= 0.1.0-alpha.2.`), { code: 'sourcemedic_unavailable' });
+  }
+  return app;
+}
+
+/**
+ * Load `@vitamin-browser/sourcemedic` lazily so Sliverback keeps working (built-in
+ * normalizer, no `heal`) when the package is absent or too old for source recovery.
+ */
+export async function loadSourceMedic() {
+  if (sourceMedicModule) return sourceMedicModule;
+  let core;
+  let app;
+  try {
+    core = await import('@vitamin-browser/sourcemedic');
+    app = await import('@vitamin-browser/sourcemedic/app');
+  } catch (error) {
+    const tooOld = error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED';
+    throw Object.assign(new Error(tooOld
+      ? 'The installed @vitamin-browser/sourcemedic is too old (no /app entry point); upgrade to >= 0.1.0-alpha.2 to enable `sliverback heal`.'
+      : `@vitamin-browser/sourcemedic is not installed (${error.message}). Install it to enable \`sliverback heal\`.`), { code: 'sourcemedic_unavailable' });
+  }
+  const missing = [['createClient', core.createClient], ['extractSources', core.extractSources], ['mapAssets', app.mapAssets]]
+    .filter(([, fn]) => typeof fn !== 'function').map(([name]) => name);
+  if (missing.length) {
+    throw Object.assign(new Error(`The installed @vitamin-browser/sourcemedic lacks ${missing.join(', ')}; upgrade it to enable \`sliverback heal\`.`), { code: 'sourcemedic_unavailable' });
+  }
+  sourceMedicModule = { createClient: core.createClient, extractSources: core.extractSources, mapAssets: app.mapAssets };
+  return sourceMedicModule;
+}
 import {
   createImmutableSnapshotRevision,
   getSiteDir,
@@ -126,6 +170,13 @@ export async function healMountedSite(siteKey, {
     ? { ...(pageHtml ? { html: pageHtml } : {}), ...(hist.url ? { url: hist.url } : {}) }
     : undefined;
 
+  let sm;
+  try {
+    sm = await loadSourceMedic();
+  } catch (error) {
+    return { ok: false, status: 501, siteKey, error: 'sourcemedic_unavailable', detail: error.message };
+  }
+  const { createClient, extractSources, mapAssets } = sm;
   const client = createClient({
     baseUrl: cfg.baseUrl || 'http://127.0.0.1:47822',
     apiKey: cfg.apiKey || undefined,

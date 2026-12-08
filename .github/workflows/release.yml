@@ -1,0 +1,78 @@
+name: Release
+
+# Push a tag `v<package.json version>` on main to publish to npm via Trusted Publishing
+# (configure once on npmjs.com: package settings -> Trusted Publisher -> GitHub Actions,
+# repository Vitamin-Browser/sliverback, workflow release.yml). Prerelease versions go to `next`.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SLIVERBACK_NO_SANDBOX: '1'
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build:extensions
+      - run: npm test
+      - run: npm run check:pack
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - name: Validate release tag
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must be v$version"
+            exit 1
+          fi
+          case "$version" in
+            *-*) echo 'NPM_DIST_TAG=next' >> "$GITHUB_ENV" ;;
+            *) echo 'NPM_DIST_TAG=latest' >> "$GITHUB_ENV" ;;
+          esac
+      - run: npm ci
+      - name: Build extension zips
+        run: npm run build:extensions
+      - name: Publish with npm Trusted Publishing
+        run: npm publish --access public --tag "$NPM_DIST_TAG"
+      - name: Attach extension packages to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          assets=(extensions/dist/*.zip extensions/dist/*.xpi)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            $([[ "$NPM_DIST_TAG" == next ]] && echo --prerelease) "${assets[@]}"

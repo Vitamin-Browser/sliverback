@@ -1,41 +1,234 @@
 #!/usr/bin/env python3
-"""Register Sliverback's Chrome Native Messaging host (`dev.sliverback.host`)."""
+"""Register Sliverback's Chrome Native Messaging host (`dev.sliverback.host`).
+
+Registers the host for Chrome (stable/beta/dev), Chromium, Brave and Edge on Linux and macOS
+(manifest files) and Windows (`reg add` under HKCU). By default every installed browser is
+detected; use --browser to pick explicitly.
+
+A small wrapper script (`.sh` / `.bat`) is generated under ~/.sliverback/native-host/ that bakes in
+absolute paths to node and python. Browsers launched from a desktop icon do not inherit your shell
+PATH (nvm, asdf, Homebrew, ...), so a bare `node` would not be found when the host starts the daemon.
+"""
 import argparse
 import json
+import os
 from pathlib import Path
-import platform
-import stat
+import re
+import shlex
+import shutil
+import subprocess
+import sys
 
 HOST_NAME = 'dev.sliverback.host'
+EXT_ID_RE = re.compile(r'^[a-p]{32}$')
+
+# name -> profile root, relative to $HOME on Linux/macOS. NativeMessagingHosts lives inside it.
+POSIX_ROOTS = {
+    'linux': {
+        'chrome': '.config/google-chrome',
+        'chrome-beta': '.config/google-chrome-beta',
+        'chrome-dev': '.config/google-chrome-unstable',
+        'chromium': '.config/chromium',
+        'brave': '.config/BraveSoftware/Brave-Browser',
+        'edge': '.config/microsoft-edge',
+    },
+    'darwin': {
+        'chrome': 'Library/Application Support/Google/Chrome',
+        'chrome-beta': 'Library/Application Support/Google/Chrome Beta',
+        'chrome-dev': 'Library/Application Support/Google/Chrome Dev',
+        'chromium': 'Library/Application Support/Chromium',
+        'brave': 'Library/Application Support/BraveSoftware/Brave-Browser',
+        'edge': 'Library/Application Support/Microsoft Edge',
+    },
+}
+
+# name -> (registry key under HKCU, user-data dir relative to %LOCALAPPDATA% used for detection).
+# Chrome stable/beta/dev share one registry key.
+WINDOWS_BROWSERS = {
+    'chrome': (r'Software\Google\Chrome\NativeMessagingHosts', r'Google\Chrome\User Data'),
+    'chrome-beta': (r'Software\Google\Chrome\NativeMessagingHosts', r'Google\Chrome Beta\User Data'),
+    'chrome-dev': (r'Software\Google\Chrome\NativeMessagingHosts', r'Google\Chrome Dev\User Data'),
+    'chromium': (r'Software\Chromium\NativeMessagingHosts', r'Chromium\User Data'),
+    'brave': (r'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts', r'BraveSoftware\Brave-Browser\User Data'),
+    'edge': (r'Software\Microsoft\Edge\NativeMessagingHosts', r'Microsoft\Edge\User Data'),
+}
+
+BROWSER_NAMES = ['chrome', 'chrome-beta', 'chrome-dev', 'chromium', 'brave', 'edge']
 
 
-def default_manifest_dir():
-    system = platform.system()
-    if system == 'Darwin':
-        return Path.home() / 'Library/Application Support/Google/Chrome/NativeMessagingHosts'
-    return Path.home() / '.config/google-chrome/NativeMessagingHosts'
+def platform_key():
+    if sys.platform == 'win32':
+        return 'win32'
+    if sys.platform == 'darwin':
+        return 'darwin'
+    return 'linux'
+
+
+def sliverback_home():
+    return Path(os.environ.get('SLIVERBACK_HOME') or Path.home() / '.sliverback')
+
+
+def extension_id(value):
+    if not EXT_ID_RE.match(value):
+        raise argparse.ArgumentTypeError(
+            f'invalid Chrome extension ID {value!r}: expected 32 characters in a-p '
+            '(copy it from chrome://extensions with Developer mode on)'
+        )
+    return value
+
+
+def resolve_node(explicit):
+    candidate = explicit or os.environ.get('NODE_BIN') or shutil.which('node')
+    if not candidate:
+        raise SystemExit('Could not find `node` on PATH. Pass its absolute path with --node /path/to/node.')
+    path = Path(candidate).expanduser()
+    if not path.is_absolute():
+        found = shutil.which(str(path))
+        path = Path(found) if found else path.resolve()
+    path = path.resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise SystemExit(f'node binary is not an executable file: {path}')
+    return path
+
+
+def write_wrapper(host_script, node_path, python_path):
+    """Create the launcher the browser executes; returns its absolute path."""
+    out_dir = sliverback_home() / 'native-host'
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home_override = os.environ.get('SLIVERBACK_HOME')
+    if platform_key() == 'win32':
+        wrapper = out_dir / f'{HOST_NAME}.bat'
+
+        def q(value):
+            return str(value).replace('%', '%%')
+
+        lines = [
+            '@echo off',
+            f'set "NODE_BIN={q(node_path)}"',
+            f'set "PATH={q(node_path.parent)};%PATH%"',
+        ]
+        if home_override:
+            lines.append(f'set "SLIVERBACK_HOME={q(home_override)}"')
+        lines.append(f'"{q(python_path)}" "{q(host_script)}" %*')
+        wrapper.write_text('\r\n'.join(lines) + '\r\n')
+        return wrapper
+
+    wrapper = out_dir / f'{HOST_NAME}.sh'
+    lines = [
+        '#!/bin/sh',
+        '# Generated by install_native_host.py. Re-run it after moving the repo or changing node.',
+        f'NODE_BIN={shlex.quote(str(node_path))}',
+        f'PATH={shlex.quote(str(node_path.parent))}:"$PATH"',
+        'export NODE_BIN PATH',
+    ]
+    if home_override:
+        lines.append(f'SLIVERBACK_HOME={shlex.quote(home_override)}')
+        lines.append('export SLIVERBACK_HOME')
+    lines.append(f'exec {shlex.quote(str(python_path))} {shlex.quote(str(host_script))} "$@"')
+    wrapper.write_text('\n'.join(lines) + '\n')
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def build_manifest(wrapper, ids):
+    return {
+        'name': HOST_NAME,
+        'description': 'Sliverback local companion daemon bridge',
+        'path': str(wrapper),
+        'type': 'stdio',
+        'allowed_origins': [f'chrome-extension://{ext_id}/' for ext_id in ids],
+    }
+
+
+def detect_browsers():
+    key = platform_key()
+    found = []
+    if key == 'win32':
+        local = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
+        for name in BROWSER_NAMES:
+            if (local / WINDOWS_BROWSERS[name][1]).exists():
+                found.append(name)
+    else:
+        roots = POSIX_ROOTS[key]
+        for name in BROWSER_NAMES:
+            if (Path.home() / roots[name]).exists():
+                found.append(name)
+    return found
+
+
+def select_browsers(requested):
+    names = []
+    for item in requested or ['auto']:
+        if item == 'all':
+            names.extend(BROWSER_NAMES)
+        elif item == 'auto':
+            detected = detect_browsers()
+            if not detected:
+                print('No Chromium-family browser profile found; defaulting to Chrome.', file=sys.stderr)
+                detected = ['chrome']
+            names.extend(detected)
+        else:
+            names.append(item)
+    return list(dict.fromkeys(names))
+
+
+def install_posix(name, manifest):
+    target_dir = Path.home() / POSIX_ROOTS[platform_key()][name] / 'NativeMessagingHosts'
+    return write_manifest(target_dir, manifest)
+
+
+def write_manifest(target_dir, manifest):
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f'{HOST_NAME}.json'
+    target.write_text(json.dumps(manifest, indent=2) + '\n')
+    return target
+
+
+def install_windows(name, manifest):
+    reg_key, _ = WINDOWS_BROWSERS[name]
+    manifest_path = write_manifest(sliverback_home() / 'native-host', manifest)
+    full_key = f'HKCU\\{reg_key}\\{HOST_NAME}'
+    subprocess.run(
+        ['reg', 'add', full_key, '/ve', '/t', 'REG_SZ', '/d', str(manifest_path), '/f'],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    return f'{manifest_path} (registry: {full_key})'
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('extension_id', help='Chrome extension ID from chrome://extensions')
-    ap.add_argument('--manifest-dir', type=Path, default=default_manifest_dir())
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('extension_ids', metavar='extension_id', nargs='+', type=extension_id,
+                    help='Chrome extension ID(s) from chrome://extensions (32 chars, a-p). Pass several to allow more than one.')
+    ap.add_argument('--browser', action='append', choices=['auto', 'all', *BROWSER_NAMES],
+                    help='Browser(s) to register (default: auto-detect installed ones). May be repeated.')
+    ap.add_argument('--node', help='Absolute path to the node binary to bake into the host wrapper (default: node on PATH).')
+    ap.add_argument('--manifest-dir', type=Path,
+                    help='Write the manifest only into this directory (skips browser detection and the Windows registry).')
     args = ap.parse_args()
 
+    ids = list(dict.fromkeys(args.extension_ids))
     host_script = Path(__file__).resolve().with_name('host.py')
-    host_script.chmod(host_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    node_path = resolve_node(args.node)
+    python_path = Path(sys.executable).resolve()
+    wrapper = write_wrapper(host_script, node_path, python_path)
+    manifest = build_manifest(wrapper, ids)
 
-    args.manifest_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        'name': HOST_NAME,
-        'description': 'Sliverback local companion daemon bridge',
-        'path': str(host_script),
-        'type': 'stdio',
-        'allowed_origins': [f'chrome-extension://{args.extension_id}/'],
-    }
-    target = args.manifest_dir / f'{HOST_NAME}.json'
-    target.write_text(json.dumps(manifest, indent=2) + '\n')
-    print(f'Installed {target}')
+    if args.manifest_dir:
+        print(f'Installed {write_manifest(args.manifest_dir, manifest)}')
+    else:
+        for name in select_browsers(args.browser):
+            try:
+                installed = install_windows(name, manifest) if platform_key() == 'win32' else install_posix(name, manifest)
+            except (OSError, subprocess.CalledProcessError) as err:
+                print(f'Failed to register for {name}: {err}', file=sys.stderr)
+                continue
+            print(f'Installed [{name}] {installed}')
+
+    print(f'Host launcher: {wrapper}')
+    print(f'node:          {node_path} (re-run this script after changing Node versions)')
+    print(f'Allowed IDs:   {", ".join(ids)}')
+    print('Reload the extension (or restart the browser) so it picks up the host.')
 
 
 if __name__ == '__main__':

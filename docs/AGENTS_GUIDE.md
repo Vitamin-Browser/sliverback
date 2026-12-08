@@ -1,10 +1,12 @@
 # Coding Agent Guide (`AGENTS_GUIDE.md`)
 
-Sliverback is designed **CLI-first** for coding agents (Claude Code, OpenAI Codex, Antigravity, Cursor, Windsurf, Aider). Rather than shipping a 16-tool MCP server that injects thousands of schema tokens into every prompt, Sliverback gives agents:
+Sliverback is designed **CLI-first** for coding agents (Claude Code, OpenAI Codex, Antigravity, Cursor, Windsurf, Aider). Rather than shipping a heavy MCP server that injects thousands of schema tokens into every prompt, Sliverback gives agents:
 
-1. **Standard Git**: `git clone`, `git diff`, `git commit`, `git push origin main`, `git revert`.
-2. **Zero-arg workspace CLI commands**: Inside any cloned workspace, `sliverback` automatically reads `.sliverback/origin.json` (or `.git/config`) to infer the site URL, `siteKey`, and workspace directory.
-3. **Structured JSON output & deterministic exit codes**: `0` = success, `1` = operational/verification failure, `2` = invalid CLI usage.
+1. **Standard Git + concise wrappers:** `sliverback clone`, `sliverback push -m "..."`, `sliverback pull`, or plain `git clone` / `git commit` / `git push origin main` / `git pull --rebase`.
+2. **Zero-arg workspace auto-detection:** Inside any cloned workspace, `sliverback` automatically reads `.sliverback/origin.json` (or `.git/config`) to infer the site URL, `siteKey`, and workspace directory.
+3. **Structured JSON output & deterministic exit codes:** Pass `--json` on any command. Exit codes are `0` = success, `1` = operational/verification failure, `2` = invalid CLI usage. Run `sliverback <command> --help` for concise per-command usage.
+
+---
 
 ## Recommended Agent Loop
 
@@ -16,48 +18,75 @@ cat AGENTS.md
 # 2. (Optional) Recover readable identifiers with SourceMedic if SOURCEMEDIC_URL is configured
 sliverback heal
 
-# 3. Make edits under src/, styles/, or index.html
+# 3. Edit files under src/, styles/, or index.html
+#    (Never hand-edit .sliverback/symbol_table.json or .sliverback/origin.json)
 
-# 4. Verify in a real headless browser against the live origin
+# 4. Verify in a real headless browser against the live origin BEFORE pushing
 sliverback verify --steps-json '[{"action":"wait","ms":250}]'
 sliverback screenshot --out ./after.png
 sliverback diff --out-dir ./diff
 
 # 5. Publish live to connected browsers
-git add -A && git commit -m "Clear description" && git push origin main
+sliverback push -m "Clear description of the change"
+# (Or: git add -A && git commit -m "..." && git push origin main)
+
+# 6. Check live browser console & hydration logs if needed
+sliverback logs --json
 ```
+
+> **Local-only files stay clean:** `git-remote-sliverback` automatically adds `CLAUDE.md`, `HANDOFF_TASK.md`, `*.png`, `*.sliverback.patch`, `/diff/`, and `node_modules/` to `.git/info/exclude` so verification screenshots and agent notes never pollute commits.
+
+---
 
 ## Understanding Push Modes (A / B / C)
 
-When you run `git push origin main`, `git-remote-sliverback` invokes the integration engine:
+When you run `sliverback push` (or `git push origin main`), `git-remote-sliverback` runs the integration pipeline:
 
-- **Mode C (Pre-Push Verification Gate — always runs first)**
-  - Parses every modified JS/TS file strictly with `@babel/parser` (`file:line:col` diagnostics).
+- **Mode C — Pre-Push Verification Gate (always runs first)**
+  - Parses every modified JS/TS file strictly with `@babel/parser` (`file:line:col` diagnostics). Syntax validation also runs *before* 3-way AST rebase so broken syntax always reports an exact line/column diagnostic instead of a rebase conflict.
   - Runs static AST security diffing (`scanPatchSecurity`): blocks newly introduced `document.cookie` exfiltration, third-party `sendBeacon`/`WebSocket` beacons, `eval`/`new Function`, or remote `<script>` injection that did not exist in the upstream baseline.
   - Checks cross-chunk root identifier collisions.
-  - If Mode C rejects, the push fails cleanly and the previous live publication remains untouched.
-- **Mode A (Surgical Reverse-Mapped AST Splice — default)**
-  - Diffs `base -> edited`, reverse-maps *only* the modified declarations back through `.sliverback/symbol_table.json` (`imputedName -> originalMinifiedName`), and splices them into the original production bundle.
+  - If Mode C rejects, the push fails cleanly with exit code non-zero and the previous live publication remains untouched.
+- **Mode A — Surgical Reverse-Mapped AST Splice (default)**
+  - Diffs `base -> edited`, reverse-maps *only* modified declarations back through `.sliverback/symbol_table.json` (`imputedName -> originalMinifiedName`), and splices them into the original production bundle.
   - Untouched modules remain byte-for-byte identical to production.
-- **Mode B (ESM Rebundle + WASM Hot-Swap — automatic when needed)**
+- **Mode B — Clean ESM Rebundle + WASM Hot-Swap (automatic when needed)**
   - Triggered when you add new files, introduce new module imports, or edit `src/wasm/*.js`.
-  - Bundles via `esbuild` preserving side-effect execution order.
+  - Bundles via `esbuild` preserving exact side-effect execution order.
 
-## Handling Upstream Site Deploys (3-Way AST Rebase)
+---
 
-If the upstream website deploys `v2` while your workspace is still based on `v1`, `git push origin main` automatically runs **3-way AST rebase** (`threeWayRebaseSiteFiles`) pairing renamed declarations structurally. If both you and upstream edited the exact same statement, the push reports the conflict instead of silently clobbering either side.
+## Handling Upstream Site Deploys & Drift
 
-## Auth-Gated Apps, Lazy SPA Routes & Live Console Feedback
+- **Content-hash-resilient matching:** Overrides match exact URLs first, query-stripped URLs second, and bundler-hash-normalized stems (`app.3f9a1c2e.js` -> `app.*.js`) third so upstream hash rotations don't immediately break live overrides.
+- **Drift nudges:** Whenever hash-stem fallback fires, Sliverback records drift metadata (`oldUrl`, `newUrl`, `hint`) and surfaces it in `sliverback status`, `/v1/status`, extension popups, and the corner pill (`redeployed`).
+- **3-Way AST Rebase:** Run `sliverback pull` (which re-captures the live site and runs `git rebase origin/upstream`) or push directly. `materializeAndPublishPush` runs structural 3-way AST merge (`threeWayRebaseSiteFiles`), pairing renamed declarations automatically and flagging true conflicts instead of silently clobbering either side. Drift clears automatically once `latest_upstream` advances.
 
-- **Auth-gated or WAF-protected sites**: Have the user open the site in Chrome (with `chrome://inspect/#remote-debugging` or `sliverback open`), then run `sliverback clone --from-browser ./site`. Sliverback snapshots the already-logged-in DOM, stylesheets, static scripts, and **all dynamically loaded chunks** via CDP `Debugger.scriptParsed` — zero bot challenges or login hurdles.
-- **Lazy SPA routes**: After navigating to a sub-route in the open browser, run `sliverback capture-live --merge` followed by `git pull` to merge newly loaded lazy chunks into your workspace.
-- **Cross-origin asset CDNs**: Sibling subdomains (`cdn.example.com`, `static.example.com`) are captured and intercepted automatically alongside the main app origin (excluding third-party analytics trackers). For separate CDN domains (`*.cloudfront.net`, `assets.cdn.net`), pass `--include-hosts assets.cdn.net` to `mount`, `clone`, or `capture-live` — Sliverback automatically widens `Fetch.enable`, `/pac.js`, MITM allowlists, and HTML SRI stripping to cover those origins.
-- **CSS-only HMR-lite hot swap**: Pushing edits that only touch `.css` files swaps `<link rel="stylesheet">` tags in place with zero FOUC and zero full-page reload, preserving SPA memory state, scroll position, and open modals/forms.
-- **Content-hashed bundles & redeploy drift nudges**: Overrides match exact URLs first, then fall back to bundler-hash-normalized stems (`app.3f9a1c2e.js` -> `app.*.js`) so upstream hash rotations keep working. Whenever hash-stem fallback triggers, Sliverback surfaces a drift notice in `sliverback status`, `/v1/status`, and the corner pill (`redeployed`) nudging you to run `git fetch origin && git rebase origin/upstream` (or `git pull --rebase`).
-- **SSR hydration & CSP nonces**: When you edit `src/inline_*.js` without modifying `index.html`, Sliverback surgically splices ONLY the inline script body into the **fresh live server HTML**, preserving fresh per-request `nonce="..."` attributes, CSRF meta tags, and `__NEXT_DATA__` payloads.
-- **Live browser error logs**: Run `sliverback logs --json` (or `sliverback logs --follow`) after `git push` to inspect uncaught exceptions, `console.error`, and SSR hydration mismatch hints directly in your terminal. `git push` also prints any immediate reload errors inline.
-- **Sharing edits**: Run `sliverback export-patch --out my-fix.sliverback.patch` to share a patch file; another developer applies it via `sliverback import-patch my-fix.sliverback.patch --push`.
+---
+
+## Real-World Workflows for Agents
+
+- **Cross-origin CDN bundles:** Sibling subdomains (`cdn.example.com`, `static.example.co.uk`) are captured and intercepted automatically (excluding common analytics/ad trackers). For separate third-party CDN domains, pass `--include-hosts *.cloudfront.net` to `mount`, `clone`, or `capture-live`. Included hosts are persisted in `history.json` so subsequent `sliverback pull` / `git fetch` runs keep them automatically.
+- **CSS-only HMR-lite hot swap:** Editing only `.css` files swaps `<link rel="stylesheet">` tags in place with zero FOUC and zero full-page reload, preserving SPA memory state, scroll position, and open forms. `git push` confirms: `Browser loaded the revision (hot-swapped CSS in place; SPA state preserved).`
+- **Auth-gated or WAF-protected apps:** Have the user sign in inside Chrome (`chrome://inspect/#remote-debugging`) or `sliverback open`, then run `sliverback clone --from-browser ./site`. Sliverback snapshots the live authenticated DOM, stylesheets, static scripts, and **all dynamically loaded lazy chunks** via CDP `Debugger.scriptParsed`.
+- **Lazy SPA routes:** After navigating to a new sub-route in the open browser, run `sliverback capture-live --merge` followed by `sliverback pull` to fold newly loaded chunks into your workspace.
+- **SSR hydration & CSP nonces:** When you edit extracted `src/inline_*.js` files without editing `index.html`, Sliverback surgically splices *only* the script body into the **fresh live server HTML**, preserving fresh per-request `nonce="..."` attributes, CSRF tokens, and `__NEXT_DATA__` payloads.
+- **Live console & hydration feedback:** Run `sliverback logs --json` (or `sliverback logs --follow`) after pushing to inspect uncaught exceptions, `console.error`, and SSR hydration warnings. `sliverback push` also prints immediate reload errors inline and resets the active error counter on each clean push.
+- **Instant multi-step rollback:** Run `sliverback rollback-publication` to walk back through the publication stack (up to 20 revisions, back to upstream), or `sliverback toggle --off` to pause all overrides on the current site.
+- **Shareable patches:** Export commits via `sliverback export-patch --out fix.sliverback.patch`; another developer applies and publishes them via `sliverback import-patch fix.sliverback.patch --push`.
+
+---
 
 ## Installing the Agent Skill
 
-Run `sliverback setup --install-skill` to verify your environment (`git-remote-sliverback` on `PATH`, optional `SOURCEMEDIC_URL` health, browsers) and automatically install `skills/sliverback/SKILL.md` into your detected coding agent skill directories (`~/.claude/skills/`, `~/.codex/skills/`, `~/.agents/skills/`, `~/.cursor/skills/`).
+Run one command to verify your environment (`git-remote-sliverback` on `PATH`, optional `SOURCEMEDIC_URL` health, browsers) and install `skills/sliverback/SKILL.md` into your detected coding-agent skill directories (`~/.claude/skills/`, `~/.codex/skills/`, `~/.agents/skills/`, `~/.cursor/skills/`):
+
+```bash
+sliverback setup --install-skill
+```
+
+To install into a custom directory instead:
+
+```bash
+sliverback setup --install-skill --skill-dir ./my-skills
+```

@@ -19,24 +19,111 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-const ASC_BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../node_modules/.bin/asc');
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as parser from '@babel/parser';
+import MagicString from 'magic-string';
 
 /**
- * Strip ESM `export` keywords cleanly into a self-contained factory returning `{ [fnName]: fn }`.
+ * Locate the AssemblyScript compiler (an optional peer dependency): `SLIVERBACK_ASC_BIN`, then
+ * `assemblyscript` resolved from the consuming project (cwd), then from this package, then `asc`
+ * on PATH. Returns `{ command, args }` ready for execFileSync, or null.
+ */
+export function resolveAscCommand(env = process.env) {
+  const explicit = String(env.SLIVERBACK_ASC_BIN || '').trim();
+  if (explicit) return /\.(?:c|m)?js$/.test(explicit) ? { command: process.execPath, args: [explicit] } : { command: explicit, args: [] };
+  const bases = [pathToFileURL(path.join(process.cwd(), 'noop.js')).href, import.meta.url];
+  for (const base of bases) {
+    try {
+      const pkgJson = createRequire(base).resolve('assemblyscript/package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgJson, 'utf8'));
+      const rel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.asc;
+      if (rel) return { command: process.execPath, args: [path.resolve(path.dirname(pkgJson), rel)] };
+    } catch {}
+  }
+  for (const dir of String(env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, process.platform === 'win32' ? 'asc.cmd' : 'asc');
+    if (fs.existsSync(candidate)) return { command: candidate, args: [] };
+  }
+  return null;
+}
+
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function moduleExportName(node) {
+  return node?.type === 'StringLiteral' ? node.value : node?.name;
+}
+
+/**
+ * Strip ESM `export` syntax from the edited module into a self-contained factory body returning
+ * `{ [exportName]: fn }`. Exported names come from the AST: `export function` (incl. async and
+ * generator), `export const f = () => ...`, `export default function f`, `export { f as g }`.
+ * A module without exports offers its top-level functions under their own names.
  */
 function buildPatchFactoryBody(editedJsCode, overrideExports = []) {
-  let clean = String(editedJsCode || '')
-    .replace(/\bexport\s+default\s+/g, 'const __default = ')
-    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/g, '')
-    .replace(/\bexport\s*\{[^}]*\}\s*;?/g, '');
-  const names = [...new Set((overrideExports || []).filter((n) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n)))];
-  if (!names.length) {
-    for (const m of clean.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
-      names.push(m[1]);
-    }
+  const src = String(editedJsCode || '');
+  let ast;
+  try {
+    ast = parser.parse(src, { sourceType: 'module', allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true });
+  } catch {
+    ast = null;
   }
-  const retEntries = names.map((n) => `${JSON.stringify(n)}: (typeof ${n} === 'function' ? ${n} : undefined)`).join(', ');
+  const exported = new Map(); // export name -> local binding name
+  const topLevel = [];
+  let clean = src;
+  if (ast) {
+    const ms = new MagicString(src);
+    const declNames = (decl) => {
+      if (!decl) return [];
+      if (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') return decl.id ? [decl.id.name] : [];
+      if (decl.type === 'VariableDeclaration') return decl.declarations.filter((d) => d.id?.type === 'Identifier').map((d) => d.id.name);
+      return [];
+    };
+    for (const st of ast.program.body) {
+      if (st.type === 'ExportNamedDeclaration') {
+        if (st.declaration) {
+          for (const name of declNames(st.declaration)) exported.set(name, name);
+          ms.remove(st.start, st.declaration.start);
+        } else {
+          if (!st.source) for (const spec of st.specifiers) exported.set(moduleExportName(spec.exported), spec.local.name);
+          ms.remove(st.start, st.end);
+        }
+      } else if (st.type === 'ExportDefaultDeclaration') {
+        const decl = st.declaration;
+        if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
+          ms.remove(st.start, decl.start);
+          exported.set('default', decl.id.name);
+          if (!exported.has(decl.id.name)) exported.set(decl.id.name, decl.id.name);
+        } else {
+          ms.overwrite(st.start, decl.start, 'const __default = (');
+          ms.appendLeft(decl.end, ')');
+          exported.set('default', '__default');
+        }
+      } else if (st.type === 'ExportAllDeclaration' || st.type === 'ImportDeclaration') {
+        ms.remove(st.start, st.end);
+      } else {
+        for (const name of (st.type === 'FunctionDeclaration' ? [st.id?.name] : st.type === 'VariableDeclaration'
+          ? st.declarations.filter((d) => d.id?.type === 'Identifier' && /Function/.test(d.init?.type || '')).map((d) => d.id.name)
+          : [])) {
+          if (name) topLevel.push(name);
+        }
+      }
+    }
+    clean = ms.toString();
+  } else {
+    clean = src
+      .replace(/\bexport\s+default\s+(?=(?:async\s+)?function\s*\*?\s*[A-Za-z_$])/g, '')
+      .replace(/\bexport\s+default\s+/g, 'const __default = ')
+      .replace(/\bexport\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/g, '')
+      .replace(/\bexport\s*\{[^}]*\}\s*;?/g, '');
+    for (const m of clean.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) topLevel.push(m[1]);
+  }
+  if (!exported.size) for (const name of topLevel) exported.set(name, name);
+  const wanted = [...new Set((overrideExports || []).filter((n) => typeof n === 'string' && n))];
+  const pairs = wanted.length
+    ? wanted.map((n) => [n, exported.get(n) || n]).filter(([, local]) => IDENT.test(local))
+    : [...exported.entries()].filter(([, local]) => IDENT.test(local));
+  const retEntries = pairs.map(([name, local]) => `${JSON.stringify(name)}: (typeof ${local} === 'function' ? ${local} : undefined)`).join(', ');
   return `${clean}\nreturn { ${retEntries} };`;
 }
 
@@ -162,7 +249,11 @@ export function recompileAssemblyScriptToWasm(tsCode, { optimizeLevel = 2 } = {}
   const wasmPath = path.join(tmpDir, 'edited.wasm');
   try {
     fs.writeFileSync(tsPath, String(tsCode || ''), 'utf8');
-    execFileSync(ASC_BIN, [tsPath, '-o', wasmPath, '--optimizeLevel', String(optimizeLevel), '--noAssert'], {
+    const asc = resolveAscCommand();
+    if (!asc) {
+      return { ok: false, error: 'AssemblyScript compiler not found: install `assemblyscript` in your project or set SLIVERBACK_ASC_BIN.' };
+    }
+    execFileSync(asc.command, [...asc.args, tsPath, '-o', wasmPath, '--optimizeLevel', String(optimizeLevel), '--noAssert'], {
       stdio: 'pipe',
       timeout: 25000,
     });

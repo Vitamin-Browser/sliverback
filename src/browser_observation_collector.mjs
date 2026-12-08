@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Canonical Shipped-Browser Observation Collector (`browser_observation_collector.mjs`).
+ * Shared DOM & accessibility observation collector (`src/browser_observation_collector.mjs`).
  *
- * Provides the exact structured page observation schema that BOTH:
- * Shared DOM & accessibility observation collector for Sliverback browser drivers.
- * produce and consume — eliminating train/serve observation skew.
+ * Defines the single structured page-observation schema (`browser_observation_v1`) that the Sliverback
+ * browser driver (`src/browser_driver.mjs`) produces and formats for agents, so every code path
+ * (ephemeral sessions, persistent sessions, trace recording/replay) sees identical observations.
  *
  * Exports:
  *   - `COLLECT_OBSERVATION_PAGE_FN_SOURCE`: Pure self-contained JS function source runnable inside any

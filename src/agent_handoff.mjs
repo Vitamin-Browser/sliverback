@@ -9,19 +9,33 @@
  *   - Cursor, Windsurf, Aider
  *
  * Stages cloned `sliverback://` workspaces with a crisp CLI-first `CLAUDE.md` and
- * `HANDOFF_TASK.md` (zero MCP schema overhead or `.mcp.json` fragility).
+ * `HANDOFF_TASK.md` (zero MCP schema overhead or `.mcp.json` fragility), then launches the
+ * agent with a plain argv (`spawn(command, args)`, never a shell).
+ *
+ * Embedders (e.g. a browser that ships its own MCP server) extend the handoff without forking
+ * it: `extraFiles` writes additional workspace files atomically, `claudeMdSections` /
+ * `extraSections` append to the generated Markdown, `stagingDir` keeps the generated files out
+ * of the workspace root, and `extraArgs` / `env` customise the launched process.
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { discoverBrowserBinaries } from './browser_driver.mjs';
+import { getSliverbackHome } from './sliverback_store.mjs';
+
+// Doctor lives with the other setup diagnostics; re-exported here for older importers.
+export { runSliverbackDoctor } from './setup_onboarding.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
 const BIN_DIR = path.join(PKG_ROOT, 'bin');
+
+export const DEFAULT_DAEMON_URL = 'http://127.0.0.1:47821';
+export const DEFAULT_STAGING_DIR_NAME = '.sliverback-handoff';
 
 const AGENT_ALIASES = {
   claude: 'claude-code',
@@ -44,9 +58,9 @@ export function normalizeAgentId(raw) {
   return AGENT_ALIASES[key] || key;
 }
 
-function isExecutableFile(filePath, platform) {
+export function isExecutableFile(filePath, platform = process.platform) {
   try {
-    if (!fs.existsSync(filePath)) return false;
+    if (!filePath || !fs.existsSync(filePath)) return false;
     const st = fs.statSync(filePath);
     if (!st.isFile()) return false;
     if (platform !== 'win32') fs.accessSync(filePath, fs.constants.X_OK);
@@ -56,7 +70,7 @@ function isExecutableFile(filePath, platform) {
   }
 }
 
-function findBinaryInPath(binNames, { env = process.env, platform = process.platform } = {}) {
+export function findBinaryInPath(binNames, { env = process.env, platform = process.platform } = {}) {
   const pathVar = String(env.PATH ?? env.Path ?? '');
   if (!pathVar) return null;
   const sep = platform === 'win32' ? ';' : ':';
@@ -66,7 +80,7 @@ function findBinaryInPath(binNames, { env = process.env, platform = process.plat
     : [''];
 
   for (const dir of dirs) {
-    for (const name of binNames) {
+    for (const name of [].concat(binNames)) {
       for (const ext of exts) {
         const candidate = path.join(dir, ext ? `${name}${ext}` : name);
         if (isExecutableFile(candidate, platform)) return candidate;
@@ -81,66 +95,104 @@ function findBinaryInPath(binNames, { env = process.env, platform = process.plat
 }
 
 function firstExistingPath(paths) {
-  for (const p of paths) {
+  for (const p of paths || []) {
     if (!p) continue;
     try { if (fs.existsSync(p)) return p; } catch {}
   }
   return null;
 }
 
-function getAgentSpecs({ homeDir, env, platform }) {
+function resolveHomeDir(env, homeDir) {
+  return String(homeDir || env.HOME || env.USERPROFILE || os.homedir());
+}
+
+/**
+ * Static description of every supported agent: CLI names, desktop install locations,
+ * config directories and the command to suggest when nothing is installed.
+ */
+export function getAgentSpecs({ homeDir = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const localAppData = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
   const programFiles = env.ProgramFiles || 'C:\\Program Files';
+  const xdgApps = (file) => [`/usr/share/applications/${file}`, path.join(homeDir, '.local', 'share', 'applications', file)];
+  const macApp = (name) => [`/Applications/${name}.app`, path.join(homeDir, 'Applications', `${name}.app`)];
+  const byPlatform = ({ darwin, win32, linux }) => (platform === 'darwin' ? darwin : platform === 'win32' ? win32 : linux);
+
   const desktopCandidates = {
-    'claude-code': platform === 'darwin'
-      ? ['/Applications/Claude.app', path.join(homeDir, 'Applications', 'Claude.app')]
-      : platform === 'win32'
-        ? [path.join(localAppData, 'AnthropicClaude', 'claude.exe'), path.join(localAppData, 'Programs', 'Claude', 'Claude.exe')]
-        : ['/opt/Claude/claude-desktop', '/usr/bin/claude-desktop'],
-    antigravity: platform === 'darwin'
-      ? ['/Applications/Antigravity.app', path.join(homeDir, 'Applications', 'Antigravity.app')]
-      : platform === 'win32'
-        ? [path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'), path.join(programFiles, 'Antigravity', 'Antigravity.exe')]
-        : ['/usr/bin/antigravity', '/opt/Antigravity/antigravity'],
-    codex: platform === 'darwin'
-      ? ['/Applications/Codex.app', path.join(homeDir, 'Applications', 'Codex.app')]
-      : platform === 'win32'
-        ? [path.join(localAppData, 'Programs', 'Codex', 'Codex.exe')]
-        : ['/opt/Codex/codex-desktop', '/usr/bin/codex-desktop'],
-    cursor: platform === 'darwin'
-      ? ['/Applications/Cursor.app']
-      : ['/usr/bin/cursor', '/opt/Cursor/cursor'],
-    windsurf: platform === 'darwin'
-      ? ['/Applications/Windsurf.app']
-      : ['/usr/bin/windsurf'],
+    'claude-code': byPlatform({
+      darwin: macApp('Claude'),
+      win32: [
+        path.join(localAppData, 'AnthropicClaude', 'claude.exe'),
+        path.join(localAppData, 'Programs', 'Claude', 'Claude.exe'),
+        path.join(programFiles, 'Claude', 'Claude.exe'),
+      ],
+      linux: ['/opt/Claude/claude-desktop', '/usr/bin/claude-desktop', ...xdgApps('claude-desktop.desktop')],
+    }),
+    antigravity: byPlatform({
+      darwin: macApp('Antigravity'),
+      win32: [
+        path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+        path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+      ],
+      linux: ['/opt/Antigravity/antigravity', '/usr/bin/antigravity-desktop', ...xdgApps('antigravity.desktop')],
+    }),
+    codex: byPlatform({
+      darwin: macApp('Codex'),
+      win32: [path.join(localAppData, 'Programs', 'Codex', 'Codex.exe'), path.join(programFiles, 'Codex', 'Codex.exe')],
+      linux: ['/opt/Codex/codex-desktop', '/usr/bin/codex-desktop', ...xdgApps('codex.desktop')],
+    }),
+    cursor: byPlatform({
+      darwin: macApp('Cursor'),
+      win32: [path.join(localAppData, 'Programs', 'cursor', 'Cursor.exe')],
+      linux: ['/opt/Cursor/cursor', ...xdgApps('cursor.desktop')],
+    }),
+    windsurf: byPlatform({
+      darwin: macApp('Windsurf'),
+      win32: [path.join(localAppData, 'Programs', 'Windsurf', 'Windsurf.exe')],
+      linux: ['/opt/Windsurf/windsurf', ...xdgApps('windsurf.desktop')],
+    }),
     aider: [],
   };
 
   return [
-    { id: 'claude-code', name: 'Claude Code', cliNames: ['claude'], desktopPaths: desktopCandidates['claude-code'], priority: 1 },
-    { id: 'codex', name: 'OpenAI Codex', cliNames: ['codex'], desktopPaths: desktopCandidates.codex, priority: 2 },
-    { id: 'antigravity', name: 'Antigravity', cliNames: ['agy', 'antigravity'], desktopPaths: desktopCandidates.antigravity, priority: 3 },
-    { id: 'cursor', name: 'Cursor', cliNames: ['cursor'], desktopPaths: desktopCandidates.cursor, priority: 4 },
-    { id: 'windsurf', name: 'Windsurf', cliNames: ['windsurf'], desktopPaths: desktopCandidates.windsurf, priority: 5 },
-    { id: 'aider', name: 'Aider', cliNames: ['aider'], desktopPaths: desktopCandidates.aider, priority: 6 },
-  ];
+    { id: 'claude-code', name: 'Claude Code', cliNames: ['claude'], configDirs: [path.join(homeDir, '.claude')], defaultCommand: 'claude', priority: 1 },
+    { id: 'codex', name: 'OpenAI Codex', cliNames: ['codex'], configDirs: [path.join(homeDir, '.codex')], defaultCommand: 'codex', priority: 2 },
+    {
+      id: 'antigravity',
+      name: 'Antigravity',
+      cliNames: ['agy', 'antigravity'],
+      configDirs: [path.join(homeDir, '.gemini', 'antigravity-cli'), path.join(homeDir, '.gemini', 'antigravity')],
+      defaultCommand: 'agy',
+      priority: 3,
+    },
+    { id: 'cursor', name: 'Cursor', cliNames: ['cursor', 'cursor-agent'], configDirs: [path.join(homeDir, '.cursor')], defaultCommand: 'cursor', priority: 4 },
+    { id: 'windsurf', name: 'Windsurf', cliNames: ['windsurf'], configDirs: [path.join(homeDir, '.codeium', 'windsurf')], defaultCommand: 'windsurf', priority: 5 },
+    { id: 'aider', name: 'Aider', cliNames: ['aider'], configDirs: [path.join(homeDir, '.aider')], defaultCommand: 'aider', priority: 6 },
+  ].map((spec) => ({ ...spec, desktopPaths: desktopCandidates[spec.id] || [] }));
 }
 
-export function detectInstalledAgents({ env = process.env, platform = process.platform } = {}) {
-  const homeDir = env.HOME || env.USERPROFILE || os.homedir();
-  const specs = getAgentSpecs({ homeDir, env, platform });
-  const agents = specs.map((spec) => {
+/**
+ * Returns `{ ok, platform, agents, installed, recommended }`. `agents` lists every supported
+ * agent (installed or not); `installed` is the subset found on this machine, in priority order.
+ */
+export function detectInstalledAgents({ env = process.env, platform = process.platform, homeDir = '' } = {}) {
+  const home = resolveHomeDir(env, homeDir);
+  const agents = getAgentSpecs({ homeDir: home, env, platform }).map((spec) => {
     const cliPath = findBinaryInPath(spec.cliNames, { env, platform });
     const desktopPath = firstExistingPath(spec.desktopPaths);
+    const installed = Boolean(cliPath || desktopPath);
     return {
       id: spec.id,
       name: spec.name,
       priority: spec.priority,
-      installed: Boolean(cliPath || desktopPath),
+      installed,
       cliInstalled: Boolean(cliPath),
       desktopInstalled: Boolean(desktopPath),
       cliPath: cliPath || null,
       desktopPath: desktopPath || null,
+      configPath: firstExistingPath(spec.configDirs),
+      kind: cliPath && desktopPath ? 'both' : cliPath ? 'cli' : desktopPath ? 'desktop' : null,
+      recommendedCommand: cliPath ? path.basename(cliPath) : desktopPath || spec.defaultCommand,
+      launchSupported: installed,
     };
   });
   const installed = agents.filter((a) => a.installed);
@@ -153,179 +205,469 @@ export function detectInstalledAgents({ env = process.env, platform = process.pl
   };
 }
 
-export function buildClaudeMd({ siteKey, url, cloneUrl, daemonUrl, task = '' }) {
+function renderSections(sections) {
+  const out = [];
+  for (const section of [].concat(sections || [])) {
+    if (!section) continue;
+    if (typeof section === 'string') {
+      out.push(section.trimEnd(), '');
+      continue;
+    }
+    const body = Array.isArray(section.body) ? section.body.join('\n') : String(section.body ?? '');
+    if (section.title) out.push(`## ${section.title}`, '');
+    if (body.trim()) out.push(body.trimEnd(), '');
+  }
+  return out;
+}
+
+/**
+ * `sections`: extra Markdown appended after the standard workflow, as raw strings or
+ * `{ title, body }` (body: string or array of lines).
+ */
+export function buildClaudeMd({ siteKey, url, cloneUrl, daemonUrl, task = '', sections = [] }) {
   return [
     `# CLAUDE.md — Sliverback Live Website Workspace (\`${siteKey}\`)`,
     '',
-    `You are editing a **live website** (\`${url || cloneUrl}\`) cloned as a local Git remote via **Sliverback**.`,
-    'Any commit you push to `origin main` is reverse-mapped into the production bundle and live-reloaded straight into the browser.',
+    `You are editing a **live website** (\`${url || cloneUrl}\`) cloned as a local Git repository via **Sliverback**.`,
+    'Every commit pushed to `origin main` is reverse-mapped into the production bundle and live-reloaded in the user\'s browser.',
     '',
     ...(task ? ['## Current Task', '', task.trim(), ''] : []),
-    '## Workflow (CLI-First)',
+    '## Workflow',
     '',
-    '1. Read `AGENTS.md` to inspect the site architecture map, asset URLs, and symbol table provenance.',
-    '2. Edit files under `src/`, `styles/`, or `index.html`. Do **not** manually edit `.sliverback/symbol_table.json`.',
-    '3. Publish live overrides to the browser:',
+    '1. Read `AGENTS.md` first: it maps every file to its live URL and lists names you must not rename.',
+    '2. Edit `index.html`, `src/`, or `styles/`. Never hand-edit `.sliverback/` metadata.',
+    '3. Verify before publishing (commands auto-detect this workspace; output is JSON when piped):',
     '   ```bash',
-    '   git add -A && git commit -m "Describe your change" && git push origin main',
+    '   sliverback verify --out ./after.png      # renders your uncommitted edits; check consoleErrors/pageErrors',
+    '   sliverback diff                          # before/after/diff PNG paths + pixel change count',
     '   ```',
-    '4. Visually verify or inspect your changes from the CLI (auto-detects this workspace):',
+    '4. Publish live (commits everything, pushes, reports whether the browser reloaded and any new errors):',
     '   ```bash',
-    '   sliverback verify',
-    '   sliverback screenshot --out ./after.png',
-    '   sliverback diff --out-dir ./diff',
-    '   sliverback status --json',
+    '   sliverback push -m "Describe your change"   # or: git add -A && git commit -m "..." && git push origin main',
+    '   sliverback logs                             # browser console errors after the reload',
     '   ```',
-    '5. Instant revert if needed:',
-    '   ```bash',
-    '   git revert HEAD && git push origin main',
-    '   # or: sliverback rollback-publication',
-    '   ```',
+    '5. If the push is rejected, read the `file:line:col` diagnostics, fix, and push again.',
+    '6. Undo: `sliverback rollback-publication` (instant) or `git revert HEAD && sliverback push`.',
+    '7. The live site changed upstream? `sliverback pull` re-captures it and rebases your commits.',
     '',
-    `Daemon endpoint: \`${daemonUrl || 'http://127.0.0.1:47821'}\``,
+    'Screenshots (`*.png`), `CLAUDE.md` and `HANDOFF_TASK.md` are git-ignored locally and never published.',
+    '',
+    ...renderSections(sections),
+    `Daemon endpoint: \`${daemonUrl || DEFAULT_DAEMON_URL}\``,
     '',
   ].join('\n');
 }
 
-export function prepareAgentHandoffWorkspace({
-  workspaceDir,
+/**
+ * The per-handoff brief: goal, site coordinates, an optional reference screenshot, then any
+ * `extraSections` (raw strings or `{ title, body }`).
+ */
+export function buildHandoffTaskMd({
   siteKey = '',
   url = '',
   cloneUrl = '',
   task = '',
-  daemonUrl = 'http://127.0.0.1:47821',
+  daemonUrl = DEFAULT_DAEMON_URL,
+  screenshotPath = '',
+  extraSections = [],
+} = {}) {
+  return [
+    '# Handoff Task',
+    '',
+    '## Goal',
+    '',
+    task ? String(task).trim() : 'Inspect this live website workspace, understand it via `AGENTS.md`, and help the user with targeted improvements.',
+    '',
+    '## Site',
+    '',
+    ...(siteKey ? [`- **Site key**: \`${siteKey}\``] : []),
+    `- **URL**: ${url || '(see AGENTS.md)'}`,
+    `- **Clone URL**: \`${cloneUrl || (siteKey ? `sliverback://${siteKey}` : '(this repository)')}\``,
+    `- **Daemon**: \`${daemonUrl || DEFAULT_DAEMON_URL}\``,
+    ...(screenshotPath ? [`- **Reference screenshot**: \`${screenshotPath}\` (how the page looked when the task was handed off)`] : []),
+    '',
+    ...renderSections(extraSections),
+    '## Workflow',
+    '',
+    '1. Read `CLAUDE.md` and `AGENTS.md`.',
+    '2. Make clean, surgical edits in this workspace.',
+    '3. Check them with `sliverback verify` / `sliverback diff` before publishing.',
+    '4. Publish with `sliverback push -m "..."` (or `git push origin main`).',
+    '',
+  ].join('\n');
+}
+
+function resolveStagingName(stagingDir) {
+  if (!stagingDir) return '';
+  const name = stagingDir === true ? DEFAULT_STAGING_DIR_NAME : String(stagingDir);
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name === '.git') {
+    throw new Error(`Invalid stagingDir name: ${name}`);
+  }
+  return name;
+}
+
+function resolveWorkspaceRelative(workspaceDir, relPath) {
+  const rel = String(relPath || '');
+  const abs = path.resolve(workspaceDir, rel);
+  const back = path.relative(workspaceDir, abs);
+  if (!rel || path.isAbsolute(rel) || !back || back.startsWith('..') || path.isAbsolute(back) || back.split(path.sep)[0] === '.git') {
+    throw Object.assign(new Error(`extraFiles path must stay inside the workspace: ${rel}`), { code: 'invalid_extra_file_path' });
+  }
+  return abs;
+}
+
+function addGitExclude(workspaceDir, pattern) {
+  try {
+    const gitDir = path.join(workspaceDir, '.git');
+    if (!fs.statSync(gitDir).isDirectory()) return;
+    const excludePath = path.join(gitDir, 'info', 'exclude');
+    const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+    if (current.split(/\r?\n/).includes(pattern)) return;
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${pattern}\n`, 'utf8');
+  } catch {}
+}
+
+/** Replace `target` with `content` only if it still holds `expected` (null = must not exist). */
+function writeFileIfUnchanged(target, content, expected) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.sliverback-${process.pid}-${randomUUID().slice(0, 8)}.tmp`;
+  fs.writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
+  try {
+    if (expected === null) {
+      fs.linkSync(tmp, target); // fails with EEXIST if someone created it meanwhile
+    } else {
+      if (fs.readFileSync(target, 'utf8') !== expected) {
+        throw Object.assign(new Error(`${path.basename(target)} changed during preparation. Retry the handoff.`), { code: 'extra_file_changed' });
+      }
+      fs.renameSync(tmp, target);
+    }
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function cloneWorkspace({ cloneUrl, workspaceDir, gitHelperDir, daemonUrl, env, timeoutMs }) {
+  fs.mkdirSync(path.dirname(workspaceDir), { recursive: true });
+  const helperDirs = [gitHelperDir, BIN_DIR].filter(Boolean);
+  const cloneEnv = { ...env, PATH: [...helperDirs, env.PATH || ''].join(path.delimiter) };
+  if (daemonUrl) cloneEnv.SLIVERBACK_DAEMON_URL = daemonUrl;
+  execFileSync('git', ['clone', '--', cloneUrl, workspaceDir], { env: cloneEnv, stdio: 'pipe', timeout: timeoutMs });
+}
+
+/**
+ * Stage `CLAUDE.md` (+ `HANDOFF_TASK.md` when there is a task, screenshot or extra section)
+ * in a workspace, optionally `git clone`-ing `cloneUrl` into it first.
+ *
+ * Options (aliases from older embedders in parentheses):
+ *   - `workspaceDir` (`targetDir`): defaults to `<workspaceRoot>/<siteKey>`, where `workspaceRoot`
+ *     defaults to `<SLIVERBACK_HOME>/workspaces`.
+ *   - `url` (`siteUrl`), `siteKey`, `cloneUrl`, `task`, `daemonUrl`.
+ *   - `screenshotPath`, `extraSections` (HANDOFF_TASK.md), `claudeMdSections` (CLAUDE.md).
+ *   - `stagingDir`: `true` or a directory name. Writes the generated files to
+ *     `<workspace>/<name>/<uuid>/` (fresh, `0600`, git-excluded) instead of the workspace root.
+ *   - `extraFiles`: `{ relPath: content | ({ workspaceDir, path, existing, dryRun }) => content|null }`.
+ *     Written atomically after the clone; a function sees the current contents (`existing`,
+ *     null if absent), returns null to skip, or throws (its `err.code` becomes `error`).
+ *   - `autoClone` + `gitHelperDir` (prepended to PATH for `git clone`), `cloneTimeoutMs`.
+ *
+ * Returns `{ ok, workspaceDir, plannedFiles, filesPlanned, filesWritten, claudeMdPath, taskPath,
+ * handoffTaskPath, handoffDir, extraFiles, wouldClone, cloned, ... }`; on failure
+ * `ok: false` with `error` (`missing_workspace_dir`, `clone_destination_not_empty`,
+ * `workspace_clone_failed`, `workspace_preparation_failed` or an `extraFiles` error code).
+ */
+export function prepareAgentHandoffWorkspace({
+  workspaceDir = '',
+  targetDir = '',
+  workspaceRoot = '',
+  siteKey = '',
+  url = '',
+  siteUrl = '',
+  cloneUrl = '',
+  task = '',
+  daemonUrl = DEFAULT_DAEMON_URL,
+  screenshotPath = '',
+  extraSections = [],
+  claudeMdSections = [],
+  extraFiles = {},
+  stagingDir = false,
+  autoClone = false,
+  gitHelperDir = '',
+  cloneTimeoutMs = 120000,
+  env = process.env,
   dryRun = false,
 } = {}) {
-  const dir = path.resolve(workspaceDir);
-  const claudeMdPath = path.join(dir, 'CLAUDE.md');
-  const taskPath = path.join(dir, 'HANDOFF_TASK.md');
-  const plannedFiles = ['CLAUDE.md', ...(task ? ['HANDOFF_TASK.md'] : [])];
+  const pageUrl = url || siteUrl;
+  const safeKey = String(siteKey || '').replace(/[^a-zA-Z0-9._-]+/g, '_');
+  const explicitDir = workspaceDir || targetDir;
+  if (!explicitDir && !safeKey) {
+    return { ok: false, error: 'missing_workspace_dir', detail: 'Pass workspaceDir (or siteKey to use the default workspace root).' };
+  }
+  const dir = path.resolve(explicitDir || path.join(workspaceRoot || path.join(getSliverbackHome(env.SLIVERBACK_HOME || null), 'workspaces'), safeKey));
+  const stagingName = resolveStagingName(stagingDir);
+  const handoffDir = stagingName ? path.join(dir, stagingName, randomUUID()) : null;
+  const outDir = handoffDir || dir;
+  const claudeMdPath = path.join(outDir, 'CLAUDE.md');
+  const taskPath = path.join(outDir, 'HANDOFF_TASK.md');
+  const writeTask = Boolean(task || screenshotPath || [].concat(extraSections || []).some(Boolean) || stagingName);
+  const rel = (p) => path.relative(dir, p);
+  const plannedFiles = [rel(claudeMdPath), ...(writeTask ? [rel(taskPath)] : [])];
 
-  if (!dryRun) {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(claudeMdPath, buildClaudeMd({ siteKey, url, cloneUrl, daemonUrl, task }), 'utf8');
-    if (task) {
-      fs.writeFileSync(taskPath, `# Task\n\n${task.trim()}\n`, 'utf8');
+  const result = {
+    ok: true,
+    siteKey,
+    workspaceDir: dir,
+    cloneUrl,
+    handoffDir,
+    claudeMdPath,
+    taskPath: writeTask ? taskPath : null,
+    handoffTaskPath: writeTask ? taskPath : null,
+    gitHelperDir: gitHelperDir || null,
+    plannedFiles,
+    filesPlanned: plannedFiles,
+    filesWritten: [],
+    extraFiles: {},
+    dryRun: Boolean(dryRun),
+  };
+
+  const shouldClone = Boolean(autoClone && cloneUrl && !fs.existsSync(path.join(dir, '.git')));
+  result.wouldClone = shouldClone;
+  result.cloned = false;
+  if (shouldClone && fs.existsSync(dir) && (!fs.statSync(dir).isDirectory() || fs.readdirSync(dir).length > 0)) {
+    return { ...result, ok: false, error: 'clone_destination_not_empty' };
+  }
+  if (shouldClone && !dryRun) {
+    try {
+      cloneWorkspace({ cloneUrl, workspaceDir: dir, gitHelperDir, daemonUrl, env, timeoutMs: cloneTimeoutMs });
+      result.cloned = true;
+    } catch (err) {
+      const detail = String(err?.stderr?.toString?.('utf8') || err?.message || err).trim().slice(0, 300);
+      return { ...result, ok: false, error: 'workspace_clone_failed', detail };
     }
   }
 
-  return {
-    ok: true,
-    workspaceDir: dir,
-    plannedFiles,
-    claudeMdPath,
-    taskPath: task ? taskPath : null,
-  };
+  // Resolve extra files after the clone so content functions see the cloned repository.
+  const extraWrites = [];
+  for (const [relPath, spec] of Object.entries(extraFiles || {})) {
+    try {
+      const target = resolveWorkspaceRelative(dir, relPath);
+      const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+      const content = typeof spec === 'function' ? spec({ workspaceDir: dir, path: target, existing, dryRun: Boolean(dryRun) }) : spec;
+      if (content === null || content === undefined) continue;
+      extraWrites.push({ target, content: String(content), existing });
+      result.extraFiles[relPath] = target;
+      plannedFiles.push(rel(target));
+    } catch (err) {
+      return { ...result, ok: false, error: err?.code || 'extra_file_invalid', detail: String(err?.message || err), file: relPath };
+    }
+  }
+
+  if (dryRun) return result;
+
+  const sharedArgs = { siteKey: siteKey || safeKey, url: pageUrl, cloneUrl, daemonUrl };
+  try {
+    if (handoffDir) {
+      fs.mkdirSync(handoffDir, { recursive: true, mode: 0o700 });
+      addGitExclude(dir, `/${stagingName}/`);
+    } else {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const writeOpts = handoffDir ? { flag: 'wx', mode: 0o600 } : 'utf8';
+    fs.writeFileSync(claudeMdPath, buildClaudeMd({ ...sharedArgs, task, sections: claudeMdSections }), writeOpts);
+    result.filesWritten.push(rel(claudeMdPath));
+    if (writeTask) {
+      fs.writeFileSync(taskPath, buildHandoffTaskMd({ ...sharedArgs, task, screenshotPath, extraSections }), writeOpts);
+      result.filesWritten.push(rel(taskPath));
+    }
+    for (const w of extraWrites) {
+      writeFileIfUnchanged(w.target, w.content, w.existing);
+      result.filesWritten.push(rel(w.target));
+    }
+  } catch (err) {
+    if (handoffDir) {
+      try { fs.rmSync(handoffDir, { recursive: true, force: true }); } catch {}
+      result.filesWritten = result.filesWritten.filter((f) => !f.startsWith(`${stagingName}${path.sep}`));
+    }
+    return { ...result, ok: false, error: err?.code === 'extra_file_changed' ? err.code : 'workspace_preparation_failed', detail: String(err?.message || err) };
+  }
+  return result;
 }
 
-export async function launchAgentHandoff({
-  agent = 'auto',
-  workspaceDir,
-  siteKey = '',
-  url = '',
-  cloneUrl = '',
-  task = '',
-  daemonUrl = 'http://127.0.0.1:47821',
-  dryRun = false,
-  prepareOnly = false,
-  env = process.env,
-} = {}) {
-  const detected = detectInstalledAgents({ env });
-  const wanted = normalizeAgentId(agent);
+function parseDesktopEntryExec(desktopFile) {
+  try {
+    const m = fs.readFileSync(desktopFile, 'utf8').match(/^Exec=(.+)$/m);
+    const tokens = (m?.[1].match(/"[^"]*"|\S+/g) || []).map((t) => t.replace(/^"|"$/g, '')).filter((t) => !/^%[a-zA-Z]$/.test(t));
+    return tokens.length ? tokens : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the argv used to launch `agent` (a `detectInstalledAgents()` entry) in `workspaceDir`.
+ * Always `{ command, args, cwd, launchMode }` for `spawn(command, args)`: never a shell string.
+ */
+export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform = process.platform, extraArgs = [] }) {
+  const id = agent.id;
+  const cwd = path.resolve(workspaceDir);
+  const extra = (extraArgs || []).map(String);
+
+  if (agent.cliPath || !agent.desktopPath) {
+    const command = agent.cliPath || agent.recommendedCommand || id;
+    const withPrompt = (args) => (prompt ? [...args, ...extra, prompt] : [...args, ...extra]);
+    if (id === 'claude-code') return { command, args: withPrompt(['--add-dir', cwd]), cwd, launchMode: 'cli' };
+    if (id === 'codex') return { command, args: withPrompt(['--cd', cwd]), cwd, launchMode: 'cli' };
+    if (id === 'antigravity') return { command, args: [cwd, ...(prompt ? ['--prompt', prompt] : []), ...extra], cwd, launchMode: 'cli' };
+    if (id === 'aider') return { command, args: [...extra, ...(prompt ? ['--message', prompt] : [])], cwd, launchMode: 'cli' };
+    return { command, args: [cwd, ...extra], cwd, launchMode: 'cli' }; // cursor / windsurf / other IDE CLIs
+  }
+
+  if (platform === 'darwin') {
+    return { command: 'open', args: ['-a', agent.desktopPath, cwd, ...(extra.length ? ['--args', ...extra] : [])], cwd, launchMode: 'desktop' };
+  }
+  if (platform !== 'win32' && agent.desktopPath.endsWith('.desktop')) {
+    const exec = parseDesktopEntryExec(agent.desktopPath);
+    if (exec) return { command: exec[0], args: [...exec.slice(1), cwd, ...extra], cwd, launchMode: 'desktop' };
+    return { command: 'xdg-open', args: [cwd], cwd, launchMode: 'desktop' };
+  }
+  return { command: agent.desktopPath, args: [cwd, ...extra], cwd, launchMode: 'desktop' };
+}
+
+const TERMINAL_AGENTS = new Set(['claude-code', 'codex', 'aider']);
+
+function shellQuote(arg) {
+  const s = String(arg);
+  if (/^[A-Za-z0-9_\/.:=@%+-]+$/.test(s)) return s;
+  return process.platform === 'win32' ? `"${s.replace(/"/g, '""')}"` : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function defaultPrompt({ staged, task, url, siteKey }) {
+  const ws = staged.workspaceDir;
+  const quoteIfNested = (p) => {
+    const r = path.relative(ws, p);
+    return r.includes(path.sep) ? `"${r}"` : r;
+  };
+  const files = [
+    ...(staged.taskPath && staged.handoffDir ? [quoteIfNested(staged.taskPath)] : []),
+    quoteIfNested(staged.claudeMdPath || path.join(ws, 'CLAUDE.md')),
+    'AGENTS.md',
+  ];
+  const readList = files.length > 2 ? `${files.slice(0, -1).join(', ')} and ${files.at(-1)}` : files.join(' and ');
+  const target = url || siteKey || 'this site';
+  return task
+    ? `Read ${readList}, then complete this task on ${target}: ${String(task).trim()}`
+    : `Read ${readList}. This is a live Sliverback workspace for ${target}.`;
+}
+
+/**
+ * Stage the workspace (see `prepareAgentHandoffWorkspace`; pass `staged` to reuse an earlier
+ * result) and launch the chosen agent.
+ *
+ * Extra options: `agentId` (alias of `agent`), `prompt` (overrides the generated one),
+ * `extraArgs` (array, or `{ [agentId]: array }`), `env` (base environment for detection and the
+ * child), `platform`. Terminal agents (Claude Code, Codex, Aider) only run with
+ * `interactive: true`; otherwise the result carries the exact command to run (`shellCommand`).
+ */
+export async function launchAgentHandoff(options = {}) {
+  const {
+    agent = 'auto',
+    agentId = '',
+    siteKey = '',
+    url = '',
+    siteUrl = '',
+    task = '',
+    daemonUrl = DEFAULT_DAEMON_URL,
+    dryRun = false,
+    prepareOnly = false,
+    interactive = false,
+    prompt = '',
+    extraArgs = [],
+    staged: preStaged = null,
+    env = process.env,
+    platform = process.platform,
+  } = options;
+  const detected = detectInstalledAgents({ env, platform });
+  const wanted = normalizeAgentId(agentId || agent);
   const chosen = wanted === 'auto'
     ? detected.installed[0]
     : detected.agents.find((a) => a.id === wanted && a.installed);
 
-  const staged = prepareAgentHandoffWorkspace({
-    workspaceDir,
-    siteKey,
-    url,
-    cloneUrl,
-    task,
-    daemonUrl,
-    dryRun,
-  });
+  const staged = preStaged || prepareAgentHandoffWorkspace({ ...options, env, dryRun });
+  if (!staged.ok) {
+    return { ok: false, agent: wanted, agentId: wanted, staged, launched: false, dryRun: Boolean(dryRun), error: staged.error, detail: staged.detail };
+  }
+  const workspaceDir = staged.workspaceDir;
 
   if (!chosen) {
     return {
       ok: Boolean(prepareOnly || dryRun),
       agent: wanted,
+      agentId: wanted,
       staged,
       launched: false,
+      dryRun: Boolean(dryRun),
+      installed: false,
       error: prepareOnly || dryRun ? undefined : `agent_not_installed:${wanted}`,
       installedAgents: detected.installed.map((a) => a.id),
+      workspaceDir,
     };
   }
 
-  const promptText = task
-    ? `Read CLAUDE.md and AGENTS.md, then complete this task on ${url || siteKey}: ${task}`
-    : `Read CLAUDE.md and AGENTS.md. This is a live Sliverback workspace for ${url || siteKey}.`;
+  const pageUrl = url || siteUrl;
+  const spec = buildSafeLaunchSpec({
+    agent: chosen,
+    workspaceDir,
+    prompt: prompt || defaultPrompt({ staged, task, url: pageUrl, siteKey }),
+    platform,
+    extraArgs: Array.isArray(extraArgs) ? extraArgs : (extraArgs?.[chosen.id] || []),
+  });
+  const shellCommand = `cd ${shellQuote(spec.cwd)} && ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`;
+  const base = {
+    agent: chosen.id,
+    agentId: chosen.id,
+    name: chosen.name,
+    agentName: chosen.name,
+    installed: true,
+    staged,
+    command: [spec.command, ...spec.args],
+    executable: spec.command,
+    args: spec.args,
+    cwd: spec.cwd,
+    launchMode: spec.launchMode,
+    shellCommand,
+    workspaceDir,
+    dryRun: Boolean(dryRun),
+  };
+  if (dryRun || prepareOnly) return { ok: true, ...base, launched: false };
 
-  let cmd = chosen.cliPath || chosen.desktopPath;
-  let args = [];
-  if (chosen.id === 'claude-code' && chosen.cliPath) {
-    args = [promptText];
-  } else if (chosen.id === 'codex' && chosen.cliPath) {
-    args = [promptText];
-  } else if (chosen.id === 'antigravity' && chosen.cliPath) {
-    args = [staged.workspaceDir];
-  } else if (chosen.cliPath) {
-    args = [staged.workspaceDir];
-  }
-
-  if (dryRun || prepareOnly) {
-    return {
-      ok: true,
-      agent: chosen.id,
-      name: chosen.name,
-      staged,
-      launched: false,
-      command: [cmd, ...args],
-      workspaceDir: staged.workspaceDir,
-    };
-  }
-
+  const helperDirs = [staged.gitHelperDir, BIN_DIR].filter(Boolean);
   const childEnv = {
     ...env,
-    PATH: `${BIN_DIR}${path.delimiter}${env.PATH || ''}`,
-    SLIVERBACK_DAEMON_URL: daemonUrl,
+    PATH: [...helperDirs, env.PATH || ''].join(path.delimiter),
+    SLIVERBACK_DAEMON_URL: env.SLIVERBACK_DAEMON_URL || daemonUrl,
   };
-  const child = spawn(cmd, args, {
-    cwd: staged.workspaceDir,
-    env: childEnv,
-    detached: true,
-    stdio: 'ignore',
-  });
-  child.unref();
 
-  return {
-    ok: true,
-    agent: chosen.id,
-    name: chosen.name,
-    pid: child.pid,
-    staged,
-    launched: true,
-    command: [cmd, ...args],
-    workspaceDir: staged.workspaceDir,
-  };
-}
+  // Terminal agents (Claude Code, Codex, Aider) are interactive TUIs: they need the user's
+  // terminal. Spawning them detached with no stdio would leave an invisible, stuck process.
+  if (spec.launchMode === 'cli' && TERMINAL_AGENTS.has(chosen.id)) {
+    if (!interactive) {
+      return { ok: true, ...base, launched: false, hint: `${chosen.name} runs in your terminal. Start it with: ${shellCommand}` };
+    }
+    const exitCode = await new Promise((resolve) => {
+      const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: childEnv, stdio: 'inherit', shell: false });
+      child.once('error', () => resolve(127));
+      child.once('exit', (code) => resolve(code ?? 0));
+    });
+    return { ok: exitCode === 0, ...base, launched: true, exitCode };
+  }
 
-export async function runSliverbackDoctor({ env = process.env } = {}) {
-  const browsers = discoverBrowserBinaries(env);
-  const agents = detectInstalledAgents({ env });
-  let gitVersion = null;
+  let child;
   try {
-    gitVersion = execFileSync('git', ['--version'], { encoding: 'utf8', timeout: 3000 }).trim();
-  } catch {}
-  const helperPath = path.join(BIN_DIR, 'git-remote-sliverback');
-  return {
-    ok: Boolean(gitVersion && (browsers.chromium || browsers.firefox)),
-    node: process.version,
-    git: gitVersion,
-    certs: 'pure-node-x509 (zero openssl binary required)',
-    gitRemoteHelper: { path: helperPath, exists: fs.existsSync(helperPath) },
-    browsers,
-    sourcemedicUrl: env.SOURCEMEDIC_URL || env.SLIVERBACK_SOURCEMEDIC_URL || null,
-    agents: agents.installed.map((a) => ({ id: a.id, name: a.name, cliPath: a.cliPath })),
-  };
+    child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: childEnv, detached: true, stdio: 'ignore', shell: false });
+    await once(child, 'spawn');
+    child.unref();
+  } catch (err) {
+    return { ok: false, ...base, launched: false, error: 'agent_launch_failed', detail: String(err?.message || err) };
+  }
+  return { ok: true, ...base, launched: true, pid: child.pid };
 }

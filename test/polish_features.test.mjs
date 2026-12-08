@@ -75,10 +75,11 @@ test('1. Cross-origin CDN asset subdomain matching, capture, live Chrome overrid
   );
 
   // Live E2E: App server (port A) loads script with SRI from CDN server (port B)
+  let cdnScriptBody = 'function renderCdn() { document.getElementById("cdn-msg").textContent = "ORIGINAL CDN"; }\nrenderCdn();\n';
   const cdnServer = await startHttpServer((req, res) => {
     if (req.url?.startsWith('/cdn-app.js')) {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-      res.end('function renderCdn() { document.getElementById("cdn-msg").textContent = "ORIGINAL CDN"; }\nrenderCdn();\n');
+      res.end(cdnScriptBody);
       return;
     }
     res.writeHead(404); res.end('not found');
@@ -163,6 +164,12 @@ test('1. Cross-origin CDN asset subdomain matching, capture, live Chrome overrid
     } finally {
       await session.close();
     }
+
+    // Verify persisted include_hosts survives an out-of-process `git fetch origin` recapture!
+    cdnScriptBody = 'function renderCdn() { document.getElementById("cdn-msg").textContent = "CDN UPSTREAM V2"; }\nrenderCdn();\n';
+    await runGit(['fetch', 'origin'], { cwd: wsDir, env: gitEnv });
+    const { stdout: fetchedCdn } = await runGit(['show', `origin/upstream:${cdnRel}`], { cwd: wsDir, env: gitEnv });
+    assert.match(fetchedCdn, /CDN UPSTREAM V2/, 'git fetch must preserve persisted include_hosts when recapturing CDN scripts');
   } finally {
     await proxy.stop();
     await daemon.stop();
@@ -244,7 +251,8 @@ test('2. CSS-only HMR-lite hot swap updates styles WITHOUT reloading SPA state',
     fs.writeFileSync(cssPath, '#hero { color: rgb(0, 128, 0); }\n', 'utf8');
     await runGit(['add', '-A'], { cwd: wsDir, env: gitEnv });
     await runGit(['commit', '-m', 'CSS-only color tweak'], { cwd: wsDir, env: gitEnv });
-    await runGit(['push', 'origin', 'main'], { cwd: wsDir, env: gitEnv });
+    const cssPush = await runGit(['push', 'origin', 'main'], { cwd: wsDir, env: gitEnv });
+    assert.match(cssPush.stderr, /hot-swapped CSS in place/i, 'git push output should confirm CSS HMR hot-swap');
 
     const newColor = await waitForCondition(async () => {
       const c = await evalPage('getComputedStyle(document.getElementById("hero")).color');
@@ -276,11 +284,12 @@ test('2. CSS-only HMR-lite hot swap updates styles WITHOUT reloading SPA state',
   }
 });
 
-test('3. Upstream redeploy drift nudges + Corner pill live error dot & drift badge', async (t) => {
+test('3. Upstream redeploy drift nudges + Corner pill live error dot, reset on push & auto-clear on git fetch', async (t) => {
+  let upstreamScript = 'window.__ver = "1111";\n';
   const server = await startHttpServer((req, res) => {
     if (req.url?.startsWith('/app.1111aaaa.js')) {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-      res.end('window.__ver = "1111";\n');
+      res.end(upstreamScript);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -366,16 +375,26 @@ test('3. Upstream redeploy drift nudges + Corner pill live error dot & drift bad
         return Number(v) >= 1 ? Number(v) : 0;
       });
       assert.ok(liveErrCount >= 1, 'Corner pill error badge must update live on console.error');
+
+      // Push a fix commit -> pill error badge & daemon errorCount must reset cleanly to 0!
+      fs.writeFileSync(jsPath, 'window.__ver = "patched-v2";\n', 'utf8');
+      await runGit(['add', '-A'], { cwd: wsDir, env: gitEnv });
+      await runGit(['commit', '-m', 'Fix runtime error'], { cwd: wsDir, env: gitEnv });
+      await runGit(['push', 'origin', 'main'], { cwd: wsDir, env: gitEnv });
+      const resetErrCount = await waitForCondition(async () => {
+        const v = await evalPage('document.getElementById("__sliverback_pill_host")?.dataset?.sbErrors');
+        return v === '0' ? '0' : '';
+      });
+      assert.equal(resetErrCount, '0', 'Corner pill error badge must reset to 0 after pushing a new revision');
+      const stAfterPush = await (await fetch(`${daemonUrl}/v1/status`, { headers: { 'X-Sliverback-Token': dInfo.token } })).json();
+      assert.equal(stAfterPush.sites[0].errorCount, 0, 'Daemon errorCount must reset after a clean push');
     }
 
-    // Fresh recapture must clear drift nudge
-    await fetch(`${daemonUrl}/v1/capture`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Sliverback-Token': dInfo.token },
-      body: JSON.stringify({ url: `${server.origin}/` }),
-    });
+    // Out-of-process `git fetch` capturing a new upstream revision must auto-clear drift!
+    upstreamScript = 'window.__ver = "2222-redeployed";\n';
+    await runGit(['fetch', 'origin'], { cwd: wsDir, env: gitEnv });
     const st2 = await (await fetch(`${daemonUrl}/v1/status`, { headers: { 'X-Sliverback-Token': dInfo.token } })).json();
-    assert.equal(st2.sites[0].drift, null, 'Fresh capture must clear upstream drift warning');
+    assert.equal(st2.sites[0].drift, null, 'Out-of-process git fetch capturing newer upstream must auto-clear drift warning');
   } finally {
     if (session) await session.close();
     await daemon.stop();
@@ -418,12 +437,18 @@ test('4. sliverback setup --install-skill + store-ready extension icons, PRIVACY
   for (const target of ['firefox', 'chrome']) {
     const mf = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'extensions', target, 'manifest.json'), 'utf8'));
     assert.equal(mf.icons['128'], 'icons/128.png');
+    assert.ok(mf.permissions.includes('scripting'), `${target} MV3 manifest must declare scripting permission for CSS HMR`);
+    const popupSrc = fs.readFileSync(path.join(PKG_ROOT, 'extensions', target, 'popup.js'), 'utf8');
+    assert.match(popupSrc, /redeployed/);
+    assert.match(popupSrc, /errorCount/);
     for (const sz of [16, 32, 48, 128]) {
       const p = path.join(PKG_ROOT, 'extensions', target, 'icons', `${sz}.png`);
       assert.ok(fs.existsSync(p), `Missing ${target} icon ${sz}.png`);
       assert.ok(fs.readFileSync(p).subarray(0, 8).equals(PNG_SIG), `Invalid PNG signature in ${p}`);
     }
   }
+  const ffBg = fs.readFileSync(path.join(PKG_ROOT, 'extensions', 'firefox', 'background.js'), 'utf8');
+  assert.match(ffBg, /browser\.scripting\?\.executeScript/);
 
   for (const b of buildInfo.built) {
     assert.ok(fs.existsSync(b.archivePath), `Missing packaged archive ${b.archivePath}`);
@@ -436,4 +461,97 @@ test('4. sliverback setup --install-skill + store-ready extension icons, PRIVACY
   const privacyText = fs.readFileSync(path.join(PKG_ROOT, 'extensions', 'PRIVACY.md'), 'utf8');
   assert.match(privacyText, /127\.0\.0\.1/);
   assert.doesNotMatch(privacyText, /vitamin-wolf|vitamin-chromagnon|smeagol|vitamin\.surf/i);
+});
+
+test('5. Firefox BiDi parity: closed Shadow DOM corner pill, live error badge & CSS-only HMR-lite', async (t) => {
+  if (!discoverBrowserBinaries().firefox) {
+    t.skip('Firefox binary not available');
+    return;
+  }
+
+  const server = await startHttpServer((req, res) => {
+    if (req.url?.startsWith('/theme.css')) {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      res.end('#box { color: rgb(255, 0, 0); }\n');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><link rel="stylesheet" href="/theme.css"></head><body><div id="box">firefox</div></body></html>');
+  });
+
+  const storeDir = makeTempDir('sb-polish-ff-store-');
+  const workRoot = makeTempDir('sb-polish-ff-work-');
+  const daemon = createSliverbackDaemon({ port: 0, storeDir });
+  const dInfo = await daemon.start();
+  const daemonUrl = `http://127.0.0.1:${dInfo.port}`;
+
+  const gitEnv = {
+    ...process.env,
+    PATH: `${BIN_DIR}${path.delimiter}${process.env.PATH || ''}`,
+    SLIVERBACK_HOME: storeDir,
+    SLIVERBACK_DAEMON_URL: daemonUrl,
+    SLIVERBACK_AUTH_TOKEN: dInfo.token,
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.com',
+  };
+
+  let session;
+  try {
+    const capResp = await fetch(`${daemonUrl}/v1/capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sliverback-Token': dInfo.token },
+      body: JSON.stringify({ url: `${server.origin}/` }),
+    });
+    const capData = await capResp.json();
+    const wsDir = path.join(workRoot, 'ff-site');
+    await runGit(['clone', capData.cloneUrl, wsDir], { cwd: workRoot, env: gitEnv });
+
+    session = await openManagedBrowser({
+      url: `${server.origin}/`,
+      engine: 'firefox',
+      headless: true,
+      showPill: true,
+      daemonUrl,
+      daemonToken: dInfo.token,
+      profileDir: makeTempDir('sb-polish-ff-prof-'),
+    });
+
+    // Verify closed Shadow DOM pill mounted on Firefox BiDi
+    const pillClosed = await waitForCondition(async () => {
+      const raw = await session.evaluate(`(() => {
+        const h = document.getElementById('__sliverback_pill_host');
+        return h ? (h.shadowRoot === null ? 'closed' : 'open') : '';
+      })()`);
+      return raw === 'closed' ? raw : '';
+    });
+    assert.equal(pillClosed, 'closed', 'Firefox BiDi must render closed Shadow DOM corner pill');
+
+    // Trigger console.error and verify live error badge updates on Firefox BiDi
+    await session.evaluate('console.error("FF_BIDI_ERR_TEST")');
+    const errBadge = await waitForCondition(async () => {
+      const v = await session.evaluate('document.getElementById("__sliverback_pill_host")?.dataset?.sbErrors || "0"');
+      return Number(v) >= 1 ? Number(v) : 0;
+    });
+    assert.ok(errBadge >= 1, 'Firefox BiDi corner pill must increment error badge on console.error');
+
+    // Plant in-memory SPA state, edit ONLY styles/theme.css, push -> CSS HMR preserves state & resets err badge!
+    await session.evaluate('window.__ffSpaState = "FF_ALIVE"');
+    fs.writeFileSync(path.join(wsDir, 'styles', 'theme.css'), '#box { color: rgb(0, 0, 255); }\n', 'utf8');
+    await runGit(['add', '-A'], { cwd: wsDir, env: gitEnv });
+    await runGit(['commit', '-m', 'Firefox CSS HMR edit'], { cwd: wsDir, env: gitEnv });
+    await runGit(['push', 'origin', 'main'], { cwd: wsDir, env: gitEnv });
+
+    const newColor = await waitForCondition(async () => {
+      const c = await session.evaluate('getComputedStyle(document.getElementById("box")).color');
+      return c === 'rgb(0, 0, 255)' ? c : '';
+    });
+    assert.equal(newColor, 'rgb(0, 0, 255)');
+    assert.equal(await session.evaluate('window.__ffSpaState'), 'FF_ALIVE', 'Firefox BiDi CSS HMR must preserve SPA state');
+    assert.ok(session.controller.stats.cssHotSwaps >= 1);
+    assert.equal(session.controller.stats.reloads, 0);
+  } finally {
+    if (session) await session.close();
+    await daemon.stop();
+    await server.close();
+  }
 });

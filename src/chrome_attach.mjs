@@ -10,9 +10,49 @@
  */
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSliverbackCdp } from './cdp_interceptor.mjs';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/** WHATWG URL keeps IPv6 literals bracketed (`[::1]`); normalise before comparing. */
+function normalizeHostname(hostname) {
+  return String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+}
+
+function assertLoopbackWsUrl(wsUrl, what = 'CDP endpoint') {
+  let parsed;
+  try { parsed = new URL(wsUrl); } catch { throw new Error(`Invalid ${what}: ${wsUrl}`); }
+  if (!['ws:', 'wss:'].includes(parsed.protocol) || !LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname))) {
+    throw new Error(`Refusing non-loopback ${what}: ${wsUrl}`);
+  }
+  return parsed;
+}
+
+/** TCP-probe 127.0.0.1 then ::1; resolves to the host that accepts connections, or `''` (stale port file / Chrome gone). */
+function probeLoopbackPort(port, timeoutMs = 800) {
+  const tryHost = (host) => new Promise((resolve) => {
+    const sock = net.connect({ port, host });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+  return (async () => {
+    for (const host of ['127.0.0.1', '::1']) {
+      if (await tryHost(host)) return host;
+    }
+    return '';
+  })();
+}
 
 export function candidateChromeUserDataDirs({ platform = process.platform, env = process.env, homeDir = os.homedir() } = {}) {
   const dirs = [];
@@ -91,14 +131,25 @@ export function discoverRunningChromeEndpoints({ userDataDir = '', platform = pr
 }
 
 /**
+ * Like `discoverRunningChromeEndpoints`, but drops stale `DevToolsActivePort` files left behind by a crashed
+ * or killed Chrome by probing that something still listens on the recorded port.
+ */
+export async function discoverLiveChromeEndpoints(opts = {}) {
+  const live = [];
+  for (const ep of discoverRunningChromeEndpoints(opts)) {
+    const host = await probeLoopbackPort(ep.port);
+    if (!host) continue;
+    live.push(host === '::1' ? { ...ep, wsUrl: `ws://[::1]:${ep.port}${ep.wsPath}` } : ep);
+  }
+  return live;
+}
+
+/**
  * Resolve a loopback-only CDP WebSocket URL from explicit `--ws-url`, `--port`, or `DevToolsActivePort`.
  */
 export async function resolveChromeWsUrl({ wsUrl = '', port = 0, userDataDir = '' } = {}) {
   if (wsUrl) {
-    const parsed = new URL(wsUrl);
-    if (!['ws:', 'wss:'].includes(parsed.protocol) || !['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname)) {
-      throw new Error(`Refusing non-loopback CDP endpoint: ${wsUrl}`);
-    }
+    assertLoopbackWsUrl(wsUrl, 'CDP endpoint');
     return { wsUrl, source: 'explicit_ws_url' };
   }
 
@@ -107,10 +158,12 @@ export async function resolveChromeWsUrl({ wsUrl = '', port = 0, userDataDir = '
     if (!resp.ok) throw new Error(`Chrome CDP HTTP ${resp.status} on 127.0.0.1:${port}`);
     const data = await resp.json();
     if (!data?.webSocketDebuggerUrl) throw new Error(`Missing webSocketDebuggerUrl on 127.0.0.1:${port}`);
+    // The URL comes from whatever answered on that port: refuse to be redirected to a non-loopback socket.
+    assertLoopbackWsUrl(data.webSocketDebuggerUrl, 'webSocketDebuggerUrl');
     return { wsUrl: data.webSocketDebuggerUrl, port, source: 'explicit_port', browser: data.Browser || '' };
   }
 
-  const discovered = discoverRunningChromeEndpoints({ userDataDir });
+  const discovered = await discoverLiveChromeEndpoints({ userDataDir });
   if (discovered.length > 0) {
     return { ...discovered[0], source: 'devtools_active_port' };
   }
@@ -121,6 +174,7 @@ export async function resolveChromeWsUrl({ wsUrl = '', port = 0, userDataDir = '
     if (resp.ok) {
       const data = await resp.json();
       if (data?.webSocketDebuggerUrl) {
+        assertLoopbackWsUrl(data.webSocketDebuggerUrl, 'webSocketDebuggerUrl');
         return { wsUrl: data.webSocketDebuggerUrl, port: 9222, source: 'default_port_9222', browser: data.Browser || '' };
       }
     }
@@ -146,17 +200,32 @@ export async function attachToRunningChrome({
   daemonToken = '',
   lookupOverride = null,
   autoReload = true,
+  connectTimeoutMs = 90_000,
   onLog = () => {},
 } = {}) {
   const endpoint = await resolveChromeWsUrl({ wsUrl, port, userDataDir });
-  const controller = await attachSliverbackCdp({
-    wsUrl: endpoint.wsUrl,
-    daemonUrl,
-    daemonToken,
-    lookupOverride,
-    autoReload,
-    onLog,
-  });
+  // Chrome 144+ shows a native "Allow remote debugging?" prompt on the first CDP connection and holds the
+  // WebSocket open until the user answers, so allow a human-scale wait (default 90s) instead of 10s.
+  onLog({ event: 'connecting', url: endpoint.wsUrl, hint: 'If Chrome shows a remote-debugging consent dialog, approve it.' });
+  let controller;
+  try {
+    controller = await attachSliverbackCdp({
+      wsUrl: endpoint.wsUrl,
+      daemonUrl,
+      daemonToken,
+      lookupOverride,
+      autoReload,
+      connectTimeoutMs,
+      onLog,
+    });
+  } catch (err) {
+    const hint = ' Chrome 144+ asks for permission the first time something attaches: switch to Chrome and approve the ' +
+      'remote-debugging consent dialog (chrome://inspect/#remote-debugging must be enabled), then re-run `sliverback attach`.';
+    const wrapped = new Error(`Could not attach to Chrome at ${endpoint.wsUrl}: ${String(err?.message || err)}.${hint}`);
+    wrapped.code = 'chrome_attach_failed';
+    wrapped.cause = err;
+    throw wrapped;
+  }
   return {
     ok: true,
     ...endpoint,

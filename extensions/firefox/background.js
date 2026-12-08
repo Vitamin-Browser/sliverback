@@ -8,174 +8,107 @@
  *   - Bearer token authentication (`X-Sliverback-Token`) + SSE live-reload on `git push`.
  */
 
-const DEFAULT_DAEMON = 'http://127.0.0.1:47821';
+// Shared, browser-agnostic logic: extensions/shared/sliverback_ext_core.js, loaded before this
+// file via manifest `background.scripts` (extensions/build.mjs copies it next to this file).
+const {
+  DEFAULT_DAEMON, STATUS_PATH, HTML_TYPE_RE, RELOAD_EVENTS, REFRESH_EVENTS,
+  normalizeDaemonBase, daemonRequest, healthFromError, readStatusResponse, tokenStateOf: coreTokenStateOf,
+  readDaemonJson, enabledOriginsOf, originsForSiteKey, snapshotSites, getHeader,
+  stripSriAttributes, decodeHtmlBytes, encodeRewrittenHtml, overrideContentType, hotSwapCssLinks,
+} = SliverbackExtCore;
+
 const LOOKUP_TIMEOUT_MS = 3000;
 const API_TIMEOUT_MS = 30000;
 const MAX_FILTER_BYTES = 10 * 1024 * 1024;
+const ORIGINS_KEY = 'sliverbackOrigins';
+const KEEPALIVE_ALARM = 'sliverback-keepalive';
+const SSE_BACKOFF_MIN_MS = 1000;
+const SSE_BACKOFF_MAX_MS = 30000;
 
 let daemonBase = DEFAULT_DAEMON;
 let daemonToken = '';
 let killSwitch = false;
 let mountedSites = [];
 let enabledOrigins = new Set();
+// { ok, reachable, tokenRejected, status, error } from the last token-checked health probe.
+let lastHealth = { ok: false, reachable: false, tokenRejected: false, status: 0, error: 'not_checked' };
 let sseSource = null;
+let sseRetryTimer = null;
+let sseBackoffMs = SSE_BACKOFF_MIN_MS;
 const pendingRequests = new Map();
 
-function normalizeDaemonBase(raw) {
-  const s = String(raw || '').trim().replace(/\/+$/, '');
-  if (!s) return DEFAULT_DAEMON;
-  try {
-    const u = new URL(s);
-    if (['http:', 'https:'].includes(u.protocol) && ['127.0.0.1', 'localhost', '::1'].includes(u.hostname)) {
-      return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
-    }
-  } catch {}
-  return DEFAULT_DAEMON;
-}
-
-function buildAuthHeaders(extra = {}) {
-  const headers = new Headers(extra);
-  if (daemonToken) {
-    headers.set('Authorization', `Bearer ${daemonToken}`);
-    headers.set('X-Sliverback-Token', daemonToken);
-  }
-  return headers;
-}
-
-function timeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(ms);
-  }
-  const ctrl = new AbortController();
-  setTimeout(() => ctrl.abort(new Error(`timeout_${ms}ms`)), ms);
-  return ctrl.signal;
-}
+// Config + persisted mounted origins are loaded before any request is considered, so requests
+// that fire while the browser is starting (before the first status refresh) are still filtered.
+let ready = Promise.resolve();
+let readyDone = false;
 
 async function daemonFetch(urlPath, init = {}, timeoutMs = API_TIMEOUT_MS) {
-  return fetch(`${daemonBase}${urlPath}`, {
-    ...init,
-    headers: buildAuthHeaders(init.headers),
-    signal: init.signal || timeoutSignal(timeoutMs),
-  });
-}
-
-function spliceInlineScripts(html, inlinePatches = []) {
-  if (!html || !inlinePatches.length) return html;
-  const byIdx = new Map(inlinePatches.map((p) => [p.index, p.body]));
-  const NON_JS = /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap|speculationrules|text\/(?:template|html|plain)|x-shader\/)/i;
-  let idx = 0;
-  return String(html).replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, inner) => {
-    if (/\bsrc\s*=\s*/i.test(attrs) || NON_JS.test(attrs) || !inner.trim()) return full;
-    const cur = idx++;
-    if (!byIdx.has(cur)) return full;
-    return `<script${attrs}>${String(byIdx.get(cur)).replace(/<\/script/gi, '<\\/script')}</script>`;
-  });
-}
-
-function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
-  if (!html) return html;
-  let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
-  if (inlinePatches.length) out = spliceInlineScripts(out, inlinePatches);
-  if (!modifiedUrls.length) return out;
-  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
-    const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
-    if (!m) return full;
-    const ref = m[2];
-    const matched = modifiedUrls.some((u) => {
-      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
-      try { return new URL(u).pathname === ref.split('?')[0]; } catch { return false; }
-    });
-    if (!matched) return full;
-    return `<${tag}${attrs.replace(/\s+\bintegrity\s*=\s*(["'])[^"']*\1/gi, '')}>`;
-  });
-}
-
-function getHeader(headers, name) {
-  const lower = name.toLowerCase();
-  for (const h of headers || []) {
-    if (String(h?.name || '').toLowerCase() === lower) return String(h.value || '');
-  }
-  return '';
-}
-
-function parseCharset(contentType) {
-  const m = String(contentType || '').match(/;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i);
-  const candidate = ((m && (m[1] || m[2] || m[3])) || '').trim();
-  if (!candidate) return 'utf-8';
-  try { new TextDecoder(candidate); return candidate; } catch { return 'utf-8'; }
+  return daemonRequest(daemonBase, daemonToken, urlPath, init, timeoutMs);
 }
 
 async function loadConfig() {
   try {
-    const stored = await browser.storage.local.get(['daemonBase', 'daemonToken', 'killSwitch']);
+    const stored = await browser.storage.local.get(['daemonBase', 'daemonToken', 'killSwitch', ORIGINS_KEY]);
     if (stored?.daemonBase) daemonBase = normalizeDaemonBase(stored.daemonBase);
     if (typeof stored?.daemonToken === 'string') daemonToken = stored.daemonToken.trim();
     killSwitch = Boolean(stored?.killSwitch);
+    const snap = stored?.[ORIGINS_KEY];
+    if (snap && Array.isArray(snap.origins)) enabledOrigins = new Set(snap.origins.filter((o) => typeof o === 'string'));
+    if (snap && Array.isArray(snap.sites)) mountedSites = snap.sites;
   } catch {}
 }
 
-async function refreshStatus() {
+async function persistOrigins() {
   try {
-    const resp = await daemonFetch('/v1/status', { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
-    if (!resp.ok) return { ok: false, status: resp.status };
-    const data = await resp.json();
-    mountedSites = Array.isArray(data.sites) ? data.sites : [];
-    const nextOrigins = new Set();
-    for (const s of mountedSites) {
-      if (!s.enabled) continue;
-      for (const raw of [s.url, ...(s.assetOrigins || []), ...(s.overrideUrls || [])]) {
-        if (!raw) continue;
-        try { nextOrigins.add(new URL(raw).origin); } catch {}
-      }
-    }
-    enabledOrigins = nextOrigins;
-    return { ok: true, data };
+    // `overrideUrls` can be huge and is only needed live; everything else fits easily.
+    await browser.storage.local.set({ [ORIGINS_KEY]: { origins: [...enabledOrigins], sites: snapshotSites(mountedSites) } });
+  } catch {}
+}
+
+let refreshChain = Promise.resolve();
+// Serialized so concurrent callers (SSE, popup, alarms) never interleave state updates.
+function refreshStatus() {
+  const run = refreshChain.then(doRefreshStatus, doRefreshStatus);
+  refreshChain = run.then(() => {}, () => {});
+  return run;
+}
+
+async function doRefreshStatus() {
+  let resp;
+  try {
+    resp = await daemonFetch(STATUS_PATH, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
   } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
+    lastHealth = healthFromError(err);
+    return lastHealth;
   }
+  const { health, data } = await readStatusResponse(resp, Boolean(daemonToken));
+  lastHealth = health;
+  if (!health.ok) return lastHealth;
+  mountedSites = Array.isArray(data.sites) ? data.sites : [];
+  enabledOrigins = enabledOriginsOf(mountedSites);
+  await persistOrigins();
+  return { ...lastHealth, data };
 }
 
 async function hotSwapCssInTab(tabId, changedUrls) {
-  if (!browser.tabs?.executeScript && !browser.scripting?.executeScript) return 0;
-  const code = `(() => {
-    const targets = ${JSON.stringify(changedUrls || [])};
-    const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].filter((el) => {
-      try {
-        const lu = new URL(el.href, location.href);
-        return targets.some((t) => {
-          try { const tu = new URL(t, location.href); return tu.origin + tu.pathname === lu.origin + lu.pathname; }
-          catch { return el.href.split('?')[0] === String(t).split('?')[0]; }
-        });
-      } catch { return false; }
-    });
-    const stamp = String(Date.now());
-    for (const oldLink of links) {
-      const next = oldLink.cloneNode(false);
-      next.removeAttribute('integrity');
-      try { const u = new URL(oldLink.href, location.href); u.searchParams.set('_sb_hmr', stamp); next.href = u.href; }
-      catch { next.href = oldLink.href + '?_sb_hmr=' + stamp; }
-      next.addEventListener('load', () => oldLink.remove(), { once: true });
-      oldLink.parentNode?.insertBefore(next, oldLink.nextSibling);
-    }
-    return links.length;
-  })()`;
+  // MV3 has no tabs.executeScript; `scripting` (permission + host access) is the only path.
+  if (!browser.scripting?.executeScript) return 0;
   try {
-    if (browser.tabs?.executeScript) {
-      const [count] = await browser.tabs.executeScript(tabId, { code });
-      return Number(count || 0);
-    }
-  } catch {}
-  return 0;
+    const results = await browser.scripting.executeScript({
+      target: { tabId },
+      args: [changedUrls || []],
+      func: hotSwapCssLinks,
+    });
+    return Number(results?.[0]?.result || 0);
+  } catch {
+    return 0;
+  }
 }
 
 async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '', { cssOnly = false, changedUrls = [] } = {}) {
-  const targetOrigins = new Set();
-  for (const s of mountedSites) {
-    if (siteKey && s.siteKey !== siteKey) continue;
-    if (s.url) {
-      try { targetOrigins.add(new URL(s.url).origin); } catch {}
-    }
-  }
+  const targetOrigins = originsForSiteKey(mountedSites, siteKey);
+  // Never fall back to "every tab": mail/banking tabs must not be reloaded by a stray event.
+  if (!targetOrigins.size) return 0;
   const tabs = await browser.tabs.query({});
   let reloaded = 0;
   let hmrSwapped = 0;
@@ -183,30 +116,39 @@ async function reloadMatchingTabs(siteKey = '', publicationId = '', rev = '', { 
     if (!tab.id || !tab.url) continue;
     try {
       const orig = new URL(tab.url).origin;
-      if (!targetOrigins.size || targetOrigins.has(orig)) {
-        if (cssOnly && changedUrls.length) {
-          const swapped = await hotSwapCssInTab(tab.id, changedUrls);
-          if (swapped > 0) {
-            hmrSwapped++;
-            reloaded++;
-            continue;
-          }
+      if (!targetOrigins.has(orig)) continue;
+      if (cssOnly && changedUrls.length) {
+        const swapped = await hotSwapCssInTab(tab.id, changedUrls);
+        if (swapped > 0) {
+          hmrSwapped++;
+          reloaded++;
+          continue;
         }
-        await browser.tabs.reload(tab.id, { bypassCache: true });
-        reloaded++;
       }
+      await browser.tabs.reload(tab.id, { bypassCache: true });
+      reloaded++;
     } catch {}
   }
-  if (siteKey && reloaded > 0) {
+  if (siteKey && siteKey !== '*' && reloaded > 0) {
     void daemonFetch('/v1/sites/publication-loaded', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ siteKey, publicationId, rev, reloaded, hmrCss: hmrSwapped > 0 }),
     }, LOOKUP_TIMEOUT_MS).catch(() => {});
   }
+  return reloaded;
+}
+
+function scheduleSseReconnect() {
+  clearTimeout(sseRetryTimer);
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(sseBackoffMs * 2, SSE_BACKOFF_MAX_MS);
+  sseRetryTimer = setTimeout(connectSse, delay);
 }
 
 function connectSse() {
+  clearTimeout(sseRetryTimer);
+  sseRetryTimer = null;
   if (sseSource) {
     try { sseSource.close(); } catch {}
     sseSource = null;
@@ -227,16 +169,19 @@ function connectSse() {
       });
     }
   };
-  es.addEventListener('push_published', onUpdate);
-  es.addEventListener('preview_updated', onUpdate);
-  es.addEventListener('preview_cleared', onUpdate);
-  es.addEventListener('site_toggled', onUpdate);
-  es.addEventListener('site_captured', () => void refreshStatus());
-  es.addEventListener('site_healed', () => void refreshStatus());
+  // (Re)connected: mounted state may have changed while the stream was down.
+  es.addEventListener('connected', () => {
+    sseBackoffMs = SSE_BACKOFF_MIN_MS;
+    void refreshStatus();
+  });
+  for (const name of RELOAD_EVENTS) es.addEventListener(name, onUpdate);
+  for (const name of REFRESH_EVENTS) es.addEventListener(name, () => void refreshStatus());
   es.onerror = () => {
     try { es.close(); } catch {}
-    if (sseSource === es) sseSource = null;
-    setTimeout(connectSse, 3000);
+    if (sseSource === es) {
+      sseSource = null;
+      scheduleSseReconnect();
+    }
   };
 }
 
@@ -249,74 +194,86 @@ function isOriginMounted(urlStr) {
   }
 }
 
-// Synchronous response-body rewriting via Firefox native StreamFilter
+// Synchronous response-body rewriting via Firefox native StreamFilter.
+function handleBeforeRequest(details) {
+  if (!isOriginMounted(details.url)) return {};
+  const filter = browser.webRequest.filterResponseData(details.requestId);
+  const state = {
+    url: details.url,
+    type: details.type,
+    overridePromise: daemonFetch(`/v1/override?url=${encodeURIComponent(details.url)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    contentType: '',
+    chunks: [],
+    totalBytes: 0,
+    overflow: false,
+  };
+  pendingRequests.set(details.requestId, state);
+
+  filter.ondata = (ev) => {
+    if (state.overflow) return;
+    state.totalBytes += ev.data.byteLength;
+    if (state.totalBytes > MAX_FILTER_BYTES) {
+      state.overflow = true;
+      for (const c of state.chunks) filter.write(c);
+      state.chunks = [];
+      filter.write(ev.data);
+      filter.disconnect();
+      // `onstop` never fires after disconnect(); don't leak the entry.
+      pendingRequests.delete(details.requestId);
+      return;
+    }
+    state.chunks.push(new Uint8Array(ev.data));
+  };
+
+  filter.onstop = async () => {
+    pendingRequests.delete(details.requestId);
+    if (state.overflow) return;
+    const ov = await state.overridePromise;
+    const encoder = new TextEncoder();
+
+    if (ov?.hit && typeof ov.body === 'string') {
+      filter.write(encoder.encode(ov.body));
+      filter.close();
+      return;
+    }
+
+    const combined = new Uint8Array(state.totalBytes);
+    let off = 0;
+    for (const c of state.chunks) { combined.set(c, off); off += c.length; }
+
+    if (
+      ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length)) &&
+      HTML_TYPE_RE.test(state.contentType || (details.type === 'main_frame' ? 'text/html' : ''))
+    ) {
+      // Decode with the page's real charset (BOM > header > <meta>); undeclared non-UTF-8 -> null.
+      const decoded = decodeHtmlBytes(combined, state.contentType);
+      if (decoded) {
+        const cleaned = stripSriAttributes(decoded.text, ov.stripSriUrls || [], ov.inlinePatches || []);
+        // Response headers are already committed: a non-UTF-8 page is re-declared in-document
+        // (rewritten <meta charset> + UTF-8 BOM).
+        filter.write(encodeRewrittenHtml(cleaned, decoded.charset));
+        filter.close();
+        return;
+      }
+    }
+
+    filter.write(combined);
+    filter.close();
+  };
+
+  filter.onerror = () => {
+    pendingRequests.delete(details.requestId);
+  };
+  return {};
+}
+
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (!isOriginMounted(details.url)) return {};
-    const filter = browser.webRequest.filterResponseData(details.requestId);
-    const state = {
-      url: details.url,
-      type: details.type,
-      overridePromise: daemonFetch(`/v1/override?url=${encodeURIComponent(details.url)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      contentType: '',
-      chunks: [],
-      totalBytes: 0,
-      overflow: false,
-    };
-    pendingRequests.set(details.requestId, state);
-
-    filter.ondata = (ev) => {
-      if (state.overflow) return;
-      state.totalBytes += ev.data.byteLength;
-      if (state.totalBytes > MAX_FILTER_BYTES) {
-        state.overflow = true;
-        for (const c of state.chunks) filter.write(c);
-        state.chunks = [];
-        filter.write(ev.data);
-        filter.disconnect();
-        return;
-      }
-      state.chunks.push(new Uint8Array(ev.data));
-    };
-
-    filter.onstop = async () => {
-      pendingRequests.delete(details.requestId);
-      if (state.overflow) return;
-      const ov = await state.overridePromise;
-      const encoder = new TextEncoder();
-
-      if (ov?.hit && typeof ov.body === 'string') {
-        filter.write(encoder.encode(ov.body));
-        filter.close();
-        return;
-      }
-
-      const combined = new Uint8Array(state.totalBytes);
-      let off = 0;
-      for (const c of state.chunks) { combined.set(c, off); off += c.length; }
-
-      if (
-        ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length)) &&
-        /^(?:text\/html|application\/xhtml\+xml)\b/i.test(state.contentType || (details.type === 'main_frame' ? 'text/html' : ''))
-      ) {
-        const decoder = new TextDecoder(parseCharset(state.contentType));
-        const html = decoder.decode(combined);
-        const cleaned = stripSriAttributes(html, ov.stripSriUrls || [], ov.inlinePatches || []);
-        filter.write(encoder.encode(cleaned));
-        filter.close();
-        return;
-      }
-
-      filter.write(combined);
-      filter.close();
-    };
-
-    filter.onerror = () => {
-      pendingRequests.delete(details.requestId);
-    };
-    return {};
+    // Fast synchronous path once config is loaded; before that, hold the request until it is.
+    if (readyDone) return handleBeforeRequest(details);
+    return ready.then(() => handleBeforeRequest(details));
   },
   { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'script', 'stylesheet', 'xmlhttprequest'] },
   ['blocking'],
@@ -336,8 +293,9 @@ browser.webRequest.onHeadersReceived.addListener(
     });
     if (ov.hit && ov.contentType) {
       const idx = filtered.findIndex((h) => String(h.name || '').toLowerCase() === 'content-type');
-      if (idx >= 0) filtered[idx] = { name: 'Content-Type', value: ov.contentType };
-      else filtered.push({ name: 'Content-Type', value: ov.contentType });
+      const value = overrideContentType(ov.contentType);
+      if (idx >= 0) filtered[idx] = { name: 'Content-Type', value };
+      else filtered.push({ name: 'Content-Type', value });
     }
     return { responseHeaders: filtered };
   },
@@ -345,12 +303,41 @@ browser.webRequest.onHeadersReceived.addListener(
   ['blocking', 'responseHeaders'],
 );
 
+// Requests that finish/fail without ever reaching `onstop` must not leak pending state.
+for (const evt of [browser.webRequest.onCompleted, browser.webRequest.onErrorOccurred]) {
+  try {
+    evt?.addListener(
+      (details) => { pendingRequests.delete(details.requestId); },
+      { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'script', 'stylesheet', 'xmlhttprequest'] },
+    );
+  } catch {}
+}
+
+// Event pages can be suspended; the alarm wakes us and re-establishes a dead EventSource.
+try {
+  browser.alarms?.onAlarm.addListener((alarm) => {
+    if (alarm?.name !== KEEPALIVE_ALARM) return;
+    void ready.then(() => {
+      if (!sseSource || sseSource.readyState === 2) connectSse();
+    });
+  });
+} catch {}
+
+function tokenStateOf(health) {
+  return coreTokenStateOf(health, Boolean(daemonToken));
+}
+
 browser.runtime.onMessage.addListener(async (msg) => {
+  await ready;
   if (msg?.type === 'GET_STATE') {
     const st = await refreshStatus();
     return {
       ok: true,
       connected: st.ok,
+      reachable: Boolean(st.reachable),
+      tokenRejected: Boolean(st.tokenRejected),
+      tokenState: tokenStateOf(st),
+      healthError: st.ok ? '' : String(st.error || ''),
       daemonBase,
       hasToken: Boolean(daemonToken),
       killSwitch,
@@ -360,12 +347,14 @@ browser.runtime.onMessage.addListener(async (msg) => {
   }
   if (msg?.type === 'SAVE_CONFIG') {
     daemonBase = normalizeDaemonBase(msg.daemonBase);
-    daemonToken = String(msg.daemonToken || '').trim();
+    // An empty token field means "keep the stored token", not "wipe it".
+    if (typeof msg.daemonToken === 'string' && msg.daemonToken.trim()) daemonToken = msg.daemonToken.trim();
     killSwitch = Boolean(msg.killSwitch);
     await browser.storage.local.set({ daemonBase, daemonToken, killSwitch });
+    sseBackoffMs = SSE_BACKOFF_MIN_MS;
     connectSse();
     const st = await refreshStatus();
-    return { ok: st.ok, connected: st.ok, daemonBase, sites: mountedSites };
+    return { ok: st.ok, connected: st.ok, tokenState: tokenStateOf(st), daemonBase, sites: mountedSites };
   }
   if (msg?.type === 'MOUNT_URL') {
     const resp = await daemonFetch('/v1/capture', {
@@ -373,7 +362,7 @@ browser.runtime.onMessage.addListener(async (msg) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: msg.url, heal: Boolean(msg.heal) }),
     });
-    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    const data = await readDaemonJson(resp);
     await refreshStatus();
     return data;
   }
@@ -383,7 +372,7 @@ browser.runtime.onMessage.addListener(async (msg) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ siteKey: msg.siteKey, enabled: msg.enabled }),
     });
-    const data = await resp.json().catch(() => ({ ok: false }));
+    const data = await readDaemonJson(resp);
     await refreshStatus();
     return data;
   }
@@ -393,14 +382,24 @@ browser.runtime.onMessage.addListener(async (msg) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ siteKey: msg.siteKey }),
     }, 120_000);
-    const data = await resp.json().catch(() => ({ ok: false }));
+    const data = await readDaemonJson(resp);
     await refreshStatus();
     return data;
   }
   return { ok: false, error: 'unknown_message' };
 });
 
-void loadConfig().then(() => {
-  void refreshStatus();
+async function ensureKeepaliveAlarm() {
+  try {
+    if (!browser.alarms?.create) return;
+    const existing = await browser.alarms.get?.(KEEPALIVE_ALARM);
+    if (!existing) browser.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+  } catch {}
+}
+
+ready = loadConfig().finally(() => { readyDone = true; });
+void ready.then(async () => {
   connectSse();
+  void ensureKeepaliveAlarm();
+  await refreshStatus();
 });

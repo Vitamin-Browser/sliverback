@@ -1,32 +1,47 @@
 #!/usr/bin/env node
 /**
- * Reusable Headless Firefox WebDriver BiDi + Chromium CDP Agent Driver (`firefox_bidi_driver.mjs`).
+ * Headless browser driver for Sliverback: Firefox WebDriver BiDi + Chromium CDP (`src/browser_driver.mjs`).
  *
- * Powers Sliverback CLI (`sliverback screenshot`, `sliverback verify`, `sliverback diff`,
- * `sliverback record`, `sliverback replay`), the Zero-Dep MCP Server (`bin/sliverback-mcp.mjs`),
- * and the Sliverback Daemon (`POST /v1/agent/screenshot`).
+ * Powers the Sliverback CLI (`sliverback screenshot`, `sliverback verify`, `sliverback diff`,
+ * `sliverback record`, `sliverback replay`) and the Sliverback Daemon (`POST /v1/agent/screenshot`).
  *
  * Capabilities:
  *   - Ephemeral sessions (`runHeadlessAgentSession`) with Firefox BiDi preferred & Chromium CDP fallback
  *   - Persistent stateful session pool (`openPersistentBrowserSession`, etc.) with `@ref` targeting
  *   - WebDriver BiDi & CDP network + console capture (`networkRequests`, `consoleErrors`, `pageErrors`)
  *   - Pure-Node PNG pixel diffing (`runVisualDiffCheck`) with before/after/diff artifacts
- *   - Offline deterministic site trace recording & replay (`recordSiteTrace`, `replaySiteTrace`)
+ *   - Deterministic site trace recording & replay (`recordSiteTrace`, `replaySiteTrace`); replay serves
+ *     only from the trace (plus an optional workspace overlay) and blocks non-loopback network access
+ *
+ * Browser launch, process lifecycle and the raw CDP / BiDi connections come from `src/browser_protocol.mjs`
+ * (`sliverback/browser-protocol`); this module adds network tracking, keyboard input, steps and sessions on top.
+ *
+ * Environment: `FIREFOX_BIN`, `CHROME_BIN` (alias `CHROMIUM_BIN`) override browser discovery;
+ * `SLIVERBACK_NO_SANDBOX=1` forces Chromium `--no-sandbox` (it is also added automatically for root / containers).
  */
 
-import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
   COLLECT_OBSERVATION_PAGE_FN_SOURCE,
   formatObservationForPrompt,
 } from './browser_observation_collector.mjs';
+import {
+  codedError,
+  discoverBrowserBinaries,
+  noBrowserFoundError,
+  openChromiumSession,
+  openFirefoxSession,
+  sleep,
+} from './browser_protocol.mjs';
+
+// Re-exported for existing `sliverback/browser` consumers; the launch/protocol layer lives in `sliverback/browser-protocol`.
+export { discoverBrowserBinaries };
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -47,67 +62,8 @@ const MIME_BY_EXT = {
 };
 
 const MAX_NETWORK_REQUESTS = 80;
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 20000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-function firstExecutable(candidates) {
-  for (const cand of candidates) {
-    if (!cand) continue;
-    try {
-      if (fs.existsSync(cand)) {
-        const st = fs.statSync(cand);
-        if (!st.isFile()) continue;
-        if (process.platform !== 'win32') {
-          fs.accessSync(cand, fs.constants.X_OK);
-        }
-        return cand;
-      }
-    } catch {}
-  }
-  return null;
-}
-
-function findOnPath(names, env = process.env) {
-  const rawPath = String(env.PATH || env.Path || '');
-  if (!rawPath) return [];
-  const sep = process.platform === 'win32' ? ';' : ':';
-  const dirs = rawPath.split(sep).filter(Boolean);
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-  const out = [];
-  for (const dir of dirs) {
-    for (const name of names) {
-      for (const ext of exts) {
-        out.push(path.join(dir, `${name}${ext}`));
-      }
-    }
-  }
-  return out;
-}
-
-export function discoverBrowserBinaries(env = process.env) {
-  const firefox = firstExecutable([
-    env.FIREFOX_BIN,
-    '/usr/bin/firefox',
-    '/usr/bin/firefox-esr',
-    '/snap/bin/firefox',
-    '/Applications/Firefox.app/Contents/MacOS/firefox',
-    'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
-    ...findOnPath(['firefox', 'firefox-esr'], env),
-  ]);
-  const chromium = firstExecutable([
-    env.CHROME_BIN,
-    env.CHROMIUM_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/snap/bin/chromium',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    ...findOnPath(['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'], env),
-  ]);
-  return { firefox, chromium };
-}
 
 function isMetadataOrLinkLocalIp(ip) {
   const raw = String(ip || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
@@ -390,19 +346,6 @@ function createNetworkTracker(maxEntries = MAX_NETWORK_REQUESTS) {
   };
 }
 
-function deserializeBidiValue(node) {
-  if (!node || typeof node !== 'object') return node;
-  if (node.type === 'undefined' || node.type === 'null') return null;
-  if (node.type === 'string' || node.type === 'number' || node.type === 'boolean') return node.value;
-  if (node.type === 'array' && Array.isArray(node.value)) return node.value.map(deserializeBidiValue);
-  if (node.type === 'object' && Array.isArray(node.value)) {
-    const out = {};
-    for (const [k, v] of node.value) out[String(k)] = deserializeBidiValue(v);
-    return out;
-  }
-  return node.value;
-}
-
 const PRELOAD_ERROR_HOOK = `
 (function installVitaminAgentErrorCollector() {
   if (window.__vitaminAgentHooksInstalled) return;
@@ -443,9 +386,30 @@ function clampViewport(viewport) {
   return { width, height };
 }
 
+/** Accept both `viewport: { width, height }` and flat `width` / `height` (flat values win when valid). */
+function resolveViewport({ viewport, width, height } = {}) {
+  const w = Number(width);
+  const h = Number(height);
+  return clampViewport({
+    width: Number.isFinite(w) && w > 0 ? w : viewport?.width,
+    height: Number.isFinite(h) && h > 0 ? h : viewport?.height,
+  });
+}
+
+// Path segments that must never be served from a workspace (git internals, Sliverback state/secrets).
+const BLOCKED_WORKSPACE_SEGMENTS = new Set(['.git', '.sliverback']);
+
+function hasBlockedWorkspaceSegment(relPath) {
+  return String(relPath || '')
+    .split(/[\\/]+/)
+    .some((seg) => BLOCKED_WORKSPACE_SEGMENTS.has(seg.toLowerCase()));
+}
+
 function createWorkspaceFileReader(workspaceDir) {
   const resolvedWs = workspaceDir ? path.resolve(workspaceDir) : '';
   const assetMapByPath = new Map();
+  let realWs = '';
+  try { if (resolvedWs) realWs = fs.realpathSync(resolvedWs); } catch {}
 
   if (resolvedWs && fs.existsSync(resolvedWs)) {
     const assetMapFile = path.join(resolvedWs, '.sliverback', 'asset_map.json');
@@ -466,12 +430,17 @@ function createWorkspaceFileReader(workspaceDir) {
 
   const tryReadWorkspaceFile = (relPath) => {
     if (!resolvedWs || !relPath) return null;
-    const clean = String(relPath).replace(/^\/+/, '');
-    if (!clean || clean.includes('..')) return null;
+    const clean = String(relPath).replace(/^[\\/]+/, '');
+    if (!clean || clean.includes('\0')) return null;
+    const segments = clean.split(/[\\/]+/);
+    if (segments.includes('..') || hasBlockedWorkspaceSegment(clean)) return null;
     const full = path.resolve(resolvedWs, clean);
     if (!full.startsWith(resolvedWs + path.sep) && full !== resolvedWs) return null;
     try {
       if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        // Refuse symlinks that point outside the workspace
+        const realFull = fs.realpathSync(full);
+        if (realWs && !realFull.startsWith(realWs + path.sep) && realFull !== realWs) return null;
         const ext = path.extname(full).toLowerCase();
         return {
           body: fs.readFileSync(full),
@@ -482,9 +451,16 @@ function createWorkspaceFileReader(workspaceDir) {
     return null;
   };
 
-  const lookupPathname = (pathname) => {
+  const lookupPathname = (rawPathname) => {
     if (!resolvedWs) return null;
-    const mappedRel = assetMapByPath.get(pathname);
+    let pathname = String(rawPathname || '');
+    try {
+      pathname = decodeURIComponent(pathname);
+    } catch {
+      return null; // malformed percent-encoding
+    }
+    if (pathname.includes('\0') || hasBlockedWorkspaceSegment(pathname)) return null;
+    const mappedRel = assetMapByPath.get(pathname) || assetMapByPath.get(String(rawPathname || ''));
     const candidates = [];
     if (mappedRel) candidates.push(mappedRel);
     if (pathname === '/' || pathname === '') {
@@ -505,9 +481,87 @@ function createWorkspaceFileReader(workspaceDir) {
 }
 
 /**
+ * Ask the daemon whether it has live overrides relevant to `pageUrl`: either an override for the URL itself
+ * (`/v1/override` replies `{ ok, hit: true, body, ... }`, 404 when none) or any enabled published site whose
+ * origin matches (so JS/CSS-only overrides are previewed even though the HTML document is untouched).
+ */
+async function daemonHasOverridesFor({ daemonUrl, daemonToken, pageUrl, timeoutMs = 2500 }) {
+  const base = String(daemonUrl || '').trim().replace(/\/+$/, '');
+  if (!base || !pageUrl) return false;
+  const headers = {};
+  if (daemonToken) headers['X-Sliverback-Token'] = daemonToken;
+  try {
+    const ovRes = await fetch(
+      `${base}/v1/override?url=${encodeURIComponent(pageUrl)}&pageUrl=${encodeURIComponent(pageUrl)}`,
+      { headers, signal: AbortSignal.timeout(timeoutMs) }
+    );
+    if (ovRes.ok) {
+      const ov = await ovRes.json();
+      if (ov?.hit && typeof ov.body === 'string') return true;
+    }
+  } catch {}
+  try {
+    const target = new URL(pageUrl);
+    const mRes = await fetch(`${base}/v1/override-manifest`, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    if (mRes.ok) {
+      const manifest = await mRes.json();
+      for (const site of Array.isArray(manifest?.sites) ? manifest.sites : []) {
+        if (site?.enabled === false || !Array.isArray(site?.overrideUrls) || site.overrideUrls.length === 0) continue;
+        let siteOrigin = '';
+        try { siteOrigin = new URL(site.url || site.origin).origin; } catch {}
+        if (siteOrigin && siteOrigin === target.origin) return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+const PREVIEW_MAX_BODY_BYTES = 10 * 1024 * 1024;
+// Request headers forwarded upstream (cookies/authorization of the 127.0.0.1 preview origin are NOT forwarded)
+const PREVIEW_FORWARD_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language', 'range', 'if-none-match', 'if-modified-since'];
+
+function readRequestBody(req, limit = PREVIEW_MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > limit) {
+        reject(codedError('request_body_too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Build the upstream URL for a preview-server request from its raw path+query ONLY, and assert it stays on the
+ * target origin. (`new URL('//evil.example/x', origin)` would otherwise re-point the host.)
+ */
+function buildPreviewUpstreamUrl(rawReqUrl, originBase) {
+  const raw = String(rawReqUrl || '/');
+  if (!raw.startsWith('/')) throw codedError('bad_request_target', 'only origin-form request targets are accepted');
+  const hashIdx = raw.indexOf('#');
+  const noHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const qIdx = noHash.indexOf('?');
+  const rawPath = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+  const rawSearch = qIdx >= 0 ? noHash.slice(qIdx) : '';
+  const upstream = new URL(`${originBase}${rawPath}${rawSearch}`);
+  if (upstream.origin !== new URL(originBase).origin) {
+    throw codedError('upstream_origin_mismatch', 'request would leave the target origin');
+  }
+  return upstream;
+}
+
+/**
  * Ephemeral local HTTP override/preview server so an external coding agent can preview
  * local workspace edits OR active daemon overrides in headless Firefox/Chromium BEFORE
- * pushing live (`git push origin main`).
+ * pushing live (`git push origin main`). Anything not overridden is proxied to the target origin
+ * (same origin only; method + body forwarded; redirects are passed through, never followed server-side).
  */
 async function startLocalOverridePreviewServer({
   targetUrl = '',
@@ -524,14 +578,34 @@ async function startLocalOverridePreviewServer({
   const daemonBase = String(daemonUrl || '').trim().replace(/\/+$/, '');
   const daemonHeaders = {};
   if (daemonToken) daemonHeaders['X-Sliverback-Token'] = daemonToken;
+  let listenPort = 0;
+  const upstreamFailures = [];
 
   const server = http.createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      const pathname = reqUrl.pathname || '/';
+      // Refuse DNS-rebinding style requests (Host must be the loopback preview address)
+      const hostHeader = String(req.headers.host || '').toLowerCase();
+      if (hostHeader !== `127.0.0.1:${listenPort}` && hostHeader !== `localhost:${listenPort}`) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('forbidden_host');
+        return;
+      }
+
+      const method = String(req.method || 'GET').toUpperCase();
+      const isRead = method === 'GET' || method === 'HEAD';
+      const upstreamBase = targetParsed ? targetParsed.origin : 'http://127.0.0.1';
+      let upstreamUrl;
+      try {
+        upstreamUrl = buildPreviewUpstreamUrl(req.url, upstreamBase);
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end(String(err?.code || 'bad_request'));
+        return;
+      }
+      const pathname = upstreamUrl.pathname || '/';
 
       // 1. Local workspace file override (highest priority so agents preview edits BEFORE git push)
-      if (resolvedWs) {
+      if (resolvedWs && isRead) {
         const hit = lookupPathname(pathname);
         if (hit) {
           res.writeHead(200, { 'Content-Type': hit.contentType, 'X-Vitamin-Preview': 'workspace' });
@@ -541,16 +615,15 @@ async function startLocalOverridePreviewServer({
       }
 
       // 2. Daemon live override lookup (if daemonUrl + targetUrl configured)
-      if (daemonBase && targetParsed) {
-        const upstreamUrl = new URL(req.url || '/', targetParsed.origin).href;
+      if (daemonBase && targetParsed && isRead) {
         try {
           const ovResp = await fetch(
-            `${daemonBase}/v1/override?url=${encodeURIComponent(upstreamUrl)}&pageUrl=${encodeURIComponent(targetParsed.href)}`,
+            `${daemonBase}/v1/override?url=${encodeURIComponent(upstreamUrl.href)}&pageUrl=${encodeURIComponent(targetParsed.href)}`,
             { headers: daemonHeaders, signal: AbortSignal.timeout(4000) }
           );
           if (ovResp.ok) {
             const ov = await ovResp.json();
-            if (ov?.matched && typeof ov.body === 'string') {
+            if (ov?.hit && typeof ov.body === 'string') {
               res.writeHead(200, {
                 'Content-Type': ov.contentType || 'text/plain; charset=utf-8',
                 'X-Vitamin-Preview': 'daemon-override',
@@ -564,14 +637,32 @@ async function startLocalOverridePreviewServer({
 
       // 3. Upstream proxy fallback if targetUrl is present
       if (targetParsed) {
-        const upstreamUrl = new URL(req.url || '/', targetParsed.origin).href;
-        const upResp = await fetch(upstreamUrl, {
-          headers: { 'User-Agent': 'Sliverback-Preview/1.0' },
+        const body = isRead ? undefined : await readRequestBody(req);
+        const headers = { 'User-Agent': 'Sliverback-Preview/1.0' };
+        for (const name of PREVIEW_FORWARD_REQUEST_HEADERS) {
+          if (req.headers[name]) headers[name] = String(req.headers[name]);
+        }
+        if (req.headers.origin) headers.Origin = targetParsed.origin;
+        const upResp = await fetch(upstreamUrl.href, {
+          method,
+          headers,
+          ...(body && body.length ? { body } : {}),
+          redirect: 'manual',
           signal: AbortSignal.timeout(10000),
         });
         const buf = Buffer.from(await upResp.arrayBuffer());
-        const ct = upResp.headers.get('content-type') || 'application/octet-stream';
-        res.writeHead(upResp.status, { 'Content-Type': ct });
+        const outHeaders = { 'Content-Type': upResp.headers.get('content-type') || 'application/octet-stream' };
+        const location = upResp.headers.get('location');
+        if (location && upResp.status >= 300 && upResp.status < 400) {
+          let rewritten = location;
+          try {
+            const loc = new URL(location, upstreamUrl.href);
+            // Same-origin redirects stay inside the preview; cross-origin ones go straight to the browser
+            rewritten = loc.origin === targetParsed.origin ? `${loc.pathname}${loc.search}${loc.hash}` : loc.href;
+          } catch {}
+          outHeaders.Location = rewritten;
+        }
+        res.writeHead(upResp.status, outHeaders);
         res.end(buf);
         return;
       }
@@ -579,6 +670,12 @@ async function startLocalOverridePreviewServer({
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('not_found');
     } catch (err) {
+      try {
+        const failed = buildPreviewUpstreamUrl(req.url, targetParsed ? targetParsed.origin : 'http://127.0.0.1');
+        const cause = err?.cause?.code || err?.cause?.message || err?.message || String(err);
+        if (upstreamFailures.length < 100) upstreamFailures.push({ pathname: failed.pathname, error: String(cause).slice(0, 160) });
+      } catch {}
+      if (res.headersSent) { try { res.end(); } catch {} return; }
       res.writeHead(502, { 'Content-Type': 'text/plain' });
       res.end(String(err?.message || err));
     }
@@ -589,475 +686,248 @@ async function startLocalOverridePreviewServer({
     server.listen(0, '127.0.0.1', resolve);
   });
   const addr = server.address();
+  listenPort = addr.port;
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const initialPath = targetParsed ? `${targetParsed.pathname}${targetParsed.search}${targetParsed.hash}` : '/';
   return {
     previewUrl: `${baseUrl}${initialPath}`,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    upstreamFailures: () => [...upstreamFailures],
+    close: () => new Promise((resolve) => {
+      try { server.closeAllConnections?.(); } catch {}
+      server.close(() => resolve());
+    }),
   };
 }
 
+// ----------------------------------------------------------------------------
+// Keyboard: real key events (CDP Input.dispatchKeyEvent / BiDi input.performActions)
+// ----------------------------------------------------------------------------
+
+const NAMED_KEYS = (() => {
+  const t = {
+    enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r', bidi: '' },
+    tab: { key: 'Tab', code: 'Tab', keyCode: 9, bidi: '' },
+    escape: { key: 'Escape', code: 'Escape', keyCode: 27, bidi: '' },
+    backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8, bidi: '' },
+    delete: { key: 'Delete', code: 'Delete', keyCode: 46, bidi: '' },
+    insert: { key: 'Insert', code: 'Insert', keyCode: 45, bidi: '' },
+    space: { key: ' ', code: 'Space', keyCode: 32, text: ' ', bidi: ' ' },
+    arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37, bidi: '' },
+    arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38, bidi: '' },
+    arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bidi: '' },
+    arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bidi: '' },
+    home: { key: 'Home', code: 'Home', keyCode: 36, bidi: '' },
+    end: { key: 'End', code: 'End', keyCode: 35, bidi: '' },
+    pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33, bidi: '' },
+    pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34, bidi: '' },
+  };
+  t.return = t.enter;
+  t.esc = t.escape;
+  t.del = t.delete;
+  t[' '] = t.space;
+  t.left = t.arrowleft;
+  t.up = t.arrowup;
+  t.right = t.arrowright;
+  t.down = t.arrowdown;
+  for (let n = 1; n <= 12; n++) {
+    t[`f${n}`] = { key: `F${n}`, code: `F${n}`, keyCode: 111 + n, bidi: String.fromCharCode(0xe031 + n - 1) };
+  }
+  return t;
+})();
+
+const MODIFIER_KEYS = (() => {
+  const ctrl = { key: 'Control', code: 'ControlLeft', keyCode: 17, bit: 2, bidi: '' };
+  const shift = { key: 'Shift', code: 'ShiftLeft', keyCode: 16, bit: 8, bidi: '' };
+  const alt = { key: 'Alt', code: 'AltLeft', keyCode: 18, bit: 1, bidi: '' };
+  const meta = { key: 'Meta', code: 'MetaLeft', keyCode: 91, bit: 4, bidi: '' };
+  return { control: ctrl, ctrl, shift, alt, option: alt, meta, cmd: meta, command: meta };
+})();
+
+/** Parse `Enter`, `a`, `Shift+Tab`, `Control+a` into `{ mods, main }` key definitions. */
+export function parseKeySpec(rawSpec) {
+  const spec = String(rawSpec ?? '');
+  if (!spec) throw codedError('unsupported_key', 'unsupported_key: empty');
+  let parts;
+  if (spec === '+') parts = ['+'];
+  else if (spec.endsWith('++')) parts = [...spec.slice(0, -2).split('+'), '+'];
+  else parts = spec.split('+');
+  const mainName = parts.pop();
+  const mods = [];
+  for (const p of parts) {
+    const m = MODIFIER_KEYS[p.trim().toLowerCase()];
+    if (!m) throw codedError('unsupported_key', `unsupported_key: ${spec}`);
+    mods.push(m);
+  }
+  const lower = mainName.toLowerCase();
+  if (NAMED_KEYS[lower]) return { mods, main: NAMED_KEYS[lower] };
+  if (MODIFIER_KEYS[lower]) return { mods, main: MODIFIER_KEYS[lower] };
+  const chars = Array.from(mainName);
+  if (chars.length !== 1) throw codedError('unsupported_key', `unsupported_key: ${spec}`);
+  const ch = chars[0];
+  const upper = ch.toUpperCase();
+  let code = '';
+  let keyCode = ch.charCodeAt(0);
+  if (/^[a-z]$/i.test(ch)) { code = `Key${upper}`; keyCode = upper.charCodeAt(0); }
+  else if (/^[0-9]$/.test(ch)) code = `Digit${ch}`;
+  return { mods, main: { key: ch, code, keyCode, text: ch, bidi: ch } };
+}
+
 /**
- * Create a live Headless Firefox WebDriver BiDi driver instance.
+ * Create a live Headless Firefox WebDriver BiDi driver instance (built on `openFirefoxSession`).
  * Supports both ephemeral sessions and long-lived persistent sessions.
  */
-async function createFirefoxBiDiDriver({ viewport, timeoutMs = 25000, preScript = '' }) {
-  const { firefox } = discoverBrowserBinaries();
-  if (!firefox) throw new Error('firefox_binary_not_found');
-
-  const startupTimeoutMs = Math.max(5000, Number(timeoutMs) || 25000);
-  const commandTimeoutMs = Math.max(5000, Math.min(startupTimeoutMs, 30000));
-  const startupDeadline = Date.now() + startupTimeoutMs;
-  const remainingStartupMs = () => Math.max(250, startupDeadline - Date.now());
-
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-bidi-ff-'));
-  fs.writeFileSync(
-    path.join(profileDir, 'user.js'),
-    [
-      'user_pref("browser.shell.checkDefaultBrowser", false);',
-      'user_pref("browser.startup.homepage_override.mstone", "ignore");',
-      'user_pref("dom.security.https_only_mode", false);',
-      'user_pref("network.proxy.allow_hijacking_localhost", true);',
-      'user_pref("network.captive-portal-service.enabled", false);',
-      'user_pref("app.update.enabled", false);',
-      'user_pref("toolkit.telemetry.enabled", false);',
-      'user_pref("remote.active-protocols", 1);',
-    ].join('\n'),
-    'utf8'
-  );
-
-  const ff = spawn(
-    firefox,
-    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
-  );
-
-  let ws = null;
-  let msgId = 1;
-  let closed = false;
-  const pending = new Map();
-  const bidiConsoleErrors = [];
-  const bidiPageErrors = [];
-  const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
-
-  const rejectAll = (err) => {
-    for (const { reject, timer } of pending.values()) {
-      clearTimeout(timer);
-      reject(err);
-    }
-    pending.clear();
-  };
-
-  const cleanup = async () => {
-    if (closed) return;
-    closed = true;
-    rejectAll(new Error('firefox_bidi_session_closed'));
-    try {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        await Promise.race([
-          new Promise((res) => {
-            const id = msgId++;
-            const t = setTimeout(res, 400);
-            if (typeof t.unref === 'function') t.unref();
-            pending.set(id, { resolve: res, reject: res, timer: t });
-            ws.send(JSON.stringify({ id, method: 'session.end', params: {} }));
-          }),
-          new Promise((r) => setTimeout(r, 450)),
-        ]);
-      }
-    } catch {}
-    try { ws?.close(); } catch {}
-    try { ff.kill('SIGKILL'); } catch {}
-    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }); } catch {}
-  };
-
+async function createFirefoxBiDiDriver({
+  viewport,
+  timeoutMs = 25000,
+  preScript = '',
+  navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS,
+  blockExternalNetwork = false,
+}) {
+  const session = await openFirefoxSession({ viewport, timeoutMs, preScript, navigationTimeoutMs, blockExternalNetwork });
   try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('firefox_bidi_start_timeout')), Math.min(15000, remainingStartupMs()));
-      let buf = '';
-      const onData = (chunk) => {
-        buf += chunk.toString('utf8');
-        const m = buf.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/i);
-        if (m) {
-          clearTimeout(timer);
-          resolve(m[1].replace(/\/$/, '') + '/session');
-        }
-      };
-      ff.stdout.on('data', onData);
-      ff.stderr.on('data', onData);
-      ff.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`firefox_exit_${code}: ${buf.slice(-260)}`));
+    const { bidi } = session;
+    const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
+    bidi.on('network.beforeRequestSent', (p) => {
+      const req = p.request || {};
+      networkTracker.onBeforeRequest({ requestId: req.request, url: req.url || '', method: req.method || 'GET' });
+    });
+    bidi.on('network.responseCompleted', (p) => {
+      const req = p.request || {};
+      const resp = p.response || {};
+      networkTracker.onResponse({
+        requestId: req.request,
+        url: resp.url || req.url || '',
+        method: req.method || 'GET',
+        status: resp.status,
+        contentType: resp.mimeType || extractHeaderValue(resp.headers, 'content-type') || '',
       });
     });
-
-    ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('firefox_bidi_ws_timeout')), remainingStartupMs());
-      ws.onopen = () => { clearTimeout(timer); resolve(); };
-      ws.onerror = (err) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('firefox_bidi_ws_error')); };
+    bidi.on('network.fetchError', (p) => {
+      const req = p.request || {};
+      networkTracker.onFailure({ requestId: req.request, url: req.url || '' });
     });
+    await session.subscribe(['network.beforeRequestSent', 'network.responseCompleted', 'network.fetchError']);
 
-    ws.onmessage = (ev) => {
-      let d;
-      try { d = JSON.parse(String(ev.data)); } catch { return; }
-      if (d.id && pending.has(d.id)) {
-        const { resolve, reject, timer } = pending.get(d.id);
-        clearTimeout(timer);
-        pending.delete(d.id);
-        if (d.type === 'error') reject(new Error(`${d.error}: ${d.message}`));
-        else resolve(d.result);
-      } else if (d.type === 'event') {
-        const p = d.params || {};
-        if (d.method === 'log.entryAdded') {
-          const text = String(p.text || '').trim().slice(0, 240);
-          if (!text) return;
-          if (p.type === 'javascript' && p.level === 'error') {
-            bidiPageErrors.push(text);
-          } else if (p.type === 'console' && p.level === 'error') {
-            bidiConsoleErrors.push(text);
-          }
-        } else if (d.method === 'network.beforeRequestSent') {
-          const req = p.request || {};
-          networkTracker.onBeforeRequest({
-            requestId: req.request,
-            url: req.url || '',
-            method: req.method || 'GET',
-          });
-        } else if (d.method === 'network.responseCompleted') {
-          const req = p.request || {};
-          const resp = p.response || {};
-          const ct = resp.mimeType || extractHeaderValue(resp.headers, 'content-type') || '';
-          networkTracker.onResponse({
-            requestId: req.request,
-            url: resp.url || req.url || '',
-            method: req.method || 'GET',
-            status: resp.status,
-            contentType: ct,
-          });
-        } else if (d.method === 'network.fetchError') {
-          const req = p.request || {};
-          networkTracker.onFailure({
-            requestId: req.request,
-            url: req.url || '',
-          });
-        }
-      }
-    };
-    ws.onclose = () => rejectAll(new Error('firefox_bidi_ws_closed'));
-
-    const send = (method, params = {}, callTimeout = commandTimeoutMs) =>
-      new Promise((resolve, reject) => {
-        if (closed) {
-          reject(new Error('firefox_bidi_session_closed'));
-          return;
-        }
-        const id = msgId++;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`bidi_timeout: ${method}`));
-        }, Math.max(250, callTimeout));
-        pending.set(id, { resolve, reject, timer });
-        ws.send(JSON.stringify({ id, method, params }));
+    const pressKey = async (spec) => {
+      const { mods, main } = parseKeySpec(spec);
+      const actions = [];
+      for (const m of mods) actions.push({ type: 'keyDown', value: m.bidi });
+      actions.push({ type: 'keyDown', value: main.bidi ?? main.key }, { type: 'keyUp', value: main.bidi ?? main.key });
+      for (const m of [...mods].reverse()) actions.push({ type: 'keyUp', value: m.bidi });
+      await session.send('input.performActions', {
+        context: session.context,
+        actions: [{ type: 'key', id: 'sliverback-keyboard', actions }],
       });
-
-    await send('session.new', { capabilities: {} }, remainingStartupMs());
-    const tree = await send('browsingContext.getTree', {}, remainingStartupMs());
-    let context = tree?.contexts?.[0]?.context;
-    if (!context) {
-      const created = await send('browsingContext.create', { type: 'tab' }, remainingStartupMs());
-      context = created.context;
-    }
-
-    // Subscribe to BiDi console/log + network events individually so partial support never drops other subscriptions
-    for (const evName of [
-      'log.entryAdded',
-      'network.beforeRequestSent',
-      'network.responseCompleted',
-      'network.fetchError',
-    ]) {
-      try {
-        await send('session.subscribe', { events: [evName], contexts: [context] }, remainingStartupMs());
-      } catch {}
-    }
-
-    try {
-      await send('browsingContext.setViewport', { context, viewport }, remainingStartupMs());
-    } catch {}
-
-    if (preScript) {
-      try {
-        await send('script.addPreloadScript', {
-          functionDeclaration: `() => { ${preScript} }`,
-          contexts: [context],
-        }, remainingStartupMs());
-      } catch {}
-    }
-
-    const navigate = async (url) => {
-      await send('browsingContext.navigate', { context, url, wait: 'complete' });
-      await new Promise((r) => setTimeout(r, 150));
-    };
-
-    const evalJs = async (expression) => {
-      const wrapped = `(async () => JSON.stringify(await (async () => (${expression}))()))()`;
-      const r = await send('script.evaluate', {
-        expression: wrapped,
-        target: { context },
-        awaitPromise: true,
-        resultOwnership: 'none',
-      });
-      if (r.type === 'exception') {
-        throw new Error(`gecko_eval_exception: ${r.exceptionDetails?.text || 'unknown'}`);
-      }
-      const s = deserializeBidiValue(r.result);
-      return typeof s === 'string' ? JSON.parse(s) : s;
-    };
-
-    const captureScreenshot = async ({ fullPage = false } = {}) => {
-      if (fullPage) {
-        try {
-          const shot = await send('browsingContext.captureScreenshot', { context, origin: 'document' });
-          if (shot?.data) return shot.data;
-        } catch {}
-      }
-      const shot = await send('browsingContext.captureScreenshot', { context });
-      return shot?.data || '';
     };
 
     return {
       engineUsed: 'firefox',
-      navigate,
-      evalJs,
-      captureScreenshot,
-      getEngineErrors: () => ({ consoleErrors: [...bidiConsoleErrors], pageErrors: [...bidiPageErrors] }),
+      navigate: (url) => session.navigate(url),
+      evalJs: (expression) => session.evaluate(expression),
+      pressKey,
+      captureScreenshot: session.captureScreenshot,
+      getEngineErrors: session.getEngineErrors,
+      getDialogs: session.getDialogs,
       getNetworkRequests: () => networkTracker.getRequests(),
-      close: cleanup,
-      isClosed: () => closed,
+      close: session.close,
+      isClosed: session.isClosed,
     };
   } catch (err) {
-    await cleanup();
+    await session.close();
     throw err;
   }
 }
 
 /**
- * Create a live Headless Chromium CDP driver instance.
+ * Create a live Headless Chromium CDP driver instance (built on `openChromiumSession`).
  * Supports both ephemeral sessions and long-lived persistent sessions.
  */
-async function createChromiumCdpDriver({ viewport, timeoutMs = 25000, preScript = '' }) {
-  const { chromium } = discoverBrowserBinaries();
-  if (!chromium) throw new Error('chromium_binary_not_found');
-
-  const startupTimeoutMs = Math.max(5000, Number(timeoutMs) || 25000);
-  const commandTimeoutMs = Math.max(5000, Math.min(startupTimeoutMs, 30000));
-  const startupDeadline = Date.now() + startupTimeoutMs;
-  const remainingStartupMs = () => Math.max(250, startupDeadline - Date.now());
-
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-cdp-chrome-'));
-  const chrome = spawn(
-    chromium,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`,
-      `--window-size=${viewport.width},${viewport.height}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] }
-  );
-
-  let ws = null;
-  let msgId = 1;
-  let closed = false;
-  const pending = new Map();
-  const cdpConsoleErrors = [];
-  const cdpPageErrors = [];
-  const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
-
-  const rejectAll = (err) => {
-    for (const { reject, timer } of pending.values()) {
-      clearTimeout(timer);
-      reject(err);
-    }
-    pending.clear();
-  };
-
-  const cleanup = async () => {
-    if (closed) return;
-    closed = true;
-    rejectAll(new Error('chrome_session_closed'));
-    try { ws?.close(); } catch {}
-    try { chrome.kill('SIGKILL'); } catch {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }); } catch {}
-  };
-
+async function createChromiumCdpDriver({
+  viewport,
+  timeoutMs = 25000,
+  preScript = '',
+  navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS,
+  blockExternalNetwork = false,
+}) {
+  const session = await openChromiumSession({ viewport, timeoutMs, preScript, navigationTimeoutMs, blockExternalNetwork });
   try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('chrome_start_timeout')), Math.min(12000, remainingStartupMs()));
-      let stderr = '';
-      chrome.stderr.on('data', (chunk) => {
-        stderr += chunk.toString('utf8');
-        const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (m) {
-          clearTimeout(timer);
-          resolve(m[1]);
-        }
-      });
-      chrome.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`chrome_exit_${code}: ${stderr.slice(-240)}`));
-      });
-    });
-
-    ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('chrome_ws_timeout')), remainingStartupMs());
-      ws.onopen = () => { clearTimeout(timer); resolve(); };
-      ws.onerror = (err) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('chrome_ws_error')); };
-    });
-
-    ws.onmessage = (ev) => {
-      let d;
-      try { d = JSON.parse(String(ev.data)); } catch { return; }
-      if (d.id && pending.has(d.id)) {
-        const { resolve, reject, timer } = pending.get(d.id);
-        clearTimeout(timer);
-        pending.delete(d.id);
-        if (d.error) reject(new Error(d.error.message || 'cdp_error'));
-        else resolve(d.result);
-      } else if (d.method === 'Runtime.exceptionThrown') {
-        const desc = d.params?.exceptionDetails?.exception?.description || d.params?.exceptionDetails?.text || 'uncaught_exception';
-        cdpPageErrors.push(String(desc).slice(0, 240));
-      } else if (d.method === 'Runtime.consoleAPICalled' && d.params?.type === 'error') {
-        const txt = (d.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
-        if (txt) cdpConsoleErrors.push(txt.slice(0, 240));
-      } else if (d.method === 'Network.requestWillBeSent') {
-        const req = d.params?.request || {};
+    const { cdp, sessionId } = session;
+    const networkTracker = createNetworkTracker(MAX_NETWORK_REQUESTS);
+    cdp.onEvent((d) => {
+      if (d.sessionId && d.sessionId !== sessionId) return;
+      const p = d.params || {};
+      if (d.method === 'Network.requestWillBeSent') {
+        const req = p.request || {};
         networkTracker.onBeforeRequest({
-          requestId: d.params?.requestId,
+          requestId: p.requestId,
           url: req.url || '',
           method: req.method || 'GET',
           postData: req.postData || '',
         });
       } else if (d.method === 'Network.responseReceived') {
-        const resp = d.params?.response || {};
-        const ct = resp.mimeType || extractHeaderValue(resp.headers, 'content-type') || '';
+        const resp = p.response || {};
         networkTracker.onResponse({
-          requestId: d.params?.requestId,
+          requestId: p.requestId,
           url: resp.url || '',
           status: resp.status,
-          contentType: ct,
+          contentType: resp.mimeType || extractHeaderValue(resp.headers, 'content-type') || '',
         });
       } else if (d.method === 'Network.loadingFailed') {
-        networkTracker.onFailure({
-          requestId: d.params?.requestId,
-        });
+        networkTracker.onFailure({ requestId: p.requestId });
       }
-    };
-    ws.onclose = () => rejectAll(new Error('chrome_ws_closed'));
-
-    const send = (method, params = {}, sessionId = undefined, callTimeout = commandTimeoutMs) =>
-      new Promise((resolve, reject) => {
-        if (closed) {
-          reject(new Error('chrome_session_closed'));
-          return;
-        }
-        const id = msgId++;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`cdp_timeout: ${method}`));
-        }, Math.max(250, callTimeout));
-        pending.set(id, { resolve, reject, timer });
-        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-        ws.send(JSON.stringify(payload));
-      });
-
-    const { targetId } = await send('Target.createTarget', { url: 'about:blank' }, undefined, remainingStartupMs());
-    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true }, undefined, remainingStartupMs());
-    await send('Page.enable', {}, sessionId, remainingStartupMs());
-    await send('Runtime.enable', {}, sessionId, remainingStartupMs());
-    try {
-      await send('Network.enable', {}, sessionId, remainingStartupMs());
-    } catch {}
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: 1,
-      mobile: false,
-    }, sessionId, remainingStartupMs());
-
-    if (preScript) {
-      await send('Page.addScriptToEvaluateOnNewDocument', { source: preScript }, sessionId, remainingStartupMs());
+    });
+    try { await session.send('Network.enable', {}); } catch (err) {
+      if (err?.code === 'session_closed') throw err;
     }
 
-    const evalJs = async (expression) => {
-      const r = await send(
-        'Runtime.evaluate',
-        { expression, awaitPromise: true, returnByValue: true },
-        sessionId
-      );
-      if (r?.exceptionDetails) {
-        throw new Error(`chrome_eval_exception: ${r.exceptionDetails.text || r.exceptionDetails.exception?.description || 'unknown'}`);
+    const pressKey = async (spec) => {
+      const { mods, main } = parseKeySpec(spec);
+      let bits = 0;
+      for (const m of mods) {
+        bits |= m.bit;
+        await session.send('Input.dispatchKeyEvent', {
+          type: 'rawKeyDown', modifiers: bits, key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode,
+        });
       }
-      return r?.result?.value;
-    };
-
-    const navigate = async (url) => {
-      await send('Page.navigate', { url }, sessionId);
-      await new Promise((r) => setTimeout(r, 200));
-      for (let i = 0; i < 20; i++) {
-        try {
-          const rs = await evalJs('document.readyState');
-          if (rs === 'complete') break;
-        } catch {}
-        await new Promise((r) => setTimeout(r, 80));
+      const mainBit = main.bit || 0;
+      const text = (bits & ~8) ? '' : (main.text ?? '');
+      const base = {
+        modifiers: bits | mainBit, key: main.key, code: main.code, windowsVirtualKeyCode: main.keyCode,
+      };
+      await session.send('Input.dispatchKeyEvent', {
+        ...base, type: text ? 'keyDown' : 'rawKeyDown', ...(text ? { text, unmodifiedText: text } : {}),
+      });
+      await session.send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
+      for (const m of [...mods].reverse()) {
+        bits &= ~m.bit;
+        await session.send('Input.dispatchKeyEvent', {
+          type: 'keyUp', modifiers: bits, key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode,
+        });
       }
-    };
-
-    const captureScreenshot = async ({ fullPage = false } = {}) => {
-      const params = fullPage ? { format: 'png', captureBeyondViewport: true } : { format: 'png' };
-      const shot = await send('Page.captureScreenshot', params, sessionId);
-      return shot?.data || '';
     };
 
     return {
       engineUsed: 'chromium',
-      navigate,
-      evalJs,
-      captureScreenshot,
-      getEngineErrors: () => ({ consoleErrors: [...cdpConsoleErrors], pageErrors: [...cdpPageErrors] }),
+      navigate: (url) => session.navigate(url),
+      evalJs: (expression) => session.evaluate(expression),
+      pressKey,
+      captureScreenshot: session.captureScreenshot,
+      getEngineErrors: session.getEngineErrors,
+      getDialogs: session.getDialogs,
       getNetworkRequests: () => networkTracker.getRequests(),
-      close: cleanup,
-      isClosed: () => closed,
+      close: session.close,
+      isClosed: session.isClosed,
     };
   } catch (err) {
-    await cleanup();
+    await session.close();
     throw err;
   }
 }
 
-async function withFirefoxBiDiSession(opts, fn) {
-  const driver = await createFirefoxBiDiDriver(opts);
-  try {
-    return await fn(driver);
-  } finally {
-    await driver.close();
-  }
-}
-
-async function withChromiumCdpSession(opts, fn) {
-  const driver = await createChromiumCdpDriver(opts);
-  try {
-    return await fn(driver);
-  } finally {
-    await driver.close();
-  }
-}
-
+/**
+ * Launch a driver for `engine` ('firefox' | 'chromium' | 'auto'). In 'auto' mode Firefox is preferred and
+ * Chromium is used ONLY when Firefox cannot be launched/connected (never after steps have run).
+ */
 async function createDriverForEngine(engine, opts) {
   const normEngine = String(engine || 'auto').trim().toLowerCase();
   if (normEngine === 'firefox' || normEngine === 'gecko') {
@@ -1078,7 +948,7 @@ async function createDriverForEngine(engine, opts) {
   if (bins.chromium) {
     return await createChromiumCdpDriver(opts);
   }
-  throw new Error('no_headless_browser_found: install firefox or chromium');
+  throw noBrowserFoundError(bins);
 }
 
 function buildResolveElementJs(ref, selector) {
@@ -1125,7 +995,7 @@ function buildResolveElementJs(ref, selector) {
   })()`;
 }
 
-async function executeStep(step, { navigate, evalJs }) {
+async function executeStep(step, { navigate, evalJs, pressKey }) {
   const action = String(step?.action || '').trim().toLowerCase();
   let ref = step?.ref ? String(step.ref).trim() : '';
   let selector = step?.selector ? String(step.selector).trim() : '';
@@ -1272,21 +1142,45 @@ async function executeStep(step, { navigate, evalJs }) {
     const key = String(step?.key || step?.value || 'Enter');
     const hasTarget = Boolean(ref || selector);
     const resolveExpr = hasTarget ? buildResolveElementJs(ref, selector) : 'null';
+    // 1. Focus the target (if any) so real key events land on it
     const res = await evalJs(`(() => {
       const target = ${JSON.stringify(hasTarget)} ? ${resolveExpr} : (document.activeElement || document.body);
       if (!target) return { ok: false, error: ${JSON.stringify(ref ? 'ref_not_found' : 'selector_not_found')} };
-      if (${JSON.stringify(hasTarget)} && typeof target.focus === 'function') target.focus();
-      const opts = { key: ${JSON.stringify(key)}, code: ${JSON.stringify(key)}, bubbles: true, cancelable: true };
-      target.dispatchEvent(new KeyboardEvent('keydown', opts));
-      target.dispatchEvent(new KeyboardEvent('keypress', opts));
-      target.dispatchEvent(new KeyboardEvent('keyup', opts));
+      if (${JSON.stringify(hasTarget)}) {
+        try { target.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch {}
+        if (typeof target.focus === 'function') target.focus();
+      }
       return { ok: true, key: ${JSON.stringify(key)}, tag: target.tagName };
     })()`);
-    await new Promise((r) => setTimeout(r, 80));
+    if (!res?.ok) return { action, ...targetMeta, ...res };
+    // 2. Dispatch trusted key events through the engine (default actions such as Enter-submit / Tab focus move run)
+    if (typeof pressKey !== 'function') return { action, ...targetMeta, ok: false, error: 'press_unsupported' };
+    try {
+      await pressKey(key);
+    } catch (err) {
+      if (err?.code === 'session_closed') throw err;
+      return { action, ...targetMeta, ok: false, error: String(err?.message || err) };
+    }
+    await sleep(80);
     return { action, ...targetMeta, ...res };
   }
 
   return { action, ok: false, error: `unsupported_step_action:${action || 'empty'}` };
+}
+
+/** Run one step; any exception (stale context, dialog, navigation error, ...) becomes `{ ok: false, error }`. */
+async function runStepSafely(step, ctx) {
+  try {
+    return await executeStep(step, ctx);
+  } catch (err) {
+    const action = String(step?.action || '').trim().toLowerCase();
+    return {
+      action,
+      ok: false,
+      error: String(err?.message || err),
+      ...(err?.code ? { errorCode: err.code } : {}),
+    };
+  }
 }
 
 function dedupeStrings(arr) {
@@ -1305,7 +1199,7 @@ function dedupeStrings(arr) {
  * In-page evaluation script that runs `browser_observation_v1` AND stamps stable `@e1..@eN`
  * WeakRef handles into `window.__vitaminRefs` without mutating any DOM attributes.
  */
-function buildSnapshotAndRefStampScript(maxElements = 60) {
+function buildSnapshotAndRefStampScript(maxElements = 60, { drainErrors = false } = {}) {
   const limit = Math.max(1, Math.min(120, Number(maxElements) || 60));
   return `(() => {
     const obs = (${COLLECT_OBSERVATION_PAGE_FN_SOURCE})({ maxElements: ${limit} });
@@ -1486,8 +1380,8 @@ function buildSnapshotAndRefStampScript(maxElements = 60) {
     return {
       url: location.href || '',
       title: document.title || '',
-      consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors : [],
-      pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors : [],
+      consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? (${JSON.stringify(drainErrors)} ? window.__vitaminAgentConsoleErrors.splice(0) : window.__vitaminAgentConsoleErrors.slice()) : [],
+      pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? (${JSON.stringify(drainErrors)} ? window.__vitaminAgentPageErrors.splice(0) : window.__vitaminAgentPageErrors.slice()) : [],
       obs,
       refs,
     };
@@ -1521,14 +1415,17 @@ const persistentSessions = new Map();
 export async function openPersistentBrowserSession({
   url = '',
   engine = 'auto',
-  viewport = { width: 1280, height: 800 },
+  viewport,
+  width,
+  height,
   workspaceDir = '',
   daemonUrl = '',
   daemonToken = '',
   timeoutMs = 45000,
   idleTimeoutMs = 180000,
+  navigationTimeoutMs,
 } = {}) {
-  const normViewport = clampViewport(viewport);
+  const normViewport = resolveViewport({ viewport, width, height });
   const ttlMs = Math.max(0, Number(idleTimeoutMs) || 0);
   let effectiveUrl = String(url || '').trim();
 
@@ -1545,21 +1442,9 @@ export async function openPersistentBrowserSession({
 
   let previewServer = null;
   const wantsWorkspacePreview = Boolean(workspaceDir && fs.existsSync(path.resolve(workspaceDir)));
-  let wantsDaemonPreview = false;
-  if (!wantsWorkspacePreview && daemonUrl && effectiveUrl) {
-    try {
-      const headers = {};
-      if (daemonToken) headers['X-Sliverback-Token'] = daemonToken;
-      const ovRes = await fetch(
-        `${String(daemonUrl).replace(/\/+$/, '')}/v1/override?url=${encodeURIComponent(effectiveUrl)}&pageUrl=${encodeURIComponent(effectiveUrl)}`,
-        { headers, signal: AbortSignal.timeout(2500) }
-      );
-      if (ovRes.ok) {
-        const ovData = await ovRes.json();
-        if (ovData?.matched) wantsDaemonPreview = true;
-      }
-    } catch {}
-  }
+  const wantsDaemonPreview = !wantsWorkspacePreview && daemonUrl && effectiveUrl
+    ? await daemonHasOverridesFor({ daemonUrl, daemonToken, pageUrl: effectiveUrl })
+    : false;
 
   if (wantsWorkspacePreview || wantsDaemonPreview) {
     previewServer = await startLocalOverridePreviewServer({
@@ -1577,11 +1462,16 @@ export async function openPersistentBrowserSession({
       viewport: normViewport,
       timeoutMs,
       preScript: PRELOAD_ERROR_HOOK,
+      ...(navigationTimeoutMs ? { navigationTimeoutMs } : {}),
     });
     if (effectiveUrl) {
       await driver.navigate(effectiveUrl);
     }
   } catch (err) {
+    // Never leak the browser process / websocket / temp profile when startup or the first navigation fails
+    if (driver) {
+      try { await driver.close(); } catch {}
+    }
     if (previewServer) {
       try { await previewServer.close(); } catch {}
     }
@@ -1595,6 +1485,13 @@ export async function openPersistentBrowserSession({
   let currentTitle = '';
   let idleTimer = null;
   let closed = false;
+  let dialogCursor = 0;
+  const takeNewDialogs = () => {
+    const all = typeof driver.getDialogs === 'function' ? driver.getDialogs() : [];
+    const fresh = all.slice(dialogCursor);
+    dialogCursor = all.length;
+    return fresh;
+  };
 
   try {
     const initialMeta = await driver.evalJs(`({ url: location.href || '', title: document.title || '' })`);
@@ -1631,19 +1528,20 @@ export async function openPersistentBrowserSession({
 
   const assertOpen = () => {
     if (closed || driver.isClosed()) {
-      const err = new Error(`session_closed:${sessionId}`);
-      err.code = 'session_closed';
-      throw err;
+      // Browser crashed / socket dropped: release the pool slot, preview server and temp profile now
+      if (!closed) close().catch(() => {});
+      throw codedError('session_closed', `session_closed:${sessionId}`);
     }
   };
 
   const snapshot = async ({ maxElements = 60, includeScreenshot = false } = {}) => {
     assertOpen();
     touch();
-    const snapRaw = await driver.evalJs(buildSnapshotAndRefStampScript(maxElements));
+    // Errors are drained on every call so each response only reports NEW consoleErrors/pageErrors
+    const snapRaw = await driver.evalJs(buildSnapshotAndRefStampScript(maxElements, { drainErrors: true }));
     currentUrl = snapRaw?.url || currentUrl;
     currentTitle = snapRaw?.title || '';
-    const engErrors = driver.getEngineErrors();
+    const engErrors = driver.getEngineErrors({ drain: true });
     const consoleErrors = dedupeStrings([...(snapRaw?.consoleErrors || []), ...(engErrors?.consoleErrors || [])]);
     const pageErrors = dedupeStrings([...(snapRaw?.pageErrors || []), ...(engErrors?.pageErrors || [])]);
     const refs = Array.isArray(snapRaw?.refs) ? snapRaw.refs : [];
@@ -1655,6 +1553,7 @@ export async function openPersistentBrowserSession({
     if (includeScreenshot) {
       screenshotBase64 = await driver.captureScreenshot();
     }
+    const dialogs = takeNewDialogs();
     touch();
 
     return {
@@ -1669,6 +1568,7 @@ export async function openPersistentBrowserSession({
       consoleErrors,
       pageErrors,
       networkRequests,
+      ...(dialogs.length ? { dialogs } : {}),
       ...(includeScreenshot ? { screenshotBase64 } : {}),
     };
   };
@@ -1677,9 +1577,9 @@ export async function openPersistentBrowserSession({
     assertOpen();
     touch();
     const t0 = Date.now();
-    const stepRes = await executeStep(
+    const stepRes = await runStepSafely(
       { action, ref, selector, value, key, url: nextUrl, script, ms, x, y },
-      { navigate: driver.navigate, evalJs: driver.evalJs }
+      { navigate: driver.navigate, evalJs: driver.evalJs, pressKey: driver.pressKey }
     );
 
     let meta = { url: currentUrl, title: currentTitle, consoleErrors: [], pageErrors: [] };
@@ -1687,17 +1587,18 @@ export async function openPersistentBrowserSession({
       meta = await driver.evalJs(`({
         url: location.href || '',
         title: document.title || '',
-        consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors : [],
-        pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors : [],
+        consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors.splice(0) : [],
+        pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors.splice(0) : [],
       })`);
     } catch {}
 
     currentUrl = meta?.url || currentUrl;
     currentTitle = meta?.title ?? currentTitle;
-    const engErrors = driver.getEngineErrors();
+    const engErrors = driver.getEngineErrors({ drain: true });
     const consoleErrors = dedupeStrings([...(meta?.consoleErrors || []), ...(engErrors?.consoleErrors || [])]);
     const pageErrors = dedupeStrings([...(meta?.pageErrors || []), ...(engErrors?.pageErrors || [])]);
     const networkRequests = driver.getNetworkRequests();
+    const dialogs = takeNewDialogs();
     const elapsedMs = Date.now() - t0;
     touch();
 
@@ -1714,11 +1615,14 @@ export async function openPersistentBrowserSession({
       consoleErrors,
       pageErrors,
       networkRequests,
+      ...(dialogs.length ? { dialogs } : {}),
     };
   };
 
-  const screenshot = async ({ outPath = '', fullPage = false } = {}) => {
+  const screenshot = async ({ outPath = '', fullPage = false, includeBase64 } = {}) => {
     assertOpen();
+    // Agents get 100KB+ blobs otherwise: omit the base64 payload when the PNG is written to a file
+    const wantBase64 = includeBase64 === undefined ? !outPath : Boolean(includeBase64);
     touch();
     const t0 = Date.now();
     const screenshotBase64 = await driver.captureScreenshot({ fullPage: Boolean(fullPage) });
@@ -1743,7 +1647,7 @@ export async function openPersistentBrowserSession({
       elapsedMs,
       screenshotBytes,
       screenshotPath: resolvedPath,
-      screenshotBase64,
+      ...(wantBase64 ? { screenshotBase64 } : {}),
     };
   };
 
@@ -1755,7 +1659,7 @@ export async function openPersistentBrowserSession({
     createdAt,
     get lastUsedAt() { return lastUsedAt; },
     idleTimeoutMs: ttlMs,
-    get closed() { return closed; },
+    get closed() { return closed || driver.isClosed(); },
     snapshot,
     act,
     screenshot,
@@ -1770,14 +1674,22 @@ export async function openPersistentBrowserSession({
 export function getPersistentSession(sessionId) {
   if (!sessionId) return null;
   const s = persistentSessions.get(String(sessionId));
-  if (!s || s.closed) return null;
+  if (!s) return null;
+  if (s.closed) {
+    // Browser died underneath us: reclaim the slot instead of leaving a zombie in the pool
+    s.close().catch(() => {});
+    return null;
+  }
   return s;
 }
 
 export function listPersistentSessions() {
   const out = [];
-  for (const s of persistentSessions.values()) {
-    if (s.closed) continue;
+  for (const s of Array.from(persistentSessions.values())) {
+    if (s.closed) {
+      s.close().catch(() => {});
+      continue;
+    }
     out.push({
       sessionId: s.sessionId,
       engine: s.engine,
@@ -1811,23 +1723,33 @@ export async function closeAllPersistentSessions() {
  * Run a full headless browser agent session (Firefox WebDriver BiDi preferred, Chromium CDP fallback).
  *
  * Returns structured diagnostics, compact DOM/a11y observation, interactive step results,
- * captured networkRequests, and a live PNG screenshot (base64 + optional file path).
+ * captured networkRequests, and a live PNG screenshot (file path and/or base64).
+ *
+ * `ok` is true only when navigation succeeded AND every step passed (`stepsPassed`). An unreachable URL yields
+ * `{ ok: false, error: 'navigation_failed: ...', errorCode: 'navigation_failed' }`; launch failures still throw.
+ * `screenshotBase64` is omitted when `screenshotPath` is given unless `includeBase64: true`.
+ * Viewport may be passed as `viewport: { width, height }` or flat `width` / `height`.
  */
 export async function runHeadlessAgentSession({
   url = '',
   engine = 'auto',
-  viewport = { width: 1280, height: 800 },
+  viewport,
+  width,
+  height,
   steps = [],
   screenshotPath = '',
+  includeBase64,
   daemonUrl = '',
   daemonToken = '',
   workspaceDir = '',
   siteKey = '',
   timeoutMs = 25000,
+  navigationTimeoutMs,
+  blockExternalNetwork = false,
 } = {}) {
   const startedAt = Date.now();
-  const normViewport = clampViewport(viewport);
-  const normEngine = String(engine || 'auto').trim().toLowerCase();
+  const normViewport = resolveViewport({ viewport, width, height });
+  const wantBase64 = includeBase64 === undefined ? !screenshotPath : Boolean(includeBase64);
 
   let previewServer = null;
   let effectiveUrl = String(url || '').trim();
@@ -1845,21 +1767,9 @@ export async function runHeadlessAgentSession({
 
   // If workspaceDir is provided (or daemonUrl has active overrides for this URL), spin up an ephemeral preview server
   const wantsWorkspacePreview = Boolean(workspaceDir && fs.existsSync(path.resolve(workspaceDir)));
-  let wantsDaemonPreview = false;
-  if (!wantsWorkspacePreview && daemonUrl && effectiveUrl) {
-    try {
-      const headers = {};
-      if (daemonToken) headers['X-Sliverback-Token'] = daemonToken;
-      const ovRes = await fetch(
-        `${String(daemonUrl).replace(/\/+$/, '')}/v1/override?url=${encodeURIComponent(effectiveUrl)}&pageUrl=${encodeURIComponent(effectiveUrl)}`,
-        { headers, signal: AbortSignal.timeout(2500) }
-      );
-      if (ovRes.ok) {
-        const ovData = await ovRes.json();
-        if (ovData?.matched) wantsDaemonPreview = true;
-      }
-    } catch {}
-  }
+  const wantsDaemonPreview = !wantsWorkspacePreview && daemonUrl && effectiveUrl
+    ? await daemonHasOverridesFor({ daemonUrl, daemonToken, pageUrl: effectiveUrl })
+    : false;
 
   if (wantsWorkspacePreview || wantsDaemonPreview) {
     previewServer = await startLocalOverridePreviewServer({
@@ -1878,123 +1788,167 @@ export async function runHeadlessAgentSession({
     throw err;
   }
 
-  const runWithDriver = async (driverFn) =>
-    driverFn({ viewport: normViewport, timeoutMs, preScript: PRELOAD_ERROR_HOOK }, async ({
-      engineUsed,
-      navigate,
-      evalJs,
-      captureScreenshot,
-      getEngineErrors,
-      getNetworkRequests,
-    }) => {
+  let entryPathname = '/';
+  try { entryPathname = new URL(effectiveUrl).pathname || '/'; } catch {}
+
+  const runSession = async (driver) => {
+    const { engineUsed, navigate, evalJs, pressKey, captureScreenshot, getEngineErrors, getNetworkRequests } = driver;
+    const safeEval = async (expr, fallback = null) => {
+      try { return await evalJs(expr); } catch { return fallback; }
+    };
+
+    let navigationError = null;
+    try {
       await navigate(effectiveUrl);
-
-      const stepResults = [];
-      const stepList = Array.isArray(steps) ? steps : [];
-      for (let i = 0; i < stepList.length; i++) {
-        const stepRes = await executeStep(stepList[i], { navigate, evalJs });
-        stepResults.push({ index: i, ...stepRes });
+      const upstreamFailure = previewServer?.upstreamFailures().find((f) => f.pathname === entryPathname);
+      if (upstreamFailure) {
+        throw codedError('navigation_failed', `navigation_failed: upstream_unreachable ${url || effectiveUrl} (${upstreamFailure.error})`);
       }
+    } catch (err) {
+      navigationError = err;
+    }
 
-      const pageMeta = await evalJs(`(() => {
-        const scrollWidth = Math.max(
-          document.documentElement ? document.documentElement.scrollWidth : 0,
-          document.body ? document.body.scrollWidth : 0
-        );
-        const innerWidth = window.innerWidth || ${normViewport.width};
-        return {
-          title: document.title || '',
-          url: location.href || '',
-          userAgent: navigator.userAgent || '',
-          overflowX: Math.max(0, Math.round(scrollWidth - innerWidth)),
-          scrollWidth: Math.round(scrollWidth),
-          innerWidth: Math.round(innerWidth),
-          consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors : [],
-          pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors : [],
-        };
-      })()`);
+    const stepResults = [];
+    const stepList = Array.isArray(steps) ? steps : [];
+    if (!navigationError) {
+      for (let i = 0; i < stepList.length; i++) {
+        const stepRes = await runStepSafely(stepList[i], { navigate, evalJs, pressKey });
+        stepResults.push({ index: i, ...stepRes });
+        if (stepRes.errorCode === 'session_closed') {
+          for (let j = i + 1; j < stepList.length; j++) {
+            stepResults.push({
+              index: j,
+              action: String(stepList[j]?.action || '').trim().toLowerCase(),
+              ok: false,
+              error: 'session_closed',
+              errorCode: 'session_closed',
+            });
+          }
+          break;
+        }
+      }
+    }
 
-      let observation = null;
-      let observationSummary = '';
+    const pageMeta = navigationError ? null : await safeEval(`(() => {
+      const scrollWidth = Math.max(
+        document.documentElement ? document.documentElement.scrollWidth : 0,
+        document.body ? document.body.scrollWidth : 0
+      );
+      const innerWidth = window.innerWidth || ${normViewport.width};
+      return {
+        title: document.title || '',
+        url: location.href || '',
+        userAgent: navigator.userAgent || '',
+        overflowX: Math.max(0, Math.round(scrollWidth - innerWidth)),
+        scrollWidth: Math.round(scrollWidth),
+        innerWidth: Math.round(innerWidth),
+        consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors : [],
+        pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors : [],
+      };
+    })()`);
+
+    let observation = null;
+    let observationSummary = '';
+    if (!navigationError) {
       try {
         observation = await evalJs(`(${COLLECT_OBSERVATION_PAGE_FN_SOURCE})({ maxElements: 60 })`);
         observationSummary = formatObservationForPrompt(observation, { maxChars: 3600, maxElements: 40 });
       } catch {
         observation = null;
       }
-
-      const screenshotBase64 = await captureScreenshot();
-      let resolvedScreenshotPath = null;
-      let screenshotBytes = 0;
-      if (screenshotBase64) {
-        const pngBuf = Buffer.from(screenshotBase64, 'base64');
-        screenshotBytes = pngBuf.length;
-        if (screenshotPath) {
-          resolvedScreenshotPath = path.resolve(screenshotPath);
-          fs.mkdirSync(path.dirname(resolvedScreenshotPath), { recursive: true });
-          fs.writeFileSync(resolvedScreenshotPath, pngBuf);
-        }
-      }
-
-      const engErrors = getEngineErrors();
-      const consoleErrors = dedupeStrings([...(pageMeta?.consoleErrors || []), ...(engErrors?.consoleErrors || [])]);
-      const pageErrors = dedupeStrings([...(pageMeta?.pageErrors || []), ...(engErrors?.pageErrors || [])]);
-      const networkRequests = typeof getNetworkRequests === 'function' ? getNetworkRequests() : [];
-      const stepsPassed = stepResults.every((s) => s.ok);
-      const elapsedMs = Date.now() - startedAt;
-
-      return {
-        ok: true,
-        engineUsed,
-        title: pageMeta?.title || '',
-        url: pageMeta?.url || effectiveUrl,
-        requestedUrl: url || effectiveUrl,
-        ...(siteKey ? { siteKey } : {}),
-        ...(previewServer ? { previewMode: wantsWorkspacePreview ? 'workspace' : 'daemon-override' } : {}),
-        userAgent: pageMeta?.userAgent || '',
-        consoleErrors,
-        pageErrors,
-        networkRequests,
-        overflowX: Number(pageMeta?.overflowX || 0),
-        observation,
-        observationSummary,
-        stepResults,
-        stepsPassed,
-        screenshotPath: resolvedScreenshotPath,
-        screenshotBase64,
-        metrics: {
-          elapsedMs,
-          engineUsed,
-          viewport: normViewport,
-          screenshotBytes,
-          scrollWidth: pageMeta?.scrollWidth || normViewport.width,
-          innerWidth: pageMeta?.innerWidth || normViewport.width,
-        },
-      };
-    });
-
-  try {
-    if (normEngine === 'firefox' || normEngine === 'gecko') {
-      return await runWithDriver(withFirefoxBiDiSession);
     }
-    if (normEngine === 'chromium' || normEngine === 'chrome') {
-      return await runWithDriver(withChromiumCdpSession);
-    }
-    // engine === 'auto': prefer Firefox WebDriver BiDi, fallback to Chromium CDP
-    const bins = discoverBrowserBinaries();
-    if (bins.firefox) {
+
+    let screenshotBase64 = '';
+    let screenshotError = '';
+    if (!navigationError) {
       try {
-        return await runWithDriver(withFirefoxBiDiSession);
-      } catch (ffErr) {
-        if (!bins.chromium) throw ffErr;
-        return await runWithDriver(withChromiumCdpSession);
+        screenshotBase64 = await captureScreenshot();
+      } catch (err) {
+        screenshotError = String(err?.message || err);
       }
     }
-    if (bins.chromium) {
-      return await runWithDriver(withChromiumCdpSession);
+    let resolvedScreenshotPath = null;
+    let screenshotBytes = 0;
+    if (screenshotBase64) {
+      const pngBuf = Buffer.from(screenshotBase64, 'base64');
+      screenshotBytes = pngBuf.length;
+      if (screenshotPath) {
+        resolvedScreenshotPath = path.resolve(screenshotPath);
+        fs.mkdirSync(path.dirname(resolvedScreenshotPath), { recursive: true });
+        fs.writeFileSync(resolvedScreenshotPath, pngBuf);
+      }
     }
-    throw new Error('no_headless_browser_found: install firefox or chromium');
+
+    const engErrors = getEngineErrors();
+    const consoleErrors = dedupeStrings([...(pageMeta?.consoleErrors || []), ...(engErrors?.consoleErrors || [])]);
+    const pageErrors = dedupeStrings([...(pageMeta?.pageErrors || []), ...(engErrors?.pageErrors || [])]);
+    const networkRequests = typeof getNetworkRequests === 'function' ? getNetworkRequests() : [];
+    const dialogs = typeof driver.getDialogs === 'function' ? driver.getDialogs() : [];
+    const stepsPassed = stepResults.every((s) => s.ok);
+    const sessionLost = driver.isClosed() && !navigationError;
+    const elapsedMs = Date.now() - startedAt;
+
+    let error = '';
+    let errorCode = '';
+    if (navigationError) {
+      error = String(navigationError.message || navigationError);
+      errorCode = navigationError.code || 'navigation_failed';
+    } else if (sessionLost) {
+      error = 'session_closed: browser exited during session';
+      errorCode = 'session_closed';
+    } else if (screenshotError) {
+      error = `screenshot_failed: ${screenshotError}`;
+      errorCode = 'screenshot_failed';
+    }
+    const ok = !navigationError && !sessionLost && !screenshotError && stepsPassed;
+
+    return {
+      ok,
+      ...(error ? { error, errorCode } : {}),
+      engineUsed,
+      title: pageMeta?.title || '',
+      url: pageMeta?.url || effectiveUrl,
+      requestedUrl: url || effectiveUrl,
+      ...(siteKey ? { siteKey } : {}),
+      ...(previewServer ? { previewMode: wantsWorkspacePreview ? 'workspace' : 'daemon-override' } : {}),
+      userAgent: pageMeta?.userAgent || '',
+      consoleErrors,
+      pageErrors,
+      ...(dialogs.length ? { dialogs } : {}),
+      networkRequests,
+      overflowX: Number(pageMeta?.overflowX || 0),
+      observation,
+      observationSummary,
+      stepResults,
+      stepsPassed,
+      screenshotPath: resolvedScreenshotPath,
+      ...(wantBase64 && !navigationError ? { screenshotBase64 } : {}),
+      metrics: {
+        elapsedMs,
+        engineUsed,
+        viewport: normViewport,
+        screenshotBytes,
+        scrollWidth: pageMeta?.scrollWidth || normViewport.width,
+        innerWidth: pageMeta?.innerWidth || normViewport.width,
+      },
+    };
+  };
+
+  let driver = null;
+  try {
+    // Engine fallback (auto: Firefox -> Chromium) happens ONLY while launching, never after steps have run.
+    driver = await createDriverForEngine(engine, {
+      viewport: normViewport,
+      timeoutMs,
+      preScript: PRELOAD_ERROR_HOOK,
+      blockExternalNetwork,
+      ...(navigationTimeoutMs ? { navigationTimeoutMs } : {}),
+    });
+    return await runSession(driver);
   } finally {
+    if (driver) {
+      try { await driver.close(); } catch {}
+    }
     if (previewServer) {
       try { await previewServer.close(); } catch {}
     }
@@ -2275,7 +2229,9 @@ export async function runVisualDiffCheck({
   url = '',
   workspaceDir = '',
   engine = 'auto',
-  viewport = { width: 1280, height: 800 },
+  viewport,
+  width,
+  height,
   steps = [],
   outDir = '',
   daemonUrl = '',
@@ -2286,23 +2242,43 @@ export async function runVisualDiffCheck({
     url,
     engine,
     viewport,
+    width,
+    height,
     steps,
     workspaceDir: '',
     daemonUrl: '',
     daemonToken: '',
     timeoutMs,
+    includeBase64: true,
   });
+  const sessionFailure = (side, r) => ({
+    ok: false,
+    error: r.error || 'screenshot_failed',
+    errorCode: r.errorCode || 'screenshot_failed',
+    side,
+    url: url || r.url,
+    engine: r.engineUsed || engine,
+  });
+  if (beforeRes.errorCode === 'navigation_failed' || beforeRes.errorCode === 'session_closed' || !beforeRes.screenshotBase64) {
+    return sessionFailure('before', beforeRes);
+  }
 
   const afterRes = await runHeadlessAgentSession({
     url,
     engine: beforeRes.engineUsed || engine,
     viewport,
+    width,
+    height,
     steps,
     workspaceDir,
     daemonUrl,
     daemonToken,
     timeoutMs,
+    includeBase64: true,
   });
+  if (afterRes.errorCode === 'navigation_failed' || afterRes.errorCode === 'session_closed' || !afterRes.screenshotBase64) {
+    return sessionFailure('after', afterRes);
+  }
 
   const beforeBuf = Buffer.from(beforeRes.screenshotBase64 || '', 'base64');
   const afterBuf = Buffer.from(afterRes.screenshotBase64 || '', 'base64');
@@ -2376,6 +2352,7 @@ export async function runVisualDiffCheck({
       ...(afterPath ? { pngPath: afterPath } : {}),
       pngBase64: afterRes.screenshotBase64,
     },
+    stepsPassed: { before: beforeRes.stepsPassed, after: afterRes.stepsPassed },
     regressions: {
       newConsoleErrors,
       newFailedRequests,
@@ -2403,15 +2380,33 @@ function isTextContentType(ct) {
 }
 
 /**
+ * Key under which a trace stores/serves a resource: `pathname` plus the (secret-redacted) query string, so
+ * `/app.js?v=1` and `/app.js?v=2` are distinct entries. Recording and replay normalise identically.
+ */
+function traceResourceKey(rawPathname, rawSearch = '') {
+  const pathname = rawPathname || '/';
+  if (!rawSearch || rawSearch === '?') return pathname;
+  try {
+    const scrubbed = new URL(scrubSensitiveUrl(new URL(`http://trace.invalid${pathname}${rawSearch}`).href));
+    return `${pathname}${scrubbed.search}`;
+  } catch {
+    return `${pathname}${rawSearch}`;
+  }
+}
+
+/**
  * Record an offline deterministic `vitamin_trace_v1` bundle of a live URL,
- * including HTML, same-origin resources, DOM observation, networkRequests,
- * consoleErrors, and optional screenshot, with secrets/tokens scrubbed.
+ * including HTML, same-origin resources (keyed by pathname+search, stored verbatim), DOM observation,
+ * networkRequests, consoleErrors, and optional screenshot. Secret scrubbing applies to metadata only
+ * (URLs, console output, observation text); asset bodies are never rewritten so recorded JS/HTML stays valid.
  */
 export async function recordSiteTrace({
   url = '',
   outPath = '',
   engine = 'auto',
-  viewport = { width: 1280, height: 800 },
+  viewport,
+  width,
+  height,
   includeScreenshot = true,
   daemonUrl = '',
   daemonToken = '',
@@ -2425,7 +2420,7 @@ export async function recordSiteTrace({
     throw err;
   }
   const parsedUrl = check.parsed;
-  const normViewport = clampViewport(viewport);
+  const normViewport = resolveViewport({ viewport, width, height });
 
   const driver = await createDriverForEngine(engine, {
     viewport: normViewport,
@@ -2444,7 +2439,20 @@ export async function recordSiteTrace({
   let networkRequests = [];
 
   try {
-    await driver.navigate(parsedUrl.href);
+    try {
+      await driver.navigate(parsedUrl.href);
+    } catch (navErr) {
+      if (navErr?.code === 'navigation_failed' || navErr?.code === 'navigation_timeout') {
+        return {
+          ok: false,
+          error: String(navErr.message || navErr),
+          errorCode: navErr.code,
+          url: scrubSensitiveUrl(parsedUrl.href),
+          engine: engineUsed,
+        };
+      }
+      throw navErr;
+    }
     const pageData = await driver.evalJs(`(() => {
       const assets = [];
       const pushUrl = (u) => {
@@ -2494,7 +2502,7 @@ export async function recordSiteTrace({
     let u;
     try { u = new URL(targetHref); } catch { return null; }
     if (u.origin !== parsedUrl.origin) return null;
-    const keyPath = u.pathname || '/';
+    const keyPath = traceResourceKey(u.pathname, u.search);
     if (resources[keyPath]) return resources[keyPath];
 
     // Prefer daemon override if daemonUrl supplied
@@ -2506,11 +2514,11 @@ export async function recordSiteTrace({
         );
         if (ovRes.ok) {
           const ov = await ovRes.json();
-          if (ov?.matched && typeof ov.body === 'string') {
+          if (ov?.hit && typeof ov.body === 'string') {
             const rec = {
               status: 200,
               contentType: ov.contentType || 'text/plain; charset=utf-8',
-              body: scrubSensitiveText(ov.body),
+              body: ov.body,
             };
             resources[keyPath] = rec;
             return rec;
@@ -2530,7 +2538,7 @@ export async function recordSiteTrace({
         rec = {
           status: resp.status,
           contentType: ct,
-          body: scrubSensitiveText(buf.toString('utf8')),
+          body: buf.toString('utf8'),
         };
       } else {
         rec = {
@@ -2551,8 +2559,8 @@ export async function recordSiteTrace({
   if (mainRec && typeof mainRec.body === 'string' && !mainRec.encoding) {
     rawHtml = mainRec.body;
   } else {
-    rawHtml = scrubSensitiveText(renderedHtml);
-    resources[parsedUrl.pathname || '/'] = {
+    rawHtml = renderedHtml;
+    resources[traceResourceKey(parsedUrl.pathname, parsedUrl.search)] = {
       status: 200,
       contentType: 'text/html; charset=utf-8',
       body: rawHtml,
@@ -2583,6 +2591,7 @@ export async function recordSiteTrace({
     url: scrubSensitiveUrl(parsedUrl.href),
     origin: parsedUrl.origin,
     pathname: parsedUrl.pathname || '/',
+    search: parsedUrl.search ? traceResourceKey('/', parsedUrl.search).slice(1) : '',
     engine: engineUsed,
     html: rawHtml,
     resources,
@@ -2609,17 +2618,24 @@ export async function recordSiteTrace({
 }
 
 /**
- * Replay a recorded `vitamin_trace_v1` bundle 100% offline in a local HTTP server
- * (optionally overlaid with local `workspaceDir` edits), with ZERO network calls to the original origin.
+ * Replay a recorded `vitamin_trace_v1` bundle offline from a local HTTP server
+ * (optionally overlaid with local `workspaceDir` edits). The local server never proxies upstream, and the
+ * browser is launched with all non-loopback network access blocked (blackhole proxy), so absolute URLs to the
+ * original origin or third parties fail instead of silently hitting the live network.
+ * `screenshotPath` is accepted as an alias of `outPath`; viewport may be flat `width` / `height`.
  */
 export async function replaySiteTrace({
   tracePath = '',
   traceObj = null,
   workspaceDir = '',
   engine = 'auto',
-  viewport = { width: 1280, height: 800 },
+  viewport,
+  width,
+  height,
   steps = [],
   outPath = '',
+  screenshotPath = '',
+  includeBase64,
   timeoutMs = 30000,
 } = {}) {
   let trace = traceObj;
@@ -2653,8 +2669,8 @@ export async function replaySiteTrace({
         }
       }
 
-      // 2. Recorded resource match
-      const rec = resources[pathname];
+      // 2. Recorded resource match (pathname+search first, then pathname-only for older traces)
+      const rec = resources[traceResourceKey(pathname, reqUrl.search)] || resources[pathname];
       if (rec) {
         const ct = rec.contentType || 'application/octet-stream';
         const status = Number(rec.status) || 200;
@@ -2688,15 +2704,20 @@ export async function replaySiteTrace({
   });
 
   const port = offlineServer.address().port;
-  const replayUrl = `http://127.0.0.1:${port}${entryPath.startsWith('/') ? entryPath : `/${entryPath}`}`;
+  const entrySearch = typeof trace.search === 'string' ? trace.search : '';
+  const replayUrl = `http://127.0.0.1:${port}${entryPath.startsWith('/') ? entryPath : `/${entryPath}`}${entrySearch}`;
 
   try {
     const result = await runHeadlessAgentSession({
       url: replayUrl,
       engine,
       viewport,
+      width,
+      height,
       steps,
-      screenshotPath: outPath,
+      screenshotPath: outPath || screenshotPath,
+      ...(includeBase64 === undefined ? {} : { includeBase64 }),
+      blockExternalNetwork: true,
       timeoutMs,
     });
     return {
@@ -2707,6 +2728,9 @@ export async function replaySiteTrace({
       ...(resolvedWs ? { workspaceDir: resolvedWs } : {}),
     };
   } finally {
-    await new Promise((resolve) => offlineServer.close(() => resolve()));
+    await new Promise((resolve) => {
+      try { offlineServer.closeAllConnections?.(); } catch {}
+      offlineServer.close(() => resolve());
+    });
   }
 }

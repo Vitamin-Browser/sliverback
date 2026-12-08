@@ -4,17 +4,118 @@
  * Exports and imports portable `.sliverback.patch` bundles built on standard
  * `git format-patch` + `git am --3way`, prefixed with a tiny Sliverback metadata header
  * recording the target site URL, siteKey, and base snapshot revision.
+ *
+ * Supports:
+ *   - Local files AND remote `https://` URLs (e.g. GitHub Gists, with size cap & timeout)
+ *   - `--dry-run` diff preview (files, insertions, deletions, commit subjects)
+ *   - Automatic Mode C security & syntax audit before committing imported edits
  */
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { scanPatchSecurity } from './ast_three_way_merge.mjs';
+import { runPrePushVerificationGate } from './reverse_splice_engine.mjs';
 
 const HEADER_PREFIX = '# sliverback-patch-v1 ';
+const MAX_REMOTE_PATCH_BYTES = 2 * 1024 * 1024;
+
+function isGitWorkTree(dir) {
+  try {
+    return execFileSync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function isRemotePatchUrl(target) {
+  return /^https?:\/\//i.test(String(target || '').trim());
+}
+
+export function summarizeGitPatch(gitPatch) {
+  const lines = String(gitPatch || '').split(/\r?\n/);
+  const subjects = [];
+  const files = new Set();
+  let insertions = 0;
+  let deletions = 0;
+  let curFile = '';
+  const addedJsLines = [];
+
+  for (const line of lines) {
+    if (line.startsWith('Subject: ')) {
+      subjects.push(line.slice(9).replace(/^\[PATCH[^\]]*\]\s*/, '').trim());
+    } else if (line.startsWith('+++ b/')) {
+      curFile = line.slice(6).trim();
+      files.add(curFile);
+    } else if (line.startsWith('--- a/') && !curFile) {
+      const f = line.slice(6).trim();
+      if (f && f !== '/dev/null') files.add(f);
+    } else if (line.startsWith('+') && !line.startsWith('+++')) {
+      insertions++;
+      if (/\.(?:m|c)?jsx?$/i.test(curFile)) addedJsLines.push(line.slice(1));
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      deletions++;
+    }
+  }
+
+  return {
+    commits: subjects.length || (String(gitPatch || '').match(/^From [0-9a-f]{40} /gm) || []).length,
+    subjects,
+    files: [...files].sort(),
+    insertions,
+    deletions,
+    addedJsSnippet: addedJsLines.join('\n'),
+  };
+}
+
+export async function fetchRemoteSliverbackPatch(urlStr, {
+  timeoutMs = 15_000,
+  maxBytes = MAX_REMOTE_PATCH_BYTES,
+  fetch: customFetch = globalThis.fetch,
+} = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(urlStr || '').trim());
+  } catch {
+    return { ok: false, error: 'invalid_patch_url', detail: `Invalid URL: ${urlStr}` };
+  }
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname.toLowerCase());
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    return {
+      ok: false,
+      error: 'insecure_patch_url',
+      detail: `Refused non-HTTPS remote patch URL: ${parsed.href} (use https:// for remote patches).`,
+    };
+  }
+  let resp;
+  try {
+    resp = await customFetch(parsed.href, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { Accept: 'text/plain, text/x-diff, */*' },
+    });
+  } catch (err) {
+    return { ok: false, error: 'fetch_failed', detail: String(err?.message || err) };
+  }
+  if (!resp.ok) {
+    return { ok: false, error: 'http_error', status: resp.status, detail: `HTTP ${resp.status} fetching ${parsed.href}` };
+  }
+  const text = await resp.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, error: 'patch_too_large', detail: `Remote patch exceeds ${maxBytes} bytes.` };
+  }
+  if (!text.includes('diff --git ') && !text.startsWith(HEADER_PREFIX) && !/^From [0-9a-f]{40} /m.test(text)) {
+    return { ok: false, error: 'invalid_patch_content', detail: 'Remote URL did not return a valid Git or Sliverback patch.' };
+  }
+  return { ok: true, url: parsed.href, text };
+}
 
 export function exportSliverbackPatch({ workspaceDir = process.cwd(), outPath = '', range = '' } = {}) {
   const root = path.resolve(workspaceDir);
+  if (!isGitWorkTree(root)) {
+    return { ok: false, error: 'not_a_workspace', detail: `${root} is not a Git workspace. Run this inside a sliverback clone.` };
+  }
   const originFile = path.join(root, '.sliverback', 'origin.json');
   let originMeta = {};
   try {
@@ -23,7 +124,6 @@ export function exportSliverbackPatch({ workspaceDir = process.cwd(), outPath = 
 
   let patchRange = range;
   if (!patchRange) {
-    // Prefer diffing from origin/upstream (or root commit) to HEAD
     const candidates = ['origin/upstream..HEAD', 'origin/main..HEAD'];
     for (const cand of candidates) {
       try {
@@ -41,10 +141,16 @@ export function exportSliverbackPatch({ workspaceDir = process.cwd(), outPath = 
     }
   }
 
-  const rawPatch = execFileSync('git', ['-C', root, 'format-patch', '--stdout', patchRange], {
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  });
+  let rawPatch;
+  try {
+    rawPatch = execFileSync('git', ['-C', root, 'format-patch', '--stdout', patchRange], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    return { ok: false, error: 'export_failed', detail: String(err?.stderr || err?.message || err).trim().slice(0, 600) };
+  }
   if (!rawPatch.trim()) {
     return { ok: false, error: 'empty_patch', detail: `No commits found in range ${patchRange}` };
   }
@@ -89,16 +195,56 @@ export function parseSliverbackPatch(rawText) {
   return { meta, gitPatch };
 }
 
-export function importSliverbackPatch({ patchPath, workspaceDir = process.cwd(), push = false, env = process.env } = {}) {
+function applySliverbackPatchText({
+  rawText,
+  sourceLabel = '',
+  workspaceDir = process.cwd(),
+  push = false,
+  dryRun = false,
+  allowUnsafe = false,
+  env = process.env,
+  expectedSiteKey = '',
+} = {}) {
   const root = path.resolve(workspaceDir);
-  const absPatch = path.resolve(patchPath);
-  if (!fs.existsSync(absPatch)) {
-    return { ok: false, error: 'patch_not_found', patchPath: absPatch };
+  if (!isGitWorkTree(root)) {
+    return { ok: false, error: 'not_a_workspace', detail: `${root} is not a Git workspace. Clone the site first (sliverback clone <url>) and run this inside it.` };
   }
-  const { meta, gitPatch } = parseSliverbackPatch(fs.readFileSync(absPatch, 'utf8'));
+  const { meta, gitPatch } = parseSliverbackPatch(rawText);
   if (!gitPatch.trim()) {
-    return { ok: false, error: 'empty_patch', patchPath: absPatch };
+    return { ok: false, error: 'empty_patch', source: sourceLabel };
   }
+  const warnings = [];
+  if (meta?.siteKey && expectedSiteKey && meta.siteKey !== expectedSiteKey) {
+    warnings.push(`patch was exported from ${meta.url || meta.siteKey}, but this workspace is ${expectedSiteKey}`);
+  }
+
+  const summary = summarizeGitPatch(gitPatch);
+  const { addedJsSnippet, ...preview } = summary;
+
+  // Quick pre-apply security preview (for --dry-run)
+  if (dryRun) {
+    let secGate = { blocked: false, violations: [] };
+    if (addedJsSnippet.trim()) {
+      try { secGate = scanPatchSecurity('', addedJsSnippet); } catch {}
+    }
+    return {
+      ok: !secGate.blocked || allowUnsafe,
+      dryRun: true,
+      applied: false,
+      source: sourceLabel,
+      meta,
+      preview,
+      warnings,
+      securityBlocked: Boolean(secGate.blocked),
+      securityViolations: secGate.violations || [],
+      workspaceDir: root,
+    };
+  }
+
+  let preHead = '';
+  try {
+    preHead = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {}
 
   const tmpFile = path.join(os.tmpdir(), `sliverback-import-${process.pid}-${Date.now()}.patch`);
   fs.writeFileSync(tmpFile, gitPatch, 'utf8');
@@ -106,30 +252,133 @@ export function importSliverbackPatch({ patchPath, workspaceDir = process.cwd(),
     try {
       execFileSync('git', ['-C', root, 'am', '--3way', tmpFile], { env, encoding: 'utf8', stdio: 'pipe' });
     } catch (err) {
-      // Clean up failed am state so the user's repo isn't left broken
       try { execFileSync('git', ['-C', root, 'am', '--abort'], { env, stdio: 'ignore' }); } catch {}
       return {
         ok: false,
         error: 'patch_apply_conflict',
         detail: String(err?.stderr || err?.message || err).slice(0, 600),
         meta,
+        preview,
       };
     }
 
+    // Mode C security & syntax audit on the exact before/after modified files!
+    if (preHead) {
+      let changedFiles = [];
+      try {
+        changedFiles = execFileSync('git', ['-C', root, 'diff', '--name-only', `${preHead}..HEAD`], { env, encoding: 'utf8' })
+          .split(/\r?\n/).filter(Boolean);
+      } catch {}
+      const baseFiles = {};
+      const editedFiles = {};
+      for (const rel of changedFiles) {
+        try {
+          baseFiles[rel] = execFileSync('git', ['-C', root, 'show', `${preHead}:${rel}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+        } catch {}
+        const abs = path.join(root, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          editedFiles[rel] = fs.readFileSync(abs, 'utf8');
+        }
+      }
+      const gate = runPrePushVerificationGate({ baseFiles, editedFiles, allowUnsafe });
+      if (!gate.ok) {
+        try { execFileSync('git', ['-C', root, 'reset', '--hard', preHead], { env, stdio: 'ignore' }); } catch {}
+        return {
+          ok: false,
+          applied: false,
+          error: (gate.securityViolations || []).length ? 'security_gate_blocked' : 'mode_c_rejected',
+          detail: 'Imported patch failed Mode C security/syntax verification and was reverted cleanly. Pass --allow-unsafe only if you audited the patch.',
+          diagnostics: gate.diagnostics || [],
+          securityViolations: gate.securityViolations || [],
+          meta,
+          preview,
+          warnings,
+          workspaceDir: root,
+        };
+      }
+    }
+
     let pushed = false;
+    let pushLog = '';
     if (push) {
-      execFileSync('git', ['-C', root, 'push', 'origin', 'main'], { env, encoding: 'utf8', stdio: 'pipe' });
-      pushed = true;
+      try {
+        pushLog = execFileSync('git', ['-C', root, 'push', 'origin', 'main'], { env, encoding: 'utf8', stdio: 'pipe' });
+        pushed = true;
+      } catch (err) {
+        return {
+          ok: false,
+          error: 'push_failed',
+          applied: true,
+          detail: String(err?.stderr || err?.message || err).trim().slice(0, 1200),
+          meta,
+          preview,
+          warnings,
+          workspaceDir: root,
+        };
+      }
     }
 
     return {
       ok: true,
       applied: true,
       pushed,
+      source: sourceLabel,
       meta,
+      preview,
+      warnings,
       workspaceDir: root,
+      ...(pushLog ? { pushLog } : {}),
     };
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
+}
+
+export function importSliverbackPatch({
+  patchPath,
+  workspaceDir = process.cwd(),
+  push = false,
+  dryRun = false,
+  allowUnsafe = false,
+  env = process.env,
+  expectedSiteKey = '',
+} = {}) {
+  const absPatch = path.resolve(patchPath);
+  if (!fs.existsSync(absPatch)) {
+    return { ok: false, error: 'patch_not_found', patchPath: absPatch, detail: `No such file: ${absPatch}` };
+  }
+  return applySliverbackPatchText({
+    rawText: fs.readFileSync(absPatch, 'utf8'),
+    sourceLabel: absPatch,
+    workspaceDir,
+    push,
+    dryRun,
+    allowUnsafe,
+    env,
+    expectedSiteKey,
+  });
+}
+
+export async function importSliverbackPatchFromUrl({
+  url,
+  workspaceDir = process.cwd(),
+  push = false,
+  dryRun = false,
+  allowUnsafe = false,
+  env = process.env,
+  expectedSiteKey = '',
+  fetch: customFetch,
+} = {}) {
+  const fetched = await fetchRemoteSliverbackPatch(url, { ...(customFetch ? { fetch: customFetch } : {}) });
+  if (!fetched.ok) return fetched;
+  return applySliverbackPatchText({
+    rawText: fetched.text,
+    sourceLabel: fetched.url,
+    workspaceDir,
+    push,
+    dryRun,
+    allowUnsafe,
+    env,
+    expectedSiteKey,
+  });
 }

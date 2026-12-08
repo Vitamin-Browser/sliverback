@@ -7,6 +7,8 @@
     "webRequest",
     "webRequestBlocking",
     "webRequestFilterResponse",
+    "scripting",
+    "alarms",
     "storage",
     "tabs",
     "activeTab"
@@ -15,7 +17,7 @@
     "<all_urls>"
   ],
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["sliverback_ext_core.js", "background.js"]
   },
   "icons": {
     "16": "icons/16.png",
@@ -35,7 +37,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "sliverback@sliverback.dev",
-      "strict_min_version": "115.0"
+      "strict_min_version": "128.0"
     }
   }
 }

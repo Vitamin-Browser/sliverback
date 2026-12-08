@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Downstream/upstream repos can trigger a run against their latest main:
+  # gh api repos/Vitamin-Browser/sliverback/dispatches -f event_type=upstream-changed
+  repository_dispatch:
+    types: [upstream-changed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    env:
+      # GitHub-hosted runners ship Chrome and Firefox; their user namespaces are AppArmor-restricted.
+      SLIVERBACK_NO_SANDBOX: '1'
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Static checks (syntax, export imports, bins)
+        run: npm run check
+      - name: Build extensions
+        run: npm run build:extensions
+      - name: Tests
+        run: npm test
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-artifacts-node${{ matrix.node }}
+          path: |
+            ~/.sliverback/*.log
+            /tmp/sliverback-*/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  cross-platform:
+    name: cross-platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Static checks & extension build
+        run: npm run check && npm run build:extensions
+      - name: Fast cross-platform unit tests
+        run: npm run test:fast
+
+  package:
+    name: package (pack + install smoke test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:extensions
+      - run: npm run check:pack
+
+  sourcemedic-main:
+    # Sliverback against SourceMedic's main branch (dev-linked exactly like local development), so
+    # cross-repo breakage shows up before either package is released.
+    name: integration (sourcemedic main)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SLIVERBACK_NO_SANDBOX: '1'
+      SLIVERBACK_REQUIRE_SOURCEMEDIC: '1'
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: sliverback
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: Vitamin-Browser/sourcemedic
+          path: sourcemedic
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: sliverback/package-lock.json
+      - working-directory: sliverback
+        run: |
+          npm ci
+          npm run dev:link
+          npm run dev:status
+      - working-directory: sliverback
+        run: npm run check
+      - working-directory: sliverback
+        run: node --test test/sourcemedic_integration.test.mjs test/cli_ux_and_core.test.mjs test/store_and_git_remote.test.mjs

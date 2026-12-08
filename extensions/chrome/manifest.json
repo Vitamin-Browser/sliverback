@@ -12,6 +12,7 @@
     "debugger",
     "proxy",
     "scripting",
+    "alarms",
     "nativeMessaging"
   ],
   "host_permissions": [

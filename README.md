@@ -2,94 +2,234 @@
 
 **Treat any live website as a Git remote.**
 
-Clone a live site with `git clone sliverback://...`, recover readable source code and byte-accurate Source Maps with [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic), edit locally in Claude Code, Codex, Cursor, or your editor, and `git push origin main` to apply verified live overrides directly in your browser.
+Clone any live website with `sliverback clone` (or `git clone sliverback://...`), recover readable source code and byte-accurate Source Maps via [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic), edit locally in Claude Code, Codex, Cursor, or your editor, verify visually in a real browser, and `git push` live overrides straight into Chrome or Firefox—with CSS hot-swap, security gating, 3-way AST rebasing, and instant rollback.
+
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="Sliverback live workflow: clone a live website, edit locally, git push live overrides, and hot-swap CSS without losing SPA state" width="960" />
+</p>
+
+---
+
+## Why Sliverback?
+
+DevTools overrides are fragile, userscripts fight minified bundles, and coding agents have no clean way to read, edit, and verify live websites. **Sliverback turns the live web into a normal Git repository** so both humans and coding agents can work with tools they already master:
+
+- **Prototype fixes on live production apps** without waiting for local stacks, Docker compose, or staging deploys—then share your exact commits as a `.sliverback.patch` file.
+- **Customize tools you use every day**: add keyboard shortcuts, declutter noisy banners, ship dark mode, or patch broken third-party UIs—surviving reloads, SRI hashes, CSP headers, and even upstream asset-hash redeploys.
+- **Give coding agents superpowers on live sites**: Claude Code, OpenAI Codex, Antigravity, Cursor, and Aider get a clean Git repo with a generated `AGENTS.md` map, headless `verify` / `screenshot` / `diff` commands, live browser error logs, and pre-push syntax & security verification.
+- **Keep untouched production code intact**: Mode A surgical splicing reverse-maps *only* your edited functions back through the bidirectional symbol table, leaving the rest of the site's production bundle byte-for-byte identical.
+
+<p align="center">
+  <img src="docs/assets/before-after.png" alt="Before and after live browser comparison showing Sliverback overrides and the closed Shadow DOM corner pill" width="960" />
+</p>
+
+---
+
+## Installation & 60-Second Quickstart
+
+**Requirements:** Node.js 22+, Git, and Google Chrome/Chromium or Firefox 145+.
 
 ```bash
-# 0. One-time check & agent skill install
+# Install globally (puts `sliverback` and `git-remote-sliverback` on your PATH)
+npm install -g sliverback
+# Or run on demand: npx sliverback --help
+```
+
+```bash
+# 0. One-time check & optional coding-agent SKILL.md install
 sliverback setup --install-skill
 
-# 1. Clone any live website as a Git repo (auto-starts daemon; sibling CDN subdomains auto-included)
+# 1. Clone any live website as a Git repository (auto-starts local daemon)
 sliverback clone https://example.com ./example-site
 cd example-site
 
 # 2. Open the live site in a managed Chromium or Firefox window (auto-detects site from cwd)
-sliverback open                     # or: sliverback open --engine firefox
+sliverback open                      # or: sliverback open --engine firefox
 
-# 3. Edit locally (manually or with Claude Code / Codex / Cursor), verify, then push live
+# 3. Edit files under src/, styles/, or index.html — manually or with your coding agent
+#    Verify headless before pushing:
 sliverback verify
 sliverback diff --out-dir ./diff
-git add -A && git commit -m "Improve layout and add keyboard shortcuts"
-git push origin main                # CSS-only edits hot-swap in-place; JS edits reload & ack!
 
-# 4. Roll back anytime
-sliverback rollback-publication
+# 4. Publish live into your open browser
+sliverback push -m "Add dark mode and keyboard shortcuts"
+#    (or standard Git: git add -A && git commit -m "..." && git push origin main)
+#    • CSS-only edits hot-swap <link> stylesheets in place — zero reload, SPA state preserved!
+#    • JS/HTML edits reload matching tabs and wait for real browser acknowledgement.
+
+# 5. Add extra routes, sync upstream redeploys, or roll back anytime
+sliverback route add /settings       # capture additional SSR routes into routes/*.html
+sliverback pull                      # re-captures live site & rebases your edits
+sliverback rollback-publication      # instant multi-step rollback (no Git history lost)
 ```
 
-> **Using with coding agents?** See [`docs/AGENTS_GUIDE.md`](docs/AGENTS_GUIDE.md) and drop [`skills/sliverback/SKILL.md`](skills/sliverback/SKILL.md) into your agent's skills directory. For detailed trade-offs across Chrome, Firefox, attach, and proxy modes, see [`docs/DELIVERY_MODES.md`](docs/DELIVERY_MODES.md).
+> **Working on an auth-gated or WAF-protected app?** Sign in normally in Chrome (with `chrome://inspect/#remote-debugging` enabled) or inside `sliverback open`'s persistent profile, then run:
+> ```bash
+> sliverback clone --from-browser ./my-app
+> ```
+> Sliverback snapshots the already-logged-in DOM, stylesheets, static scripts, and **all dynamically loaded lazy chunks** directly from your open tab.
 
 ---
 
-## Why CLI-First (Instead of MCP)
+## How It Works
 
-Sliverback is intentionally **CLI-first** for coding agents rather than bundling a heavy MCP server:
-- **Zero token tax:** Cloned repos include a compact `AGENTS.md` (and `CLAUDE.md` via `sliverback handoff`) instead of injecting dozens of JSON tool schemas into every turn.
-- **Universal compatibility:** Claude Code, OpenAI Codex, Antigravity, Cursor, Windsurf, and Aider all run `git` and `sliverback ... --json` natively with zero `.mcp.json` setup drift.
-- **Same workflow for humans and agents:** Every verification step (`sliverback screenshot`, `sliverback verify`, `sliverback diff`, `sliverback watch`, `sliverback status --json`) is directly reproducible in any shell.
+```mermaid
+flowchart LR
+  Site["Live Website + CDN Assets"] -->|capture + SourceMedic| Store["Local Store (~/.sliverback)\nSnapshots · Symbol Table · Raw Assets"]
+  Store <-->|git clone / pull / push\nsliverback://| Repo["Local Git Workspace\nsrc/ · styles/ · AGENTS.md"]
+  Repo <-->|edit + verify + diff| Agent["Human / Coding Agent\n(Claude Code, Codex, Cursor)"]
+  Store -->|Mode C Gate -> Mode A Splice\nor Mode B ESM Rebundle| Daemon["Loopback Daemon\n127.0.0.1:47821 (Bearer + SSE)"]
+  Daemon -->|Live Overrides + CSS HMR\n+ SRI/CSP/Nonce Handling| Browser["Browser Delivery\nopen · attach · Extensions · MITM Proxy"]
+  Browser -->|Reload Ack + Console/Hydration Logs| Daemon
+```
+
+1. **Capture & Recover**: Fetches the live HTML, stylesheets, inline scripts, and external JS (including sibling CDN subdomains automatically and any explicit `--include-hosts`), normalizes & pre-names identifiers, and optionally enriches them with [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`--heal`) to produce readable source, Source Maps, and an `AGENTS.md` architecture briefing.
+2. **Verify Before Publishing (Mode C Gate)**: Every push runs strict `@babel/parser` syntax checks (`file:line:col`), cross-chunk collision checks, and a static AST security diff scan that blocks newly introduced `document.cookie` exfiltration, unknown remote `<script>` injection, or `eval`/`new Function`.
+3. **Compile & Splice (Mode A / Mode B)**:
+   - **Mode A (Surgical Reverse-Mapped Splice — default):** Diffs `base -> edited`, reverse-maps *only* modified declarations back to original minified names via `.sliverback/symbol_table.json`, and splices into the exact production bytes.
+   - **Mode B (ESM Rebundle + WASM Hot-Swap — automatic):** Triggered when you add new files, new imports, or WASM edits; rebundles via `esbuild` preserving side-effect order.
+4. **Deliver Live**: Streams overrides into your browser with automatic SRI stripping, scoped CSP relaxation, cache/Service Worker bypass, nonce-safe inline `<script>` splicing for SSR apps, and CSS-only HMR-lite hot swapping.
+
+---
+
+## Built for Coding Agents (CLI-First, Not MCP)
+
+Sliverback is intentionally **CLI-first** rather than shipping a bulky MCP server:
+
+- **Zero schema token tax:** Every cloned repo includes a compact `AGENTS.md` (and `CLAUDE.md` via `sliverback handoff`) instead of injecting dozens of tool schemas into every turn.
+- **Works in every agent out of the box:** Claude Code, OpenAI Codex, Antigravity, Cursor, Windsurf, and Aider already run `git` and `sliverback ... --json` natively.
+- **Zero-arg workspace auto-detection:** Inside any cloned workspace, commands like `sliverback verify`, `sliverback screenshot`, `sliverback diff`, `sliverback logs`, `sliverback push`, and `sliverback pull` infer the site, URL, and workspace directory automatically.
+- **Visual verification loop:** Agents can run `sliverback diff --out-dir ./diff` to inspect `before.png`, `after.png`, and pixel-highlighted `diff.png` before pushing live:
+
+<p align="center">
+  <img src="docs/assets/visual-diff.png" alt="sliverback diff output showing before.png, after.png, and pixel-level diff.png side by side" width="960" />
+</p>
+
+Install the bundled agent skill in one command:
+```bash
+sliverback setup --install-skill
+```
+See [`docs/AGENTS_GUIDE.md`](docs/AGENTS_GUIDE.md) and [`skills/sliverback/SKILL.md`](skills/sliverback/SKILL.md) for the complete agent playbook.
+
+---
+
+## Real-World Engineering Highlights
+
+| Capability | What Sliverback Handles Automatically |
+| --- | --- |
+| **CSS-Only HMR-Lite** | Pushing edits that only touch `.css` swaps `<link rel="stylesheet">` tags in place (zero FOUC, zero reload, preserves SPA state, scroll position, and form inputs) in Chromium, Firefox BiDi, and both extensions. |
+| **Cross-Origin CDN Subdomains** | Automatically captures and intercepts sibling CDN subdomains (`cdn.example.com`, `static.example.co.uk`) while skipping analytics trackers. Pass `--include-hosts *.cloudfront.net` for separate CDN domains—persisted automatically across `git fetch` / `sliverback pull`. |
+| **Upstream Redeploys & Drift Nudges** | Content-hash-resilient stem matching (`app.3f9a1c2e.js` -> `app.*.js`) keeps overrides working across deploys, surfaces a `redeployed` drift badge in `sliverback status` / corner pill / extension popups, and runs **3-way AST rebase** on `sliverback pull` or push. |
+| **SSR Hydration & CSP Nonces** | Editing extracted `src/inline_*.js` files splices *only* the script body into fresh live server HTML—preserving per-request `nonce="..."` attributes, CSRF tokens, and `__NEXT_DATA__` payloads. |
+| **Closed Shadow DOM Corner Pill** | Enabled by default in `sliverback open` (`--no-pill` to disable) on both Chromium and Firefox BiDi: shows active revision, override count, live crimson error count (click to copy `sliverback logs`), amber `redeployed` badge, Pause/Resume, and an expandable `⋯` drawer (`Alt+Shift+S`) with **Capture chunks** & **Rollback**—zero tokens exposed to page JS. |
+| **Multi-Route Workspaces** | Run `sliverback route add /settings` (followed by `sliverback pull`) to fold additional same-origin HTML routes and their assets into `routes/*.html` inside the same Git repo. |
+| **Live Browser Error Streaming** | `sliverback logs --follow` streams uncaught exceptions, `console.error`, and SSR hydration mismatch hints directly to your terminal (and `git push` prints immediate reload errors inline). |
+| **Auditable Patch Sharing** | `sliverback export-patch --out fix.sliverback.patch` exports portable commits; teammates preview & apply local files or `https://` Gist URLs via `sliverback import-patch <file-or-url> --dry-run` / `--push` with automatic Mode C security scanning. |
+| **Pure-Node Local HTTPS CA** | `sliverback proxy` generates its `0600` X.509 v3 Root CA and per-host SAN leaf certificates using Node's built-in `node:crypto`—zero `openssl` binary needed on Linux, macOS, or Windows. |
 
 ---
 
 ## Browser Delivery Modes
 
-Choose the delivery mode that fits your browser and workflow:
+Choose the mode that matches how you browse. See [`docs/DELIVERY_MODES.md`](docs/DELIVERY_MODES.md) for full details and trade-offs.
 
-| Mode | Command / Extension | Daily Browser? | DevTools Works? | No Debug Banner? | No Local CA? |
+| Mode | Command / Target | Your Daily Browser? | DevTools Works? | Zero Debug Banner? | Zero Local CA? |
 | --- | --- | --- | --- | --- | --- |
-| **Managed Browser** *(default)* | `sliverback open [--engine chromium\|firefox]` | Persistent `~/.sliverback/profiles/` | Yes | Yes | Yes |
-| **Attach to Running Chrome 144+** | `sliverback attach` | Yes (your logged-in Chrome) | Yes | Native consent prompt | Yes |
-| **Firefox Extension** | `extensions/firefox` (`filterResponseData`) | Yes | Yes | Yes | Yes |
-| **Chrome MV3 (`debugger` mode)** | `extensions/chrome` | Yes | Detaches on conflict | Shows Chrome debug bar | Yes |
-| **Scoped HTTPS MITM Proxy** | `sliverback proxy` + PAC / Chrome `proxy` mode | Yes | Yes | Yes | Requires trusting `~/.sliverback/ca/ca.crt` |
+| **Managed Chromium / Firefox** *(default)* | `sliverback open [--engine chromium\|firefox]` | Persistent `~/.sliverback/profiles/` | Yes | Yes | Yes |
+| **Attach to Running Chrome 144+** | `sliverback attach` | Yes (your logged-in Chrome) | Yes | Native consent dialog | Yes |
+| **Firefox MV3 Extension** | `extensions/dist/sliverback-firefox.xpi` | Yes | Yes | Yes | Yes |
+| **Chrome MV3 (`debugger` mode)** | `extensions/dist/sliverback-chrome.zip` | Yes | Detaches on conflict | Shows Chrome bar | Yes |
+| **Scoped HTTPS MITM Proxy** | `sliverback proxy` + PAC / Chrome `proxy` mode | Yes | Yes | Yes | Trust `~/.sliverback/ca/ca.crt` |
 
-### 1. Default: Managed Browser (`sliverback open`)
-Launches a persistent Chromium (or Firefox) profile under `~/.sliverback/profiles/`, wires CDP `Fetch` (or Firefox WebDriver BiDi) interception directly to your local daemon across the site origin and any captured CDN asset origins, strips SRI on overridden assets, relaxes CSP strictly on mounted origins, hot-swaps CSS-only pushes without losing SPA state/scroll, and displays a dismissible closed Shadow DOM status pill (with live error count & upstream redeploy drift badge; disable via `--no-pill`).
+### Quick Commands by Mode
 
-### 2. Attach to Running Chrome 144+ (`sliverback attach`)
-In Chrome 144+, open `chrome://inspect/#remote-debugging` and enable remote debugging. Run:
-```bash
-sliverback attach
-```
-Sliverback discovers Chrome's `DevToolsActivePort`, triggers Chrome's native user consent dialog, and streams live overrides into your existing logged-in profile—no profile copying, no cookie decryption, no writeback risk.
-
-### 3. Scoped Local HTTPS MITM Proxy (`sliverback proxy`)
-For Chrome users who want ambient daily-driver overrides **and** full DevTools compatibility with zero debugger banner:
-```bash
-sliverback proxy trust-ca    # generates ~/.sliverback/ca/ca.crt and prints OS/Chrome trust command
-sliverback proxy start       # serves PAC at http://127.0.0.1:18777/pac.js
-```
-Only mounted/allowlisted hostnames are routed through the proxy in `/pac.js` and accepted on `CONNECT` (all other hosts return `DIRECT` in PAC and `403 Forbidden` directly).
-
-### 4. Standalone Browser Extensions
-Build, validate, and package both extensions (including icons and store-ready `.xpi` / `.zip` archives) with:
-```bash
-npm run build:extensions
-```
-- **Firefox (`extensions/dist/firefox` & `extensions/dist/sliverback-firefox.xpi`)**: Native `webRequest.filterResponseData` rewriting, zero banner, DevTools friendly.
-- **Chrome (`extensions/dist/chrome` & `extensions/dist/sliverback-chrome.zip`)**: Supports switching between `chrome.debugger` CDP mode and `chrome.proxy` scoped PAC mode right from the toolbar popup, plus optional Native Messaging auto-connect (`extensions/chrome/native-host/install_native_host.py`).
-- **Privacy Policy**: See [`extensions/PRIVACY.md`](extensions/PRIVACY.md).
+- **Managed persistent browser (default):**
+  ```bash
+  sliverback open                    # Chromium CDP (or --engine firefox for WebDriver BiDi)
+  ```
+- **Attach to your running Chrome 144+ (`chrome://inspect/#remote-debugging`):**
+  ```bash
+  sliverback attach                  # discovers DevToolsActivePort; arms mounted origins only
+  ```
+- **Scoped local HTTPS MITM proxy (Chrome daily driver + full DevTools, zero banner):**
+  ```bash
+  sliverback proxy trust-ca          # generates ~/.sliverback/ca/ca.crt + prints trust command
+  sliverback proxy start             # serves scoped PAC at http://127.0.0.1:18777/pac.js
+  ```
+- **Standalone Firefox & Chrome MV3 extensions:**
+  ```bash
+  npm run build:extensions           # validates JS, generates icons, builds .xpi & .zip in extensions/dist/
+  sliverback token                   # prints daemon bearer token to paste in popup (or use native host)
+  ```
+  For zero-copy-paste auto-connect in Chrome/Chromium/Brave/Edge, register the optional Native Messaging host:
+  ```bash
+  python3 extensions/chrome/native-host/install_native_host.py <32-char-extension-id>
+  ```
 
 ---
 
 ## SourceMedic Integration
 
-Sliverback uses [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) directly (`createClient`, `mapAssets`, `extractSources`) to recover readable source code and Source Map v3 files across deploys (`prior` reuse keeps names stable).
+Sliverback uses [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable identifiers and Source Map v3 files across deploys (reusing prior recoveries so names stay stable when upstream redeploys).
 
-- **With SourceMedic running** (`SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback mount` / `sliverback clone`, or run `sliverback heal <siteKey>`.
-- **Without a SourceMedic server**: Sliverback still works out of the box using built-in Babel normalization and deterministic prenaming.
+- **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.
+- **Without a SourceMedic server**: Sliverback works out of the box using built-in Babel AST normalization and deterministic pre-naming.
 
 ---
 
 ## Security Defaults
 
-- Companion daemon binds strictly to `127.0.0.1` with an auto-provisioned 256-bit `0600` bearer token (`~/.sliverback/daemon.token`) and strict CORS rejecting untrusted web origins (`403`/`401`).
-- Pre-push Mode C gate blocks syntax errors, cross-chunk collisions, and newly introduced security hazards (exfiltration, dynamic remote `<script>`, `eval`) before any override reaches your browser.
-- Scoped MITM proxy fails closed (`403`) on any non-allowlisted hostname and keeps CA private keys `0600`.
+- **Loopback-only daemon (`127.0.0.1:47821`)** protected by an auto-provisioned 256-bit `0600` bearer token (`~/.sliverback/daemon.token`), Host-header DNS-rebinding guard, and strict CORS rejecting untrusted web origins (`403`/`401`).
+- **Pre-push Mode C gate** blocks syntax errors, cross-chunk collisions, and newly introduced security hazards before any override can publish.
+- **Scoped interception everywhere**: `sliverback attach` only arms tabs on mounted origins; `sliverback proxy` routes only allowlisted hosts in `/pac.js` and rejects non-allowlisted `CONNECT` tunnels with `403 Forbidden`; the corner pill runs in a closed Shadow DOM with zero tokens in page JS.
+- **Extension privacy:** 100% loopback-only, zero telemetry — see [`extensions/PRIVACY.md`](extensions/PRIVACY.md).
+
+---
+
+## Documentation
+
+- [`docs/AGENTS_GUIDE.md`](docs/AGENTS_GUIDE.md) — Coding-agent workflow, Mode A/B/C internals, visual verification, and `SKILL.md` installation.
+- [`docs/DELIVERY_MODES.md`](docs/DELIVERY_MODES.md) — Deep comparison of Managed Browser, Chrome 144+ Attach, Firefox/Chrome MV3 extensions, and Scoped HTTPS MITM Proxy.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture, `sliverback://` Git remote protocol, store layout, and daemon HTTP/SSE API reference.
+- [`skills/sliverback/SKILL.md`](skills/sliverback/SKILL.md) — Drop-in skill file for Claude Code, Codex, Antigravity, and Cursor.
+- [`extensions/PRIVACY.md`](extensions/PRIVACY.md) — Privacy policy and permission rationale for the browser extensions.
+- [`extensions/STORE_LISTING.md`](extensions/STORE_LISTING.md) — Ready-to-submit AMO & Chrome Web Store listing copy and reviewer checklist.
+
+---
+
+## Development & Tests
+
+```bash
+npm ci
+npm run check            # syntax, every package export imports, bins start (seconds, no browsers)
+npm test                 # full unit + live headless Chromium/Firefox BiDi E2E suite
+npm run test:fast        # AST, extension and proxy suites only
+npm run check:pack       # npm pack -> install the tarball in a scratch project -> import + run bins
+npm run build:extensions # validates and packages Firefox (.xpi) & Chrome (.zip) MV3 extensions
+```
+
+### Developing against a sibling SourceMedic checkout
+
+`package.json` pins normal registry versions, so what you test is what gets published. To develop
+against a local sibling checkout instead, link it (paths come from `"devLinks"` in `package.json`):
+
+```bash
+npm run dev:link         # node_modules/@vitamin-browser/sourcemedic -> ../sourcemedic
+npm run dev:status       # what each dependency resolves to, and the checkout's version
+npm run dev:unlink       # restore the registry copy
+```
+
+`npm install` / `npm ci` replace links with registry copies again; `npm run check` warns when that
+happened. Point at a checkout elsewhere with `node scripts/dev-link.mjs link --path @vitamin-browser/sourcemedic=/path`.
+
+### CI and releases
+
+- `.github/workflows/ci.yml`: Node 22 and 24 test matrix (real Chrome and Firefox), a pack-and-install
+  smoke test, and an integration job against SourceMedic's `main` (dev-linked, heal tests required).
+- `.github/workflows/release.yml`: push tag `v<version>` on `main` → full verification → `npm publish`
+  via npm Trusted Publishing (prereleases go to the `next` dist-tag) → GitHub release with the
+  extension packages attached.
+
+## License
+
+MIT

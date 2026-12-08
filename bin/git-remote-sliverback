@@ -13,6 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveDaemonUrl } from '../src/daemon_client.mjs';
 import {
   parseSliverbackUrl,
   captureSiteSnapshot,
@@ -30,7 +31,54 @@ if (!rawUrl) {
   process.exit(2);
 }
 
-const parsed = parseSliverbackUrl(rawUrl);
+let parsed;
+try {
+  parsed = parseSliverbackUrl(rawUrl);
+} catch (error) {
+  process.stderr.write(`[sliverback] Invalid remote URL ${JSON.stringify(rawUrl)}: ${error.message}\n` +
+    '  Expected e.g. sliverback://https/example.com/ or sliverback://http/127.0.0.1:8080/\n');
+  process.exit(2);
+}
+
+// Files that coding agents and Sliverback's own verification commands create inside a
+// workspace but that are never part of the live site. Kept out of `git add -A` via the
+// repository-local `.git/info/exclude` (never committed, never pushed upstream).
+const LOCAL_EXCLUDES = [
+  'CLAUDE.md',
+  'HANDOFF_TASK.md',
+  '.vitamin-handoff/',
+  '*.png',
+  '*.sliverback.patch',
+  '/diff/',
+  'node_modules/',
+  '.DS_Store',
+];
+const EXCLUDE_MARKER = '# sliverback: local-only files (managed by git-remote-sliverback)';
+
+function ensureLocalExcludes() {
+  const gitDir = process.env.GIT_DIR;
+  if (!gitDir) return;
+  try {
+    const excludePath = path.join(path.resolve(gitDir), 'info', 'exclude');
+    const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+    if (current.includes(EXCLUDE_MARKER)) return;
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    const sep = current && !current.endsWith('\n') ? '\n' : '';
+    fs.writeFileSync(excludePath, `${current}${sep}${EXCLUDE_MARKER}\n${LOCAL_EXCLUDES.join('\n')}\n`, 'utf8');
+  } catch {}
+}
+
+function refExists(ref) {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '-q', ref], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Capture methods that can be repeated without the user's browser session.
+const PUBLIC_CAPTURE_METHODS = new Set(['http', 'http_fallback', 'chrome_cdp']);
 
 function writeStdout(str) {
   process.stdout.write(str);
@@ -43,6 +91,8 @@ function fastImportBlobAndFile(relPath, content) {
     char === '"' || char === '\\' ? `\\${char}` : `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`);
   return `M 100644 inline "${quotedPath}"\ndata ${buf.length}\n${content}\n`;
 }
+
+const IGNORED_PUSH_FILES = new Set(['CLAUDE.md', 'HANDOFF_TASK.md', '.mcp.json']);
 
 function readCommitTree(ref) {
   const oid = execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
@@ -64,6 +114,7 @@ function readCommitTree(ref) {
     input: entries.map(({ hash }) => `${hash}\n`).join(''), maxBuffer,
   });
   const files = Object.create(null);
+  const skipped = [];
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let offset = 0;
   for (const { file, hash } of entries) {
@@ -73,15 +124,22 @@ function readCommitTree(ref) {
     if (end < 0 || actual !== hash || type !== 'blob' || !Number.isSafeInteger(stop) || blobs[stop] !== 0x0a) {
       throw new Error(`Could not read the Git blob for ${file}.`);
     }
-    try {
-      files[file] = decoder.decode(blobs.subarray(end + 1, stop));
-    } catch {
-      throw new Error(`Live workspaces require UTF-8 text files: ${file}`);
-    }
+    const bytes = blobs.subarray(end + 1, stop);
     offset = stop + 1;
+    if (IGNORED_PUSH_FILES.has(file)) {
+      skipped.push({ file, reason: 'local agent file' });
+      continue;
+    }
+    try {
+      if (bytes.includes(0)) throw new Error('binary');
+      files[file] = decoder.decode(bytes);
+    } catch {
+      // Binary files (screenshots, diffs, fonts) cannot be served as text overrides.
+      skipped.push({ file, reason: 'binary or non-UTF-8 file' });
+    }
   }
   const message = execFileSync('git', ['log', '-1', '--format=%B', oid], { encoding: 'utf8' }).trim();
-  return { files, message };
+  return { files, message, skipped };
 }
 
 /**
@@ -133,8 +191,46 @@ export async function main() {
   async function ensureSnapshot({ allowRecapture = false } = {}) {
     if (cachedSnap) return cachedSnap;
     const existingHistory = loadSiteHistory(parsed.siteKey);
-    const forceRecapture = allowRecapture && process.env.SLIVERBACK_FORCE_RECAPTURE === '1';
-    if (!forceRecapture && existingHistory?.latest_upstream) {
+    let forceRecapture = allowRecapture && process.env.SLIVERBACK_FORCE_RECAPTURE === '1';
+    // `git fetch` / `git pull` in an existing clone re-captures the live site so
+    // `origin/upstream` tracks the latest deploy (content-addressed: unchanged sites
+    // keep the same revision). Initial clones reuse the capture `sliverback clone` just made.
+    const isRefresh = allowRecapture && existingHistory?.latest_upstream &&
+      refExists(`refs/sliverback/${remoteName}/upstream`) && process.env.SLIVERBACK_NO_RECAPTURE !== '1';
+    let recaptureOpts = {};
+    if (isRefresh && !forceRecapture) {
+      const latest = (existingHistory.snapshots || []).find((snap) => snap.rev === existingHistory.latest_upstream);
+      const method = latest?.captureMethod || 'http';
+      if (PUBLIC_CAPTURE_METHODS.has(method)) {
+        forceRecapture = true;
+        recaptureOpts = {
+          useChrome: method === 'chrome_cdp',
+          ...(Array.isArray(existingHistory.include_hosts) && existingHistory.include_hosts.length
+            ? { includeHosts: existingHistory.include_hosts }
+            : {}),
+        };
+      } else {
+        process.stderr.write(`[sliverback] ${parsed.targetUrl} was captured via ${method}; not re-capturing it automatically.\n` +
+          (method === 'sourcemedic_heal'
+            ? '  Refresh with: sliverback mount --heal (keeps recovered names), then git fetch.\n'
+            : '  Refresh from your logged-in browser with: sliverback capture-live, then git fetch.\n'));
+      }
+    }
+    if (forceRecapture && existingHistory?.latest_upstream) {
+      process.stderr.write(`[sliverback] Fetching the live site ${parsed.targetUrl} ...\n`);
+      try {
+        const snap = await captureSiteSnapshot(rawUrl, recaptureOpts);
+        cachedSnap = snap;
+        if (snap.rev !== existingHistory.latest_upstream) {
+          process.stderr.write(`[sliverback] Upstream changed: ${existingHistory.latest_upstream} -> ${snap.rev}. ` +
+            'Rebase your edits onto it with: sliverback pull   (= git rebase origin/upstream)\n');
+        }
+        return cachedSnap;
+      } catch (error) {
+        process.stderr.write(`[sliverback] Could not re-capture the live site (${error.message}); using the stored snapshot.\n`);
+      }
+    }
+    if (existingHistory?.latest_upstream) {
       const snapDir = path.join(getSiteDir(parsed.siteKey), 'snapshots', existingHistory.latest_upstream);
       if (fs.existsSync(snapDir)) {
         cachedSnap = {
@@ -167,6 +263,7 @@ export async function main() {
           snapshots: [{ rev: snap.rev, capturedAt: snap.originMeta?.capturedAt }],
         };
         const snaps = history.snapshots.length ? history.snapshots : [{ rev: snap.rev, capturedAt: new Date().toISOString() }];
+        ensureLocalExcludes();
         writeStdout('feature done\n');
         writeStdout('feature force\n');
         let markCounter = 1;
@@ -277,13 +374,35 @@ export async function main() {
       }
 
       try {
-        const { files, message } = readCommitTree(pushes[0].src);
-        const pub = await materializeAndPublishPush(parsed.siteKey, files, { commitMessage: message });
+        const { files, message, skipped } = readCommitTree(pushes[0].src);
+        for (const { file, reason } of skipped) {
+          process.stderr.write(`[sliverback] Ignoring ${file} (${reason}; not part of the live site).\n`);
+        }
+        const pub = await materializeAndPublishPush(parsed.siteKey, files, {
+          commitMessage: message,
+          daemonUrl: resolveDaemonUrl(),
+        });
         if (pub.ok) {
           const rebaseNote = pub.rebased ? `, rebased=${pub.rebasedFromRev}->${pub.upstreamRev}` : '';
           process.stderr.write(`[sliverback] Published locally (${pub.mode}, rev=${pub.rev}, changed=${pub.changed_count}${rebaseNote}).\n`);
-          const browserStatus = pub.browser_loaded ? 'Browser loaded the revision.' :
-            pub.daemon_notified ? 'Waiting for browser acknowledgement.' : 'Browser reload could not be requested.';
+          if (pub.changed_count === 0) {
+            process.stderr.write('[sliverback] Note: no live asset changed. Only files listed in AGENTS.md (index.html, src/, styles/) map to live URLs.\n');
+          }
+          let browserStatus;
+          if (pub.browser_loaded) {
+            browserStatus = pub.css_only
+              ? 'Browser loaded the revision (hot-swapped CSS in place; SPA state preserved).'
+              : 'Browser loaded the revision.';
+          } else if (!pub.daemon_notified) {
+            browserStatus = `Daemon not reachable at ${pub.daemon_url || 'its default address'}; the override is stored and applies on next load.\n` +
+              '  Start it with: sliverback start -d   (then: sliverback open)';
+          } else if (!pub.browser_clients) {
+            browserStatus = 'No browser is connected. View the change with: sliverback open';
+          } else {
+            browserStatus = pub.css_only
+              ? 'CSS hot-swap requested, but no browser acknowledged it yet (tab may be closed or on another site).'
+              : 'Reload requested, but no browser acknowledged it yet (tab may be closed or on another site).';
+          }
           process.stderr.write(`[sliverback] ${browserStatus}\n`);
           for (const err of pub.recent_errors || []) {
             process.stderr.write(`[sliverback:browser:${err.kind || 'error'}] ${err.message}\n`);
@@ -293,7 +412,9 @@ export async function main() {
         } else {
           const reason = pub.error === 'workspace_changed'
             ? 'The workspace changed during verification. Refresh your workspace and retry the push.'
-            : `Pre-Push Verification Gate stopped publication (${pub.error || 'pre_push_gate_rejected'}).`;
+            : pub.mode === 'rebase_conflict'
+              ? `Upstream changed (${pub.baseRev} -> ${pub.upstreamRev}) and your edits conflict with it. Run: sliverback pull (git rebase origin/upstream), resolve, then push again.`
+              : `Pre-Push Verification Gate stopped publication (${pub.error || pub.mode || 'pre_push_gate_rejected'}).`;
           process.stderr.write(`[sliverback] ${reason}\n`);
           for (const d of pub.diagnostics || []) {
             const loc = d.line ? `:${d.line}${d.col ? `:${d.col}` : ''}` : '';
@@ -317,6 +438,8 @@ export async function main() {
 }
 
 if (!process.env.SLIVERBACK_EMBEDDED_ENTRY) main().catch((err) => {
-  process.stderr.write(`[git-remote-sliverback] error: ${err?.stack || err}\n`);
+  const detail = process.env.SLIVERBACK_DEBUG ? (err?.stack || err) : (err?.message || err);
+  process.stderr.write(`[sliverback] error: ${detail}\n`);
+  if (!process.env.SLIVERBACK_DEBUG) process.stderr.write('  (set SLIVERBACK_DEBUG=1 for a stack trace)\n');
   process.exit(1);
 });

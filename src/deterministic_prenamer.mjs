@@ -22,6 +22,7 @@
 import * as parser from '@babel/parser';
 import traverseMod from '@babel/traverse';
 import * as t from '@babel/types';
+import { BROWSER_GLOBALS, RESERVED_AND_BUILTINS } from './ast_transform.mjs';
 
 const traverse = traverseMod.default || traverseMod;
 
@@ -75,6 +76,9 @@ export function detectVendorLibrary(code, filename = '') {
   }
   return { is_vendor: false, library: null, virtual_path: null, confidence: 0 };
 }
+
+// Readable alternatives for proposals that would shadow a host global.
+const GLOBAL_SAFE_ALIASES = { location: 'routeLocation', history: 'routeHistory', navigator: 'routeNavigator' };
 
 function toCamelCase(raw) {
   const cleaned = String(raw || '')
@@ -142,9 +146,16 @@ export function deterministicPreName(normalizedCode, { filename = '' } = {}) {
     },
   });
 
+  // Unbound names the program reads (`location.reload()`, cross-chunk globals): a readable name
+  // must never shadow one of these or a host global, or later agent code referencing it is captured.
+  const programScope = scopeToId.keys().next().value?.getProgramParent();
+  const programGlobals = new Set(Object.keys(programScope?.globals || {}));
+  const blocked = (name) => BROWSER_GLOBALS.has(name) || RESERVED_AND_BUILTINS.has(name) || programGlobals.has(name);
   const usedPerScope = new Map(); // sid -> Set<name>
   const claim = (sid, origName, proposed) => {
     if (!proposed || !isMangledSimple(origName)) return false;
+    if (blocked(proposed)) proposed = GLOBAL_SAFE_ALIASES[proposed] || `${proposed}Value`;
+    if (blocked(proposed)) return false;
     if (!usedPerScope.has(sid)) usedPerScope.set(sid, new Set());
     const used = usedPerScope.get(sid);
     if (used.has(proposed)) return false;

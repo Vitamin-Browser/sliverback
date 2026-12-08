@@ -9,7 +9,7 @@
  *   `git push origin main` -> rebuilds + AST-checks + publishes live browser overrides atomically!
  */
 
-import { sliverbackOwnerHeaders } from './daemon_client.mjs';
+import { resolveDaemonUrl, sliverbackOwnerHeaders } from './daemon_client.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,7 +20,7 @@ import { ingestLiveUrl } from './live_site_ingestor.mjs';
 import { threeWayAstMerge } from './ast_three_way_merge.mjs';
 import { deterministicPreName } from './deterministic_prenamer.mjs';
 import { normalizeJs, applyJsManifest, buildShippedMap } from './ast_transform.mjs';
-import { buildSymbolTableAndAgentsMd, integrateAgentPush } from './reverse_splice_engine.mjs';
+import { buildSymbolTableAndAgentsMd, integrateAgentPush, runPrePushVerificationGate } from './reverse_splice_engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -234,6 +234,10 @@ export function parseSliverbackUrl(rawUrl, { storeDir = null } = {}) {
   if (s.startsWith('sliverback://')) s = s.slice('sliverback://'.length);
 
   let targetUrl;
+  const scheme = s.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (scheme && !/^https?$/i.test(scheme[1])) {
+    throw new TypeError(`Unsupported URL scheme "${scheme[1]}:" (only http and https sites can be cloned).`);
+  }
   if (/^https?:\/\//i.test(s)) {
     targetUrl = s;
   } else if (/^https?\//i.test(s)) {
@@ -241,11 +245,20 @@ export function parseSliverbackUrl(rawUrl, { storeDir = null } = {}) {
     const scheme = s.slice(0, slash).toLowerCase();
     targetUrl = `${scheme}://${s.slice(slash + 1)}`;
   } else {
-    targetUrl = `https://${s}`;
+    // Local dev servers rarely speak TLS: default bare loopback hosts to http.
+    targetUrl = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(s) ? `http://${s}` : `https://${s}`;
   }
-  const u = new URL(targetUrl);
+  let u;
+  try {
+    u = new URL(targetUrl);
+  } catch {
+    throw new TypeError(`Not a valid URL: ${String(rawUrl)}`);
+  }
   if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) {
     throw new TypeError('Expected an HTTP(S) URL without embedded credentials.');
+  }
+  if (!/^(?:[a-z0-9-]+\.)*[a-z0-9-]+\.?$|^\[[0-9a-f:.]+\]$/i.test(u.hostname)) {
+    throw new TypeError(`Not a valid host name: ${u.hostname}`);
   }
   const hostPort = u.port ? `${u.hostname}_${u.port}` : u.hostname;
   const pathSlug = u.pathname.replace(/^\/+|\/+$/g, '').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 40);
@@ -322,8 +335,24 @@ function assetVirtualPath(url, base, prefix, claimedPaths) {
   return result;
 }
 
+// Many CDNs/WAFs reject Node's default `undici` user agent outright.
+const CAPTURE_HEADERS = {
+  'User-Agent': process.env.SLIVERBACK_USER_AGENT ||
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Sliverback',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
 async function fastHttpSnapshot(targetUrl, { includeHosts = [], includeSubdomains = true } = {}) {
-  const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(15000) });
+  let resp;
+  try {
+    resp = await fetch(targetUrl, {
+      headers: { ...CAPTURE_HEADERS, Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    const cause = error?.cause?.code || error?.cause?.message || error?.message || String(error);
+    throw new Error(`Could not fetch ${targetUrl}: ${error?.name === 'TimeoutError' ? 'timed out after 15s' : cause}`);
+  }
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${targetUrl}`);
   const html = await resp.text();
   const assets = getHtmlAssets(html);
@@ -347,7 +376,7 @@ async function fastHttpSnapshot(targetUrl, { includeHosts = [], includeSubdomain
       return [url.href, null];
     }
     if (!resources.has(url.href)) {
-      resources.set(url.href, fetch(url, { signal: AbortSignal.timeout(10000) }).then(async (response) => {
+      resources.set(url.href, fetch(url, { headers: CAPTURE_HEADERS, signal: AbortSignal.timeout(10000) }).then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return await response.text();
       }).catch((error) => {
@@ -431,11 +460,15 @@ export async function captureSiteSnapshot(
     waitMs = 500,
     manifestsByPath = null,
     privilegedSnapshot = null,
-    includeHosts = [],
+    includeHosts = undefined,
     includeSubdomains = true,
   } = {}
 ) {
   const parsed = parseSliverbackUrl(rawUrl, { storeDir });
+  const existingHistBefore = loadSiteHistory(parsed.siteKey, storeDir);
+  const effectiveIncludeHosts = includeHosts !== undefined
+    ? (Array.isArray(includeHosts) ? includeHosts : String(includeHosts || '').split(',')).map((h) => String(h || '').trim()).filter(Boolean)
+    : (Array.isArray(existingHistBefore?.include_hosts) ? existingHistBefore.include_hosts : []);
   const siteDir = getSiteDir(parsed.siteKey, storeDir);
   ensurePrivateDirectory(path.dirname(siteDir));
   ensurePrivateDirectory(siteDir);
@@ -587,7 +620,7 @@ export async function captureSiteSnapshot(
         waitMs,
         exploreLazy,
         screenshotOut: shotPath,
-        includeHosts,
+        includeHosts: effectiveIncludeHosts,
         includeSubdomains,
       });
       if (site && site.ok) {
@@ -680,7 +713,7 @@ export async function captureSiteSnapshot(
   }
 
   if (Object.keys(files).length === 0) {
-    const snap = await fastHttpSnapshot(parsed.targetUrl, { includeHosts, includeSubdomains });
+    const snap = await fastHttpSnapshot(parsed.targetUrl, { includeHosts: effectiveIncludeHosts, includeSubdomains });
     files['index.html'] = snap.html;
     rawByUrl[parsed.targetUrl] = snap.html;
     Object.assign(assetMap, snap.assetMap);
@@ -750,6 +783,7 @@ export async function captureSiteSnapshot(
     hostname: parsed.hostname,
     siteKey: parsed.siteKey,
     captureMethod,
+    ...(effectiveIncludeHosts.length ? { includeHosts: effectiveIncludeHosts } : {}),
     capturedAt: new Date().toISOString(),
   };
 
@@ -840,7 +874,11 @@ export async function captureSiteSnapshot(
       });
     }
     Object.assign(history, {
-      url: parsed.targetUrl, latest_upstream: contentHash, asset_map: assetMap, raw_asset_paths: rawAssetPathsByUrl,
+      url: parsed.targetUrl,
+      latest_upstream: contentHash,
+      asset_map: assetMap,
+      raw_asset_paths: rawAssetPathsByUrl,
+      ...(effectiveIncludeHosts.length || includeHosts !== undefined ? { include_hosts: effectiveIncludeHosts } : {}),
     });
     writeJsonAtomic(path.join(siteDir, 'history.json'), history);
   });
@@ -948,6 +986,9 @@ export function createImmutableSnapshotRevision(
     captureMethod = 'sourcemedic_heal',
     agentsMdOverride = null,
     symbolTableOverride = null,
+    extraAssetMap = null,
+    extraRawAssetPaths = null,
+    extraRoutes = null,
   } = {}
 ) {
   const siteDir = getSiteDir(siteKey, storeDir);
@@ -975,6 +1016,11 @@ export function createImmutableSnapshotRevision(
       assetMap = { ...assetMap, ...JSON.parse(prevFiles['.sliverback/asset_map.json']) };
     }
   } catch {}
+  if (extraAssetMap && typeof extraAssetMap === 'object') {
+    assetMap = { ...assetMap, ...extraAssetMap };
+    nextFiles['.sliverback/asset_map.json'] = JSON.stringify(assetMap, null, 2) + '\n';
+    writtenFiles.push('.sliverback/asset_map.json');
+  }
   let prevOrigin = { url: history.url || '', origin: '', hostname: '', siteKey };
   try {
     if (prevFiles['.sliverback/origin.json']) {
@@ -1092,6 +1138,17 @@ export function createImmutableSnapshotRevision(
       });
     }
     current.latest_upstream = newRev;
+    if (extraAssetMap && typeof extraAssetMap === 'object') {
+      current.asset_map = { ...(current.asset_map || {}), ...extraAssetMap };
+    }
+    if (extraRawAssetPaths && typeof extraRawAssetPaths === 'object') {
+      current.raw_asset_paths = { ...(current.raw_asset_paths || {}), ...extraRawAssetPaths };
+    }
+    if (Array.isArray(extraRoutes) && extraRoutes.length) {
+      const existing = new Set(Array.isArray(current.routes) ? current.routes : [current.url].filter(Boolean));
+      for (const r of extraRoutes) if (r) existing.add(r);
+      current.routes = [...existing];
+    }
     writeJsonAtomic(idxPath, current);
     return true;
   });
@@ -1108,6 +1165,132 @@ export function createImmutableSnapshotRevision(
   };
 }
 
+function routeVirtualPath(routeUrlObj, primaryUrlObj, existingPaths) {
+  if (routeUrlObj.href === primaryUrlObj.href) return 'index.html';
+  const cleanPath = routeUrlObj.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  const parts = cleanPath ? cleanPath.split('/').map((s) => s.replace(/[^a-zA-Z0-9._-]/g, '_')).filter(Boolean) : ['index'];
+  let base = `routes/${parts.join('/')}`;
+  if (!/\.html?$/i.test(base)) base = `${base}.html`;
+  if (routeUrlObj.search || existingPaths.has(base)) {
+    const h = crypto.createHash('sha256').update(routeUrlObj.href).digest('hex').slice(0, 10);
+    base = base.replace(/\.html?$/i, `--${h}.html`);
+  }
+  return base;
+}
+
+/**
+ * Capture an additional HTML route (and its newly discovered JS/CSS assets) on an already-mounted
+ * site, folding it into a new immutable snapshot revision so `sliverback pull` brings the route
+ * into the workspace under `routes/<slug>.html`.
+ */
+export async function captureAdditionalRoute(
+  siteKey,
+  rawRouteUrl,
+  {
+    storeDir = null,
+    includeHosts = undefined,
+    includeSubdomains = true,
+  } = {}
+) {
+  const history = loadSiteHistory(siteKey, storeDir);
+  if (!history || !history.latest_upstream || !history.url) {
+    return { ok: false, error: 'site_not_found' };
+  }
+  let primaryUrl;
+  let routeUrl;
+  try {
+    primaryUrl = new URL(history.url);
+    routeUrl = new URL(String(rawRouteUrl || '').trim(), primaryUrl);
+    routeUrl.hash = '';
+  } catch {
+    return { ok: false, error: 'invalid_route_url', detail: `Invalid route URL: ${rawRouteUrl}` };
+  }
+  if (!['http:', 'https:'].includes(routeUrl.protocol)) {
+    return { ok: false, error: 'invalid_route_url', detail: 'Route must be http:// or https://' };
+  }
+  if (routeUrl.origin !== primaryUrl.origin) {
+    return {
+      ok: false,
+      error: 'cross_origin_route',
+      detail: `Route ${routeUrl.href} belongs to ${routeUrl.origin}, not mounted origin ${primaryUrl.origin}. Mount it as its own site or use --include-hosts for CDN assets.`,
+    };
+  }
+
+  const effectiveIncludeHosts = includeHosts !== undefined
+    ? (Array.isArray(includeHosts) ? includeHosts : String(includeHosts || '').split(',')).map((h) => String(h || '').trim()).filter(Boolean)
+    : (Array.isArray(history.include_hosts) ? history.include_hosts : []);
+
+  const snap = await fastHttpSnapshot(routeUrl.href, {
+    includeHosts: effectiveIncludeHosts,
+    includeSubdomains,
+  });
+
+  const siteDir = getSiteDir(siteKey, storeDir);
+  const prevFiles = loadSnapshotFiles(siteKey, history.latest_upstream, storeDir);
+  const existingAssetMap = { ...(history.asset_map || {}) };
+  const existingPaths = new Set(Object.keys(prevFiles));
+
+  const routeVp = existingAssetMap[routeUrl.href] || routeVirtualPath(routeUrl, primaryUrl, existingPaths);
+  const updatedFiles = { [routeVp]: snap.html };
+  const extraAssetMap = { [routeUrl.href]: routeVp };
+  const rawByUrl = { [routeUrl.href]: snap.html };
+  const manifestsByPath = {};
+  const sourcemapsByPath = {};
+  const addedAssets = [routeVp];
+
+  for (const st of snap.styles || []) {
+    if (!st?.url || typeof st.code !== 'string') continue;
+    const vp = existingAssetMap[st.url] || (existingPaths.has(st.virtualPath) ? assetVirtualPath(new URL(st.url), primaryUrl, 'styles', existingPaths) : st.virtualPath);
+    existingPaths.add(vp);
+    updatedFiles[vp] = st.code;
+    extraAssetMap[st.url] = vp;
+    rawByUrl[st.url] = st.code;
+    if (!existingAssetMap[st.url]) addedAssets.push(vp);
+  }
+
+  for (const sc of snap.scripts || []) {
+    if (!sc?.url || typeof sc.code !== 'string') continue;
+    const vp = existingAssetMap[sc.url] || (existingPaths.has(sc.virtualPath) ? assetVirtualPath(new URL(sc.url), primaryUrl, 'src', existingPaths) : sc.virtualPath);
+    existingPaths.add(vp);
+    updatedFiles[vp] = sc.code;
+    extraAssetMap[sc.url] = vp;
+    rawByUrl[sc.url] = sc.raw_code || sc.code;
+    if (sc.manifest) manifestsByPath[vp] = sc.manifest;
+    if (sc.sourcemap) sourcemapsByPath[vp] = sc.sourcemap;
+    if (!existingAssetMap[sc.url]) addedAssets.push(vp);
+  }
+
+  const rawDir = path.join(siteDir, 'raw_assets');
+  fs.mkdirSync(rawDir, { recursive: true });
+  const extraRawAssetPaths = {};
+  for (const [assetUrl, rawContent] of Object.entries(rawByUrl)) {
+    const fname = `${crypto.createHash('sha256').update(assetUrl).update('\0').update(rawContent).digest('hex').slice(0, 32)}.raw`;
+    const rawPath = path.join(rawDir, fname);
+    if (!fs.existsSync(rawPath)) fs.writeFileSync(rawPath, rawContent, { encoding: 'utf8', mode: 0o600 });
+    extraRawAssetPaths[assetUrl] = fname;
+  }
+
+  const revRes = createImmutableSnapshotRevision(siteKey, updatedFiles, {
+    storeDir,
+    manifestsByPath,
+    sourcemapsByPath,
+    captureMethod: 'route_capture',
+    extraAssetMap,
+    extraRawAssetPaths,
+    extraRoutes: [routeUrl.href],
+  });
+  if (!revRes.ok) return revRes;
+
+  return {
+    ok: true,
+    siteKey,
+    routeUrl: routeUrl.href,
+    virtualPath: routeVp,
+    rev: revRes.rev,
+    addedFiles: addedAssets,
+  };
+}
+
 export function loadSiteHistory(siteKey, storeDir = null) {
   if (!isSiteKey(siteKey)) return null;
   const idxPath = path.join(getSiteDir(siteKey, storeDir), 'history.json');
@@ -1115,7 +1298,12 @@ export function loadSiteHistory(siteKey, storeDir = null) {
   try { return JSON.parse(fs.readFileSync(idxPath, 'utf8')); } catch { return null; }
 }
 
+export function isSnapshotRev(rev) {
+  return typeof rev === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(rev);
+}
+
 export function loadSnapshotFiles(siteKey, rev, storeDir = null) {
+  if (!isSnapshotRev(rev)) return {};
   const snapDir = path.join(getSiteDir(siteKey, storeDir), 'snapshots', rev);
   if (!fs.existsSync(snapDir)) return {};
   const out = {};
@@ -1183,6 +1371,19 @@ export async function materializeAndPublishPush(
   if (detectedBaseRev && currentUpstreamRev && detectedBaseRev !== currentUpstreamRev) {
     const oldBaseFiles = loadSnapshotFiles(siteKey, detectedBaseRev, storeDir);
     if (Object.keys(oldBaseFiles).length > 0) {
+      // Catch syntax errors in the pushed commit BEFORE 3-way AST rebase so broken syntax
+      // reports an exact `file:line:col` Mode C diagnostic instead of a rebase conflict.
+      const preGate = runPrePushVerificationGate({ baseFiles: oldBaseFiles, editedFiles, allowUnsafe: true });
+      const syntaxDiags = (preGate.diagnostics || []).filter((d) => d.kind === 'syntax_error');
+      if (syntaxDiags.length > 0) {
+        return {
+          ok: false,
+          rejected: true,
+          mode: 'mode_c_rejected',
+          diagnostics: syntaxDiags,
+          securityWarnings: [],
+        };
+      }
       const filterSrc = (map) => {
         const out = {};
         for (const [k, v] of Object.entries(map || {})) {
@@ -1333,6 +1534,7 @@ export async function materializeAndPublishPush(
       return true;
     });
     if (!activated) return { ok: false, error: 'workspace_changed' };
+    try { prunePublications(siteKey, storeDir); } catch {}
 
     const changedEntries = Object.entries(urlOverrides).filter(([, o]) => o && o.changed !== false);
     const changedUrls = changedEntries.map(([u]) => u);
@@ -1377,6 +1579,28 @@ export async function materializeAndPublishPush(
   }
 }
 
+/**
+ * Delete publication directories that are neither live nor reachable via rollback.
+ * Each publication stores a full workspace copy, so unbounded growth adds up quickly.
+ */
+export function prunePublications(siteKey, storeDir = null) {
+  return withSiteHistoryLock(siteKey, storeDir, () => {
+    const siteDir = getSiteDir(siteKey, storeDir);
+    const history = loadSiteHistory(siteKey, storeDir);
+    const root = path.join(siteDir, 'publications');
+    if (!history || !fs.existsSync(root)) return { removed: [] };
+    const keep = new Set([history.live_publication, history.previous_live_publication?.id,
+      ...(history.publication_stack || []).map((p) => p?.id)].filter(Boolean));
+    const removed = [];
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || keep.has(ent.name) || !/^[a-f0-9]{32}$/.test(ent.name)) continue;
+      fs.rmSync(path.join(root, ent.name), { recursive: true, force: true });
+      removed.push(ent.name);
+    }
+    return { removed };
+  });
+}
+
 function publicationRecord(siteDir, history) {
   const resolved = resolvePublicationPaths(siteDir, history);
   if (!resolved || !fs.existsSync(resolved.manifest) || !fs.existsSync(resolved.workspace)) return null;
@@ -1386,11 +1610,18 @@ function publicationRecord(siteDir, history) {
   };
 }
 
-function activatePublication(siteDir, history, publication, previous) {
+const MAX_PUBLICATION_HISTORY = Number(process.env.SLIVERBACK_MAX_PUBLICATIONS || 20);
+
+function activatePublication(siteDir, history, publication, previous, { stack } = {}) {
+  // `publication_stack` lets `rollback-publication` walk back more than one step.
+  let nextStack = Array.isArray(stack) ? stack : Array.isArray(history.publication_stack) ? history.publication_stack : [];
+  if (stack === undefined && previous) nextStack = [...nextStack, previous].slice(-MAX_PUBLICATION_HISTORY);
+  const top = nextStack.length ? nextStack[nextStack.length - 1] : null;
   writeJsonAtomic(path.join(siteDir, 'history.json'), {
     ...history,
     live_publication: publication.id,
-    previous_live_publication: previous,
+    publication_stack: nextStack,
+    previous_live_publication: stack === undefined ? previous : top,
     latest_live_push: publication.rev,
     last_push_at: publication.pushedAt,
     last_integration_mode: publication.mode,
@@ -1407,27 +1638,33 @@ export function rollbackPublication(siteKey, { storeDir = null, expectedPublicat
     if (expectedPublicationId && (history.live_publication || 'legacy') !== expectedPublicationId) {
       return { ok: false, error: 'publication_changed' };
     }
-    const previous = history.previous_live_publication;
-    const paths = previous && resolvePublicationPaths(siteDir, { live_publication: previous.id });
-    if (previous?.id !== 'upstream' && (!paths || !fs.existsSync(paths.manifest) || !fs.existsSync(paths.workspace))) {
-      return { ok: false, error: 'previous_publication_unavailable' };
+    const stack = Array.isArray(history.publication_stack) ? [...history.publication_stack] : [];
+    const previous = stack.length ? stack.pop() : history.previous_live_publication;
+    if (!previous) return { ok: false, error: 'previous_publication_unavailable', detail: 'Nothing has been published yet, or every earlier publication was already rolled back.' };
+    const paths = resolvePublicationPaths(siteDir, { live_publication: previous.id });
+    if (previous.id !== 'upstream' && (!paths || !fs.existsSync(paths.manifest) || !fs.existsSync(paths.workspace))) {
+      return { ok: false, error: 'previous_publication_unavailable', detail: `Publication ${previous.id} is no longer stored.` };
     }
-    activatePublication(siteDir, history, previous, null);
-    return { ok: true, siteKey, rev: previous.rev, publication_id: previous.id, published_locally: true };
+    activatePublication(siteDir, history, previous, null, { stack });
+    return {
+      ok: true, siteKey, rev: previous.rev, publication_id: previous.id, published_locally: true,
+      restored: previous.id === 'upstream' ? 'upstream' : 'publication', remaining_rollbacks: stack.length,
+    };
   });
 }
 
 async function notifyPublication(event, { storeDir, daemonUrl, daemonToken }) {
-  const endpoint = String(daemonUrl ?? (process.env.SLIVERBACK_DAEMON_URL || 'http://127.0.0.1:47821')).trim();
+  const endpoint = String(daemonUrl ?? resolveDaemonUrl()).trim();
   const token = resolveSliverbackAuthToken(storeDir, daemonToken);
-  const pending = { published_locally: true, daemon_notified: false, browser_loaded: false };
+  const pending = { published_locally: true, daemon_notified: false, browser_loaded: false, daemon_url: endpoint || null };
   if (!endpoint) return pending;
   try {
     const response = await fetch(`${endpoint.replace(/\/$/, '')}/v1/notify-push`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...sliverbackOwnerHeaders(), ...(token ? { 'X-Sliverback-Token': token } : {}) },
       body: JSON.stringify(event),
-      signal: AbortSignal.timeout(2000),
+      // The daemon waits up to ~1.6s for a browser acknowledgement before answering.
+      signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) return pending;
     const result = await response.json();
@@ -1435,6 +1672,7 @@ async function notifyPublication(event, { storeDir, daemonUrl, daemonToken }) {
       ...pending,
       daemon_notified: result.ok === true,
       browser_loaded: result.browser_loaded === true,
+      browser_clients: Number(result.clients) || 0,
       recent_errors: Array.isArray(result.recentErrors) ? result.recentErrors : [],
     };
   } catch {
@@ -1470,7 +1708,8 @@ export function threeWayRebaseSiteFiles(baseFiles, agentFiles, newUpstreamFiles)
     // Both agent AND upstream modified this file -> 3-way AST merge for JS!
     if (/\.(?:m?js|jsx)$/i.test(p) && typeof b === 'string' && typeof a === 'string' && typeof u === 'string') {
       const m = threeWayAstMerge(b, a, u);
-      if (m && m.ok && !m.has_conflicts && typeof m.merged_code === 'string') {
+      const conflicted = !m || m.has_conflicts === true || m.clean === false || (Array.isArray(m.conflicts) && m.conflicts.length > 0);
+      if (m && m.ok && !conflicted && typeof m.merged_code === 'string') {
         mergedFiles[p] = m.merged_code;
         continue;
       }

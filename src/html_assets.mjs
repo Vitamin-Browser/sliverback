@@ -143,6 +143,15 @@ export function extractOriginsFromAssetMap(assetMap = {}, extraUrls = []) {
   return [...origins].sort();
 }
 
+/**
+ * True for `<script type>` values browsers execute as JavaScript: absent/empty, `module`,
+ * or a JavaScript MIME type. Shared with the browser extensions' inline-script splicer.
+ */
+export function isJavaScriptScriptType(typeAttr = '') {
+  const type = String(typeAttr || '').trim().toLowerCase().split(';')[0].trim();
+  return !type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/jscript)$/.test(type);
+}
+
 export function getHtmlAssets(html) {
   const found = { baseHref: null, styles: [], scripts: [] };
   let inlineOrdinal = 0;
@@ -153,12 +162,11 @@ export function getHtmlAssets(html) {
       found.styles.push(attrs.href);
     }
     if (node.tagName === 'script') {
-      const type = (attrs.type || '').trim().toLowerCase().split(';')[0];
       const location = node.sourceCodeLocation;
       const code = location?.endTag ? html.slice(location.startTag.endOffset, location.endTag.startOffset) : '';
       // Native capture numbers nonempty inline elements, including non-JavaScript script types.
       const inline = attrs.src === undefined && code ? inlineOrdinal++ : null;
-      if ((!type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/jscript)$/.test(type)) && location?.endTag) {
+      if (isJavaScriptScriptType(attrs.type) && location?.endTag) {
         const start = location.startTag.endOffset;
         const end = location.endTag.startOffset;
         found.scripts.push({ src: attrs.src, start, end, code, inlineOrdinal: inline });

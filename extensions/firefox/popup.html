@@ -19,10 +19,12 @@
     .site { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid #232836; }
     .site:last-child { border-bottom: 0; }
     .muted { color: #9ca3af; font-size: 11px; }
+    .hint { background: #2a1517; border: 1px solid #7f1d1d; color: #fca5a5; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; display: none; }
   </style>
 </head>
 <body>
   <h1>Sliverback <span id="statusBadge" class="badge">Connecting…</span></h1>
+  <div id="hint" class="hint"></div>
   <div class="card">
     <div id="tabUrl" class="muted">Loading current tab…</div>
     <div class="row">
@@ -37,10 +39,11 @@
     <div style="font-weight:600;margin-bottom:4px;">Mounted Sites</div>
     <div id="sitesList" class="muted">None yet.</div>
   </div>
-  <details class="card">
+  <details id="settings" class="card">
     <summary style="cursor:pointer;font-weight:600;">Daemon Settings</summary>
     <input id="daemonBase" placeholder="http://127.0.0.1:47821" />
-    <input id="daemonToken" type="password" placeholder="Bearer token (~/.sliverback/daemon.token)" />
+    <input id="daemonToken" type="password" placeholder="Bearer token (run `sliverback token`)" autocomplete="off" />
+    <div id="tokenStatus" class="muted" style="margin-top:4px;"></div>
     <div class="row">
       <label class="muted"><input id="killSwitch" type="checkbox" style="width:auto;" /> Pause all overrides</label>
       <button id="saveBtn" class="secondary" style="margin-left:auto;">Save</button>

@@ -112,9 +112,69 @@ function encodeIpBytes(ip) {
   return null;
 }
 
+// --- minimal DER reader (only what is needed to pick certificates apart) -------------------------------------
+
+function readTlv(buf, offset) {
+  if (offset + 2 > buf.length) throw new Error('DER: truncated');
+  const tag = buf[offset];
+  let len = buf[offset + 1];
+  let headerLen = 2;
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    if (n < 1 || n > 4 || offset + 2 + n > buf.length) throw new Error('DER: bad length');
+    len = 0;
+    for (let i = 0; i < n; i++) len = (len * 256) + buf[offset + 2 + i];
+    headerLen = 2 + n;
+  }
+  const start = offset + headerLen;
+  const end = start + len;
+  if (end > buf.length) throw new Error('DER: length overruns buffer');
+  return { tag, start, end, offset };
+}
+
+function derChildren(buf, tlv) {
+  const out = [];
+  let at = tlv.start;
+  while (at < tlv.end) {
+    const child = readTlv(buf, at);
+    out.push(child);
+    at = child.end;
+  }
+  return out;
+}
+
+/**
+ * RFC 5280 §4.2.1.2 method (1): keyIdentifier = SHA-1 of the subjectPublicKey BIT STRING *contents*
+ * (without tag, length and the unused-bits octet) — NOT of the whole SubjectPublicKeyInfo.
+ */
 function extractSpkiKeyHash(spkiDer) {
-  // Locate the BIT STRING inside SubjectPublicKeyInfo and hash its key payload (RFC 5280 §4.2.1.2)
-  return crypto.createHash('sha1').update(spkiDer).digest();
+  const spki = readTlv(spkiDer, 0);
+  const [, bitString] = derChildren(spkiDer, spki); // [AlgorithmIdentifier, BIT STRING]
+  if (!bitString || bitString.tag !== 0x03) throw new Error('SPKI: missing subjectPublicKey BIT STRING');
+  return crypto.createHash('sha1').update(spkiDer.subarray(bitString.start + 1, bitString.end)).digest();
+}
+
+/** Pull the raw subject Name and (if present) the real SubjectKeyIdentifier extension out of a certificate. */
+function parseIssuerParts(certDer) {
+  const cert = readTlv(certDer, 0);
+  const [tbs] = derChildren(certDer, cert);
+  const fields = derChildren(certDer, tbs);
+  const base = fields[0].tag === 0xa0 ? 1 : 0; // optional [0] version
+  const subject = fields[base + 4];
+  const extWrapper = fields.find((f) => f.tag === 0xa3);
+  let ski = null;
+  if (extWrapper) {
+    const [extSeq] = derChildren(certDer, extWrapper);
+    for (const ext of derChildren(certDer, extSeq)) {
+      const parts = derChildren(certDer, ext);
+      const oid = certDer.subarray(parts[0].start, parts[0].end);
+      if (!oid.equals(Buffer.from([0x55, 0x1d, 0x0e]))) continue; // 2.5.29.14 subjectKeyIdentifier
+      const octets = parts[parts.length - 1]; // extnValue OCTET STRING wrapping the keyIdentifier OCTET STRING
+      const [inner] = derChildren(certDer, octets);
+      if (inner?.tag === 0x04) ski = Buffer.from(certDer.subarray(inner.start, inner.end));
+    }
+  }
+  return { subjectDer: Buffer.from(certDer.subarray(subject.offset, subject.end)), ski };
 }
 
 function derToPem(derBuf, label = 'CERTIFICATE') {
@@ -137,9 +197,11 @@ const OID_SERVER_AUTH = '1.3.6.1.5.5.7.3.1';
 function buildSignedCert({
   subjectAttrs,
   issuerAttrs,
+  issuerDer = null, // raw issuer Name; wins over issuerAttrs so the chain's names match the CA byte-for-byte
   subjectPublicKey,
   signingPrivateKey,
   validDays,
+  notAfterMax = null, // never outlive the issuing CA
   extensions,
 }) {
   const serial = crypto.randomBytes(16);
@@ -147,7 +209,8 @@ function buildSignedCert({
   if (serial[0] === 0) serial[0] = 1;
 
   const now = new Date(Date.now() - 5 * 60 * 1000); // 5m skew tolerance
-  const notAfter = new Date(Date.now() + validDays * 24 * 60 * 60 * 1000);
+  let notAfter = new Date(Date.now() + validDays * 24 * 60 * 60 * 1000);
+  if (notAfterMax && notAfter > notAfterMax) notAfter = new Date(notAfterMax.getTime());
   const sigAlg = derSeq(derOid(OID_SHA256_RSA), derNull());
   const spkiDer = subjectPublicKey.export({ type: 'spki', format: 'der' });
 
@@ -155,7 +218,7 @@ function buildSignedCert({
     derContextExplicit(0, derInt(2)), // v3
     derInt(serial),
     sigAlg,
-    derName(issuerAttrs),
+    issuerDer || derName(issuerAttrs),
     derSeq(derTime(now), derTime(notAfter)),
     derName(subjectAttrs),
     spkiDer,
@@ -164,7 +227,7 @@ function buildSignedCert({
 
   const signature = crypto.sign('sha256', tbs, signingPrivateKey);
   const certDer = derSeq(tbs, sigAlg, derBitString(signature, 0));
-  return { certPem: derToPem(certDer, 'CERTIFICATE'), spkiDer };
+  return { certPem: derToPem(certDer, 'CERTIFICATE'), spkiDer, notAfter };
 }
 
 /**
@@ -192,7 +255,7 @@ export function generateRootCa({
     derExtension(OID_SKI, derOctet(ski), false),
   ];
 
-  const { certPem } = buildSignedCert({
+  const { certPem, notAfter } = buildSignedCert({
     subjectAttrs: attrs,
     issuerAttrs: attrs,
     subjectPublicKey: publicKey,
@@ -205,6 +268,7 @@ export function generateRootCa({
     key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     cert: certPem,
     ski,
+    notAfter,
   };
 }
 
@@ -225,8 +289,18 @@ export function generateHostLeafCert(hostname, {
 
   const caPrivateKey = crypto.createPrivateKey(caKeyPem);
   const caX509 = new crypto.X509Certificate(caCertPem);
-  const caSpkiDer = caX509.publicKey.export({ type: 'spki', format: 'der' });
-  const caSki = extractSpkiKeyHash(caSpkiDer);
+  // Issuer name + AKI must match the CA certificate as it actually is on disk (it may come from an older
+  // release / openssl): reuse its raw subject Name and its real SubjectKeyIdentifier extension; only fall
+  // back to computing the RFC 5280 method-1 hash when the CA carries no SKI.
+  let caSubjectDer = null;
+  let caSki = null;
+  try {
+    const parts = parseIssuerParts(caX509.raw);
+    caSubjectDer = parts.subjectDer;
+    caSki = parts.ski;
+  } catch {}
+  if (!caSki) caSki = extractSpkiKeyHash(caX509.publicKey.export({ type: 'spki', format: 'der' }));
+  const caNotAfter = new Date(caX509.validTo);
 
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const leafSpkiDer = publicKey.export({ type: 'spki', format: 'der' });
@@ -252,17 +326,56 @@ export function generateHostLeafCert(hostname, {
     derExtension(OID_AKI, aki, false),
   ];
 
-  const { certPem } = buildSignedCert({
+  const { certPem, notAfter } = buildSignedCert({
     subjectAttrs: [[OID_CN, norm]],
     issuerAttrs: [[OID_CN, caCommonName], [OID_O, caOrganization]],
+    issuerDer: caSubjectDer,
     subjectPublicKey: publicKey,
     signingPrivateKey: caPrivateKey,
     validDays,
+    notAfterMax: Number.isNaN(caNotAfter.getTime()) ? null : caNotAfter,
     extensions,
   });
 
   return {
     key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     cert: certPem,
+    notAfter,
   };
+}
+
+/**
+ * Sanity-check an on-disk CA key/cert pair: parseable, a CA, currently valid and (crucially) belonging together.
+ * Returns `{ ok: true, notAfter }` or `{ ok: false, reason }` with reason in
+ * `unparseable | not_ca | not_yet_valid | expired | key_mismatch`.
+ */
+export function validateCaPair({ keyPem, certPem, now = Date.now() } = {}) {
+  let x509;
+  let key;
+  try {
+    x509 = new crypto.X509Certificate(certPem);
+    key = crypto.createPrivateKey(keyPem);
+  } catch {
+    return { ok: false, reason: 'unparseable' };
+  }
+  const notAfter = new Date(x509.validTo);
+  const notBefore = new Date(x509.validFrom);
+  if (!x509.ca) return { ok: false, reason: 'not_ca' };
+  if (notAfter.getTime() <= now) return { ok: false, reason: 'expired', notAfter };
+  // 10 minutes of grace for a CA that was generated a moment ago on a machine whose clock is slightly behind.
+  if (notBefore.getTime() > now + 10 * 60 * 1000) return { ok: false, reason: 'not_yet_valid', notAfter };
+  try {
+    if (!x509.checkPrivateKey(key)) return { ok: false, reason: 'key_mismatch', notAfter };
+  } catch {
+    return { ok: false, reason: 'key_mismatch', notAfter };
+  }
+  return { ok: true, notAfter };
+}
+
+/** Exposed for tests and tooling: RFC 5280 method-1 key identifier of a public key / SPKI. */
+export function computeKeyIdentifier(publicKeyOrSpki) {
+  const spki = Buffer.isBuffer(publicKeyOrSpki)
+    ? publicKeyOrSpki
+    : crypto.createPublicKey(publicKeyOrSpki).export({ type: 'spki', format: 'der' });
+  return extractSpkiKeyHash(spki);
 }

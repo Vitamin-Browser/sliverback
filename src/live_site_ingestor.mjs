@@ -6,7 +6,7 @@
  * mounted cleanly as a `sliverback://` Git remote.
  */
 
-import { collectFromUrl, findBrowserBinary } from '@vitamin-browser/sourcemedic/app';
+import { loadSourceMedicApp } from './sourcemedic_bridge.mjs';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 
 export async function ingestLiveUrl(targetUrl, {
@@ -19,6 +19,7 @@ export async function ingestLiveUrl(targetUrl, {
   fetch: customFetch,
 } = {}) {
   const t0 = Date.now();
+  const { collectFromUrl, findBrowserBinary } = await loadSourceMedicApp(['collectFromUrl', 'findBrowserBinary']);
   const collected = await collectFromUrl(targetUrl, {
     maxAssets,
     browser,

@@ -2,6 +2,41 @@ const $ = (id) => document.getElementById(id);
 let currentTab = null;
 let currentState = null;
 
+// Token / daemon problems get an actionable message instead of a bare "Offline".
+function describeHealth(state) {
+  if (state.connected) return { badge: 'Daemon Online', cls: 'ok', hint: '' };
+  if (!state.reachable) {
+    return { badge: 'Daemon Offline', cls: 'err', hint: 'Daemon not reachable. Start it with `sliverback start`.' };
+  }
+  if (!state.tokenRejected) {
+    return { badge: 'Daemon Error', cls: 'err', hint: `Daemon answered with an error (${state.healthError || 'unknown'}). Restart it with \`sliverback stop && sliverback start\`.` };
+  }
+  if (state.tokenState === 'missing' || !state.hasToken) {
+    return {
+      badge: 'Token missing',
+      cls: 'err',
+      hint: 'No token configured. Run `sliverback token` in a terminal and paste the output into Daemon Settings below.',
+    };
+  }
+  return {
+    badge: 'Token rejected',
+    cls: 'err',
+    hint: 'Token rejected \u2014 run `sliverback token` and paste it into Daemon Settings below.',
+  };
+}
+
+function siteForTab(sites, tabUrl) {
+  let tabOrigin = '';
+  try { tabOrigin = new URL(tabUrl || '').origin; } catch { return null; }
+  return (sites || []).find((s) => {
+    for (const raw of [s.origin, s.url]) {
+      if (!raw) continue;
+      try { if (new URL(raw).origin === tabOrigin) return true; } catch {}
+    }
+    return false;
+  }) || null;
+}
+
 async function refresh() {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   currentTab = tab || null;
@@ -13,9 +48,17 @@ async function refresh() {
   const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
   currentState = state;
   const badge = $('statusBadge');
-  badge.textContent = state.connected ? 'Daemon Online' : 'Daemon Offline';
-  badge.className = `badge ${state.connected ? 'ok' : 'err'}`;
+  const health = describeHealth(state);
+  badge.textContent = health.badge;
+  badge.className = `badge ${health.cls}`;
+  $('hint').textContent = health.hint;
+  $('hint').style.display = health.hint ? 'block' : 'none';
+  if (state.tokenState === 'missing' || state.tokenState === 'rejected') $('settings').open = true;
   $('daemonBase').value = state.daemonBase || 'http://127.0.0.1:47821';
+  $('daemonToken').placeholder = state.hasToken
+    ? 'Token configured (leave blank to keep). New one: `sliverback token`'
+    : 'No token set. Run `sliverback token` and paste it here';
+  $('tokenStatus').textContent = state.hasToken ? 'Token: configured' : 'Token: not configured';
   $('killSwitch').checked = Boolean(state.killSwitch);
 
   if (canMount) {
@@ -33,7 +76,27 @@ async function refresh() {
     for (const s of sites) {
       const row = document.createElement('div');
       row.className = 'site';
-      row.innerHTML = `<div><div>${s.siteKey}</div><div class="muted">${s.overrideCount} overrides</div></div>`;
+      const info = document.createElement('div');
+      const title = document.createElement('div');
+      title.textContent = s.siteKey;
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+      meta.textContent = `${s.overrideCount} overrides`;
+      if (s.drift?.detected) {
+        const chip = document.createElement('span');
+        chip.textContent = ' · redeployed';
+        chip.title = s.drift.hint || 'Upstream redeployed — run git pull --rebase';
+        chip.style.cssText = 'color:#f59e0b;font-weight:600;cursor:help;';
+        meta.appendChild(chip);
+      }
+      if (s.errorCount > 0) {
+        const err = document.createElement('span');
+        err.textContent = ` · ${s.errorCount} err`;
+        err.title = `Run: sliverback logs ${s.siteKey}`;
+        err.style.cssText = 'color:#ef4444;font-weight:600;';
+        meta.appendChild(err);
+      }
+      info.append(title, meta);
       const btn = document.createElement('button');
       btn.className = 'secondary';
       btn.textContent = s.enabled ? 'Active' : 'Paused';
@@ -41,7 +104,7 @@ async function refresh() {
         await browser.runtime.sendMessage({ type: 'TOGGLE_SITE', siteKey: s.siteKey, enabled: !s.enabled });
         await refresh();
       };
-      row.appendChild(btn);
+      row.append(info, btn);
       list.appendChild(row);
     }
   }
@@ -63,7 +126,7 @@ $('copyBtn').onclick = async () => {
 };
 
 $('healBtn').onclick = async () => {
-  const site = (currentState?.sites || []).find((s) => currentTab?.url?.startsWith(s.origin || ''));
+  const site = siteForTab(currentState?.sites, currentTab?.url);
   if (!site) { $('feedback').textContent = 'Mount the current site first.'; return; }
   $('feedback').textContent = `Healing ${site.siteKey} with SourceMedic…`;
   const res = await browser.runtime.sendMessage({ type: 'HEAL_SITE', siteKey: site.siteKey });
@@ -78,6 +141,7 @@ $('saveBtn').onclick = async () => {
     daemonToken: $('daemonToken').value,
     killSwitch: $('killSwitch').checked,
   });
+  $('daemonToken').value = ''; // never keep the secret sitting in the field
   $('feedback').textContent = 'Settings saved.';
   await refresh();
 };

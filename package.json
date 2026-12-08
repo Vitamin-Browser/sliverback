@@ -4,6 +4,27 @@
   "description": "Treat any live website as a Git remote: capture & recover source with SourceMedic, edit locally in any coding agent, and git push live overrides straight into your browser.",
   "type": "module",
   "license": "MIT",
+  "author": "Vitamin Browser",
+  "homepage": "https://github.com/Vitamin-Browser/sliverback#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Vitamin-Browser/sliverback.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Vitamin-Browser/sliverback/issues"
+  },
+  "keywords": [
+    "git",
+    "git-remote-helper",
+    "live-editing",
+    "browser",
+    "devtools",
+    "overrides",
+    "source-maps",
+    "coding-agents",
+    "cdp",
+    "webdriver-bidi"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -23,8 +44,10 @@
     "./sourcemedic": "./src/sourcemedic_bridge.mjs",
     "./daemon": "./src/sliverback_daemon.mjs",
     "./daemon-client": "./src/daemon_client.mjs",
+    "./daemon-plugins": "./src/daemon_plugins.mjs",
     "./changes": "./src/change_history.mjs",
     "./browser": "./src/browser_driver.mjs",
+    "./browser-protocol": "./src/browser_protocol.mjs",
     "./observation": "./src/browser_observation_collector.mjs",
     "./session": "./src/managed_session.mjs",
     "./firefox-bidi": "./src/firefox_bidi_interceptor.mjs",
@@ -35,7 +58,9 @@
     "./setup": "./src/setup_onboarding.mjs",
     "./handoff": "./src/agent_handoff.mjs",
     "./watcher": "./src/workspace_watcher.mjs",
-    "./git-remote": "./bin/git-remote-sliverback"
+    "./cli": "./bin/sliverback.mjs",
+    "./git-remote": "./bin/git-remote-sliverback",
+    "./extension-core": "./extensions/shared/sliverback_ext_core.js"
   },
   "bin": {
     "sliverback": "./bin/sliverback.mjs",
@@ -46,16 +71,26 @@
     "src/",
     "extensions/firefox/",
     "extensions/chrome/",
+    "extensions/shared/",
+    "extensions/dist/chrome/",
+    "extensions/dist/firefox/",
     "extensions/PRIVACY.md",
     "extensions/build.mjs",
-    "docs/",
+    "docs/*.md",
     "skills/",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "test": "node --test --test-concurrency=3 test/*.test.mjs",
+    "test:fast": "node --test --test-concurrency=4 test/ast_correctness.test.mjs test/extensions.test.mjs test/mitm_proxy.test.mjs",
+    "check": "node scripts/check.mjs",
+    "check:pack": "node scripts/pack-smoke.mjs",
     "build:extensions": "node extensions/build.mjs",
+    "dev:link": "node scripts/dev-link.mjs link",
+    "dev:unlink": "node scripts/dev-link.mjs unlink",
+    "dev:status": "node scripts/dev-link.mjs status",
+    "prepublishOnly": "node scripts/check.mjs && node extensions/build.mjs",
     "start": "node bin/sliverback.mjs start"
   },
   "dependencies": {
@@ -66,10 +101,24 @@
     "@jridgewell/gen-mapping": "0.3.13",
     "@jridgewell/remapping": "^2.3.5",
     "@jridgewell/trace-mapping": "^0.3.31",
-    "@vitamin-browser/sourcemedic": "file:../sourcemedic",
+    "@vitamin-browser/sourcemedic": "^0.1.0-alpha.1",
     "esbuild": "^0.28.2",
     "js-beautify": "^2.0.3",
     "magic-string": "^1.4.5",
     "parse5": "^7.3.0"
+  },
+  "peerDependencies": {
+    "assemblyscript": ">=0.27"
+  },
+  "peerDependenciesMeta": {
+    "assemblyscript": {
+      "optional": true
+    }
+  },
+  "devLinks": {
+    "@vitamin-browser/sourcemedic": "../sourcemedic"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

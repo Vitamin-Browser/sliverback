@@ -1,0 +1,605 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
+import { loadSiteHistory, loadSnapshotFiles, materializeAndPublishPush, resolveOwnerStoreDir } from '../src/sliverback_store.mjs';
+import { recordChange } from '../src/change_history.mjs';
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+async function startSite(t) {
+  const server = http.createServer((req, res) => {
+    const p = req.url.split('?')[0];
+    if (['/a', '/b', '/c'].includes(p)) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>${p}</title></head><body><h1>${p}</h1><script src="/shared.js"></script></body></html>`);
+    } else if (p === '/shared.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('window.v=1;\n');
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+function tempStore(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-daemon-plugins-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function startDaemon(t, opts = {}) {
+  const storeDir = opts.storeDir || tempStore(t);
+  const daemon = createSliverbackDaemon({ port: 0, requireToken: true, ...opts, storeDir });
+  const info = await daemon.start();
+  t.after(() => daemon.stop());
+  const base = `http://127.0.0.1:${info.port}`;
+  const H = { 'X-Sliverback-Token': info.token, 'Content-Type': 'application/json' };
+  const call = async (p, { method = 'GET', body, headers = {}, raw = false } = {}) => {
+    const res = await fetch(`${base}${p}`, {
+      method,
+      headers: { ...H, ...headers },
+      ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, headers: res.headers, json, text: raw ? text : undefined };
+  };
+  return { daemon, info, base, H, storeDir, call };
+}
+
+async function capture(d, pageUrl, headers = {}) {
+  const r = await d.call('/v1/capture', { method: 'POST', body: { url: pageUrl, useChrome: false }, headers });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  return r.json;
+}
+
+/** Publish an edit of src/shared.js the way `git push` does (optionally notifying the daemon). */
+async function publish(d, siteKey, js, { ownerDir = d.storeDir, notify = true, message = 'edit shared.js' } = {}) {
+  const hist = loadSiteHistory(siteKey, ownerDir);
+  const files = loadSnapshotFiles(siteKey, hist.latest_upstream, ownerDir);
+  files['src/shared.js'] = js;
+  const pub = await materializeAndPublishPush(siteKey, files, {
+    storeDir: ownerDir,
+    commitMessage: message,
+    daemonUrl: notify ? d.base : null,
+    daemonToken: d.info.token,
+  });
+  assert.equal(pub.ok, true, JSON.stringify(pub));
+  return pub;
+}
+
+/** Minimal SSE client: collects frames, optional per-event callback. */
+function openSse(t, d, { headers = {}, onEvent = null } = {}) {
+  const events = [];
+  const waiters = [];
+  const req = http.get(`${d.base}/v1/events?token=${d.info.token}`, { headers, agent: false });
+  let buf = '';
+  const ready = new Promise((resolve, reject) => {
+    req.on('error', reject);
+    req.on('response', (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const name = /^event: (.*)$/m.exec(block)?.[1];
+          const data = /^data: (.*)$/m.exec(block)?.[1];
+          if (!name) continue;
+          const ev = { event: name, data: data ? JSON.parse(data) : null };
+          events.push(ev);
+          if (name === 'connected') resolve();
+          onEvent?.(ev);
+          for (const w of [...waiters]) {
+            if (w.match(ev)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(ev); }
+          }
+        }
+      });
+      res.on('error', () => {});
+    });
+  });
+  const close = () => { try { req.destroy(); } catch {} };
+  t.after(close);
+  return {
+    events,
+    ready,
+    close,
+    waitFor(event, pred = () => true, timeoutMs = 5000) {
+      const match = (ev) => ev.event === event && pred(ev.data);
+      const hit = events.find(match);
+      if (hit) return Promise.resolve(hit);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for SSE ${event}; got ${events.map((e) => e.event).join(',')}`)), timeoutMs);
+        waiters.push({ match, resolve: (ev) => { clearTimeout(timer); resolve(ev); } });
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin surface
+// ---------------------------------------------------------------------------------------------
+
+test('plugin routes: token and public auth, owner on ctx, per-route body limits, helpers', async (t) => {
+  const d = await startDaemon(t, {
+    plugins: [{
+      name: 'demo',
+      routes: [
+        { method: 'GET', path: '/v1/demo/ping', handler: (ctx) => ({ pong: true, owner: ctx.owner, authenticated: ctx.authenticated, plugin: ctx.plugin }) },
+        { method: 'GET', path: '/v1/demo/public', auth: 'public', handler: (ctx) => ctx.send(200, `hello ${ctx.authenticated}`, { 'Content-Type': 'text/plain' }) },
+        { method: 'POST', path: '/v1/demo/echo', maxBodyBytes: 64, handler: async (ctx) => ({ body: await ctx.readJsonBody() }) },
+        { method: ['GET', 'POST'], prefix: '/v1/demo/fail/', handler: (ctx) => ctx.error(418, 'teapot', 'short and stout', { spout: true }) },
+      ],
+    }],
+  });
+
+  assert.equal((await fetch(`${d.base}/v1/demo/ping`)).status, 401, 'token routes require the token');
+  const ping = await d.call('/v1/demo/ping', { headers: { 'X-Sliverback-Trace': 'trace_12345678' } });
+  assert.equal(ping.status, 200);
+  assert.equal(ping.json.pong, true);
+  assert.equal(ping.json.plugin, 'demo');
+  assert.equal(ping.json.authenticated, true);
+  assert.deepEqual(
+    { profileId: ping.json.owner.profileId, containerId: ping.json.owner.containerId, storeDir: ping.json.owner.storeDir, isDefault: ping.json.owner.isDefault },
+    { profileId: 'default', containerId: 'firefox-default', storeDir: d.storeDir, isDefault: true },
+  );
+  assert.equal(ping.json.requestId, 'trace_12345678', 'X-Sliverback-Trace is accepted as the request id and echoed in JSON');
+  assert.equal(ping.headers.get('x-request-id'), 'trace_12345678');
+
+  const owned = await d.call('/v1/demo/ping', { headers: { 'X-Vitamin-Container': 'firefox-container-3' } });
+  assert.equal(owned.json.owner.containerId, 'firefox-container-3');
+  assert.equal(owned.json.owner.storeDir, resolveOwnerStoreDir(d.storeDir, { containerId: 'firefox-container-3', create: false }));
+  assert.equal(owned.json.owner.isDefault, false);
+
+  const pub = await fetch(`${d.base}/v1/demo/public`);
+  assert.equal(pub.status, 200, 'public routes skip the token');
+  assert.equal(await pub.text(), 'hello false');
+
+  const small = await d.call('/v1/demo/echo', { method: 'POST', body: { a: 1 } });
+  assert.deepEqual(small.json.body, { a: 1 });
+  const big = await d.call('/v1/demo/echo', { method: 'POST', body: { a: 'x'.repeat(200) } });
+  assert.equal(big.status, 413);
+  assert.equal(big.json.error, 'payload_too_large');
+  const arr = await d.call('/v1/demo/echo', { method: 'POST', body: [1] });
+  assert.equal(arr.status, 400);
+  assert.equal(arr.json.error, 'json_body_must_be_object');
+
+  const fail = await d.call('/v1/demo/fail/anything');
+  assert.equal(fail.status, 418);
+  assert.equal(fail.json.error, 'teapot');
+  assert.equal(fail.json.detail, 'short and stout');
+  assert.equal(fail.json.spout, true);
+
+  // Core routes keep their own (smaller) body limits.
+  const hugeAck = await d.call('/v1/sites/publication-loaded', { method: 'POST', body: { siteKey: 'x', pad: 'y'.repeat(9000) } });
+  assert.equal(hugeAck.status, 413);
+});
+
+test('plugin routes cannot shadow core routes; dropped hooks are rejected', async (t) => {
+  const storeDir = tempStore(t);
+  const make = (plugins) => createSliverbackDaemon({ port: 0, storeDir, plugins });
+  const handler = () => ({ ok: true });
+
+  await assert.rejects(make([{ name: 'x', routes: [{ method: 'GET', path: '/v1/status', handler }] }]).start(), /collides with core route GET \/v1\/status/);
+  await assert.rejects(make([{ name: 'x', routes: [{ method: '*', prefix: '/v1/sites/', handler }] }]).start(), /collides with core route/);
+  await assert.rejects(make([{ name: 'x', routes: [{ method: 'GET', path: '/v1/heal-jobs/x', handler }] }]).start(), /collides with core route/);
+  await assert.rejects(make([{ name: 'x', routes: [{ method: 'GET', path: '/v1/status', override: true, handler }] }]).start(), /overrides are not supported/);
+  await assert.rejects(make([
+    { name: 'a', routes: [{ method: 'GET', path: '/v1/x/y', handler }] },
+    { name: 'b', routes: [{ method: 'GET', path: '/v1/x/y', handler }] },
+  ]).start(), /duplicates plugin "a"/);
+  assert.throws(() => make([{ name: 'x', decorate: { status: () => {} } }]), /"decorate" is not part of the plugin API/);
+  assert.throws(() => make([{ name: 'x', heal: { backend: () => {} } }]), /"heal" is not part of the plugin API/);
+  assert.equal(fs.existsSync(path.join(storeDir, 'daemon.json')), false, 'nothing was bound');
+
+  // A different method on a core path does not collide.
+  const ok = make([{ name: 'x', routes: [{ method: 'POST', path: '/v1/logs', handler }] }]);
+  await ok.start();
+  await ok.stop();
+});
+
+test('eventAliases + owner stamping on SSE, api.on, onStart/onStop, legacy extraRoutes', async (t) => {
+  const origin = await startSite(t);
+  const lifecycle = [];
+  const observed = [];
+  const d = await startDaemon(t, {
+    extraRoutes: async (ctx) => {
+      if (ctx.url.pathname !== '/v1/legacy') return false;
+      ctx.sendJson(200, { ok: true, legacy: true, sites: ctx.listSites().length });
+      return true;
+    },
+    onStart: (info) => lifecycle.push(['legacy-start', info.port, info.storeDir]),
+    onStop: () => lifecycle.push(['legacy-stop']),
+    plugins: [{
+      name: 'demo',
+      eventAliases: {
+        push_published: 'live_override_updated',
+        site_purged: (data) => ({ event: 'site_gone', data: { ...data, gone: true } }),
+      },
+      onStart: (api) => {
+        lifecycle.push(['start', api.port, api.token, api.url]);
+        api.on('site_purged', (data, meta) => observed.push({ data, owner: meta.owner }));
+      },
+      onStop: (api) => lifecycle.push(['stop', api.port]),
+    }],
+  });
+  assert.deepEqual(lifecycle[0], ['legacy-start', d.info.port, d.storeDir]);
+  assert.deepEqual(lifecycle[1], ['start', d.info.port, d.info.token, `http://127.0.0.1:${d.info.port}`]);
+  assert.equal((await d.call('/v1/legacy')).json.legacy, true);
+
+  const sse = openSse(t, d);
+  await sse.ready;
+  const owner = { 'X-Vitamin-Container': 'firefox-container-9' };
+  const ownerDir = resolveOwnerStoreDir(d.storeDir, { containerId: 'firefox-container-9', create: false });
+  const cap = await capture(d, `${origin}/a`, owner);
+  const pub = await publish(d, cap.siteKey, 'window.v = 2;', { ownerDir, notify: false });
+
+  const notified = await d.call('/v1/notify-push', { method: 'POST', headers: owner, body: { siteKey: cap.siteKey, rev: pub.rev, publicationId: pub.publication_id, commitMessage: 'edit' } });
+  assert.equal(notified.status, 200, JSON.stringify(notified.json));
+  const core = await sse.waitFor('push_published');
+  const alias = await sse.waitFor('live_override_updated');
+  assert.equal(core.data.containerId, 'firefox-container-9', 'owner-scoped events carry the containerId');
+  assert.equal(core.data.ownerProfile, 'default');
+  assert.equal(alias.data.publicationId, pub.publication_id);
+  assert.equal(alias.data.rev, pub.rev);
+  assert.equal(alias.data.containerId, 'firefox-container-9');
+
+  const purged = await d.call('/v1/sites/purge', { method: 'POST', headers: owner, body: { siteKey: cap.siteKey, confirmSiteKey: cap.siteKey } });
+  assert.equal(purged.status, 200);
+  const gone = await sse.waitFor('site_gone');
+  assert.equal(gone.data.gone, true);
+  assert.equal(gone.data.url, `${origin}/a`);
+  assert.equal(gone.data.containerId, 'firefox-container-9');
+  assert.equal(observed.length, 1, 'api.on sees core events');
+  assert.equal(observed[0].data.siteKey, cap.siteKey);
+  assert.equal(observed[0].owner.storeDir, ownerDir);
+
+  await d.daemon.stop();
+  assert.deepEqual(lifecycle.slice(2), [['stop', d.info.port], ['legacy-stop']], 'onStop runs in reverse order');
+});
+
+test('api.notifyPublication waits for the browser ack; status reports browser_loaded_revision', async (t) => {
+  const origin = await startSite(t);
+  let api = null;
+  const d = await startDaemon(t, { plugins: [{ name: 'demo', onStart: (a) => { api = a; } }] });
+  const cap = await capture(d, `${origin}/a`);
+  const pub = await publish(d, cap.siteKey, 'window.v = 2;', { notify: false });
+
+  // A simulated browser: reload on push_published, then acknowledge.
+  const sse = openSse(t, d, {
+    onEvent: (ev) => {
+      if (ev.event !== 'push_published') return;
+      void fetch(`${d.base}/v1/sites/publication-loaded`, {
+        method: 'POST',
+        headers: d.H,
+        body: JSON.stringify({ siteKey: ev.data.siteKey, publicationId: ev.data.publicationId, rev: ev.data.rev }),
+      });
+    },
+  });
+  await sse.ready;
+  const n = await api.notifyPublication(cap.siteKey, d.storeDir, { source: 'source_hooks' });
+  assert.equal(n.browser_loaded, true);
+  assert.equal(n.clients, 1);
+  assert.equal(n.publicationId, pub.publication_id);
+  assert.equal(n.rev, pub.rev);
+  const ev = await sse.waitFor('push_published');
+  assert.equal(ev.data.source, 'source_hooks');
+
+  const site = api.listSites(d.storeDir)[0];
+  assert.equal(site.publication_id, pub.publication_id);
+  assert.equal(site.latest_live_push, pub.rev);
+  assert.equal(site.browser_loaded_revision, pub.rev);
+  assert.equal(site.latestPush, pub.rev, 'listSites reads the real history fields');
+  assert.equal(site.activePublication, pub.publication_id);
+  assert.equal(site.changed_count, 1);
+  assert.equal(site.rebundle_ok, true);
+
+  const stale = await d.call('/v1/sites/publication-loaded', { method: 'POST', body: { siteKey: cap.siteKey, publicationId: 'f'.repeat(32), rev: 'x' } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error, 'publication_changed');
+});
+
+test('ctx.concurrency: idempotent replay and revision conflicts; unknown change types are not undone by core', async (t) => {
+  const origin = await startSite(t);
+  const d = await startDaemon(t, {
+    plugins: [{
+      name: 'demo',
+      routes: [{
+        method: 'POST',
+        path: '/v1/demo/change',
+        handler: async (ctx) => {
+          const body = await ctx.readJsonBody();
+          const conc = ctx.concurrency(body.siteKey, body);
+          if (conc.replay) return { replayed: true, changeId: conc.replay.changeId };
+          if (conc.conflict) return ctx.json(409, conc.conflict);
+          const change = recordChange(ctx.ownerDir, body.siteKey, {
+            kind: 'demo_rule',
+            containerId: ctx.owner.containerId,
+            baseRevision: conc.baseRevision,
+            idempotencyKey: conc.idempotencyKey,
+            reverseOp: { type: 'demo_restore' },
+          });
+          return { replayed: false, changeId: change.changeId, activeRevision: change.resultingRevision };
+        },
+      }],
+    }],
+  });
+  const { siteKey } = await capture(d, `${origin}/a`);
+
+  const first = await d.call('/v1/demo/change', { method: 'POST', headers: { 'Idempotency-Key': 'k1' }, body: { siteKey } });
+  assert.equal(first.json.replayed, false);
+  const again = await d.call('/v1/demo/change', { method: 'POST', headers: { 'Idempotency-Key': 'k1' }, body: { siteKey } });
+  assert.equal(again.json.replayed, true);
+  assert.equal(again.json.changeId, first.json.changeId);
+
+  const conflict = await d.call('/v1/demo/change', { method: 'POST', headers: { 'If-Match': '"rev_stale"' }, body: { siteKey } });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.error, 'revision_conflict');
+  assert.equal(conflict.json.expectedRevision, 'rev_stale');
+  assert.equal(conflict.json.activeRevision, first.json.activeRevision);
+  const matching = await d.call('/v1/demo/change', { method: 'POST', body: { siteKey, expectedRevision: first.json.activeRevision } });
+  assert.equal(matching.status, 200);
+  assert.equal(matching.json.replayed, false);
+
+  const changes = await d.call(`/v1/changes?siteKey=${siteKey}&containerId=firefox-default`);
+  assert.equal(changes.json.changes.length, 2);
+  assert.equal(changes.json.activeRevision, matching.json.activeRevision);
+  assert.equal((await d.call(`/v1/changes?siteKey=${siteKey}&containerId=other`)).json.changes.length, 0);
+
+  const undo = await d.call('/v1/changes/rollback', { method: 'POST', body: { siteKey } });
+  assert.equal(undo.status, 422);
+  assert.equal(undo.json.error, 'unsupported_change_type');
+  assert.equal(undo.json.type, 'demo_restore');
+  assert.match(undo.json.hint, /component that produced it/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Upstreamed core behaviour
+// ---------------------------------------------------------------------------------------------
+
+test('notify-push records idempotent changes; changes/rollback dispatches git publications', async (t) => {
+  const origin = await startSite(t);
+  const d = await startDaemon(t);
+  const { siteKey } = await capture(d, `${origin}/a`);
+  const pub1 = await publish(d, siteKey, 'window.v = 2;', { message: 'two' });
+  const pub2 = await publish(d, siteKey, 'window.v = 3;', { message: 'three' });
+  assert.equal(pub2.daemon_notified, true);
+
+  // Re-sending the same notification does not duplicate the change record.
+  const resent = await d.call('/v1/notify-push', { method: 'POST', body: { siteKey, rev: pub2.rev, publicationId: pub2.publication_id } });
+  assert.equal(resent.status, 200);
+  const stale = await d.call('/v1/notify-push', { method: 'POST', body: { siteKey, rev: pub1.rev, publicationId: pub1.publication_id } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error, 'publication_changed');
+
+  const { changes } = (await d.call(`/v1/changes?siteKey=${siteKey}`)).json;
+  assert.equal(changes.length, 2);
+  assert.deepEqual(changes.map((c) => c.summary), ['three', 'two']);
+  assert.equal(changes[0].reverseOp.type, 'restore_git_revision');
+  assert.equal(changes[0].reverseOp.publicationId, pub2.publication_id);
+  assert.equal(resent.json.changeId, changes[0].changeId);
+
+  const older = await d.call('/v1/changes/rollback', { method: 'POST', body: { siteKey, changeId: changes[1].changeId } });
+  assert.equal(older.status, 409, 'an older publication cannot be undone while a newer one is live');
+  assert.equal(older.json.error, 'publication_changed');
+
+  const rb = await d.call('/v1/changes/rollback', { method: 'POST', headers: { 'Idempotency-Key': 'rb-1' }, body: { siteKey } });
+  assert.equal(rb.status, 200, JSON.stringify(rb.json));
+  assert.equal(rb.json.rolledBackChangeId, changes[0].changeId);
+  assert.equal(rb.json.publication_id, pub1.publication_id);
+  assert.equal(rb.json.restoredKind, 'git_push');
+  assert.equal(rb.json.browser_loaded, false);
+  const replay = await d.call('/v1/changes/rollback', { method: 'POST', headers: { 'Idempotency-Key': 'rb-1' }, body: { siteKey } });
+  assert.equal(replay.json.idempotentReplay, true);
+  assert.equal(replay.json.changeId, rb.json.changeId);
+  const ov = await d.call(`/v1/override?url=${encodeURIComponent(`${origin}/shared.js`)}`);
+  assert.match(ov.json.body, /v = 2/, 'first publication is live again');
+
+  const rb2 = await d.call('/v1/changes/rollback', { method: 'POST', body: { siteKey } });
+  assert.equal(rb2.json.restored, 'upstream');
+  const none = await d.call('/v1/changes/rollback', { method: 'POST', body: { siteKey } });
+  assert.equal(none.status, 404);
+  assert.equal(none.json.error, 'nothing_to_rollback');
+
+  const rbPub = await d.call('/v1/sites/rollback-publication', { method: 'POST', body: { siteKey } });
+  assert.equal(rbPub.status, 409);
+  assert.equal(rbPub.json.error, 'previous_publication_unavailable');
+  assert.equal((await d.call('/v1/sites/rollback-publication', { method: 'POST', body: { siteKey: 'nope' } })).status, 404);
+});
+
+test('override scoping by pageUrl/siteKey, keyed manifests, response aliases, WASM shim, previews and toggle', async (t) => {
+  const origin = await startSite(t);
+  const d = await startDaemon(t);
+  const a = await capture(d, `${origin}/a`);
+  const b = await capture(d, `${origin}/b`);
+  const pub = await publish(d, a.siteKey, 'window.v = 2;');
+  const js = encodeURIComponent(`${origin}/shared.js`);
+  const page = (p) => encodeURIComponent(`${origin}${p}`);
+
+  const unscoped = await d.call(`/v1/override?url=${js}`);
+  assert.equal(unscoped.json.hit, true);
+  assert.equal(unscoped.json.matched, true);
+  assert.equal(unscoped.json.stripSri, true);
+  assert.equal(unscoped.json.rev, pub.rev);
+  assert.equal((await d.call(`/v1/override?url=${js}&pageUrl=${page('/a')}`)).json.siteKey, a.siteKey);
+  const onB = await d.call(`/v1/override?url=${js}&pageUrl=${page('/b')}`);
+  assert.equal(onB.status, 404, 'page /b is its own site: A\'s override must not leak into it');
+  assert.equal(onB.json.matched, false);
+  assert.equal((await d.call(`/v1/override?url=${js}&siteKey=${b.siteKey}`)).status, 404);
+  assert.equal((await d.call(`/v1/override?url=${js}&siteKey=${a.siteKey}`)).status, 200);
+  assert.equal((await d.call(`/v1/override?url=${js}&pageUrl=${page('/c')}`)).status, 200, 'prefer: unknown pages fall back to every site');
+  const strict = await startDaemon(t, { storeDir: d.storeDir, overridePageScope: 'strict' });
+  assert.equal((await strict.call(`/v1/override?url=${js}&pageUrl=${page('/c')}`)).status, 404, 'strict: unknown pages match nothing');
+
+  const all = (await d.call('/v1/override-manifest')).json;
+  assert.equal(all.sites.length, 2, 'sites array kept for existing clients');
+  assert.deepEqual(Object.keys(all.manifests).sort(), [a.siteKey, b.siteKey].sort());
+  assert.deepEqual(all.manifests[a.siteKey].overrideUrls, [`${origin}/shared.js`]);
+  assert.equal(all.manifests[a.siteKey].publication_id, pub.publication_id);
+  assert.ok(all.manifests[a.siteKey].activeRevision);
+  const one = (await d.call(`/v1/override-manifest?siteKey=${a.siteKey}`)).json;
+  assert.equal(one.siteKey, a.siteKey);
+  assert.ok(one.manifests[a.siteKey]);
+
+  // Preview: path validation, files new to the workspace, merge.
+  const post = (body) => d.call('/v1/preview', { method: 'POST', body: { siteKey: b.siteKey, ...body } });
+  assert.equal((await post({ files: { '../escape.js': 'x' } })).json.error, 'invalid_preview_path');
+  assert.equal((await post({ files: { '.git/config': 'x' } })).json.error, 'invalid_preview_path');
+  assert.equal((await post({ files: [] })).json.error, 'invalid_files_map');
+  const p1 = await post({ files: { 'src/new.js': 'window.fresh = 1;', 'notes.bin': 'ignored' } });
+  assert.deepEqual(p1.json.paths, ['src/new.js']);
+  const fresh = await d.call(`/v1/override?url=${encodeURIComponent(`${origin}/new.js`)}&pageUrl=${page('/b')}`);
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.json.isPreview, true);
+  assert.equal(fresh.json.body, 'window.fresh = 1;');
+  assert.equal(fresh.headers.get('x-sliverback-preview'), '1');
+  const p2 = await post({ merge: true, files: { 'src/shared.js': 'window.v = "preview";' } });
+  assert.deepEqual(p2.json.paths, ['src/new.js', 'src/shared.js']);
+  assert.match((await d.call(`/v1/override?url=${js}&pageUrl=${page('/b')}`)).json.body, /preview/);
+  const manifestB = (await d.call(`/v1/override-manifest?siteKey=${b.siteKey}`)).json;
+  assert.deepEqual(manifestB.previewPaths, ['src/new.js', 'src/shared.js']);
+  const p3 = await post({ files: { 'src/shared.js': 'window.v = "preview";' } });
+  assert.deepEqual(p3.json.paths, ['src/shared.js'], 'without merge the preview is replaced');
+  const del = await d.call('/v1/preview', { method: 'DELETE', body: { siteKey: b.siteKey } });
+  assert.equal(del.json.cleared, true);
+
+  // A publication that hot-swaps a WASM module injects its shim into the otherwise unedited HTML.
+  const manifestPath = path.join(d.storeDir, 'sites', a.siteKey, 'publications', pub.publication_id, 'overrides', 'overrides.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(manifest.overrides[`${origin}/a`].changed, false, 'fixture: the document itself is unedited');
+  manifest.wasm_hotswap = 'window.__wasmShim = 1;';
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  d.daemon.invalidateOverrides(d.storeDir);
+  const doc = await d.call(`/v1/override?url=${page('/a')}&pageUrl=${page('/a')}`);
+  assert.equal(doc.json.matched, true);
+  assert.match(doc.json.body, /<head[^>]*>\n<script data-sliverback-wasm-hotswap="1">window\.__wasmShim = 1;<\/script>/);
+  assert.equal(doc.json.wasm_hotswap, 'window.__wasmShim = 1;');
+  assert.equal((await d.call(`/v1/status`)).json.sites.find((s) => s.siteKey === a.siteKey).has_wasm_hotswap, true);
+
+  // Toggle resolves a URL to its siteKey.
+  const off = await d.call('/v1/toggle', { method: 'POST', body: { url: `${origin}/a`, enabled: false } });
+  assert.equal(off.json.siteKey, a.siteKey);
+  assert.equal(off.json.updatedOverrides, true);
+  assert.equal((await d.call(`/v1/override?url=${js}`)).status, 404, 'disabled site serves nothing');
+});
+
+test('status, CORS, daemon.json, purge confirmation, snapshot/site-source/sourcemap fields', async (t) => {
+  const origin = await startSite(t);
+  const d = await startDaemon(t, { instanceId: 'inst-42' });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(d.storeDir, 'daemon.json'), 'utf8')).instance, 'inst-42');
+
+  const pub = await (await fetch(`${d.base}/v1/status`)).json();
+  assert.equal(pub.auth_required, true);
+  assert.equal(pub.authenticated, false);
+  assert.equal(pub.sites, undefined);
+
+  const pre = await fetch(`${d.base}/v1/status`, { method: 'OPTIONS', headers: { Origin: 'chrome-extension://abc' } });
+  const allow = pre.headers.get('access-control-allow-headers');
+  for (const h of ['If-Match', 'Idempotency-Key', 'X-Sliverback-Trace']) assert.match(allow, new RegExp(h));
+  assert.match(pre.headers.get('access-control-expose-headers'), /X-Request-Id/);
+  assert.match(pre.headers.get('access-control-expose-headers'), /X-Sliverback-Preview/);
+
+  const { siteKey } = await capture(d, `${origin}/a`);
+  await publish(d, siteKey, 'window.v = 2;');
+  const st = (await d.call('/v1/status')).json;
+  assert.equal(st.auth_required, true);
+  assert.equal(st.containerId, 'firefox-default');
+  assert.equal(st.sites_count, 1);
+  assert.ok(st.sites[0].latestPush, 'latestPush no longer always null');
+  assert.ok(st.sites[0].activePublication);
+
+  const snap = (await d.call(`/v1/snapshot?siteKey=${siteKey}&include=files`)).json;
+  assert.equal(snap.url, `${origin}/a`);
+  assert.match(snap.agents_md, /\S/);
+  assert.equal(typeof snap.symbol_table, 'object');
+  assert.equal(snap.screenshot_path, null);
+  assert.ok(snap.files['src/shared.js'], 'files kept for existing clients');
+
+  const src = (await d.call(`/v1/site-source?siteKey=${siteKey}&file=src/shared.js`)).json;
+  assert.match(src.original, /v=1|v = 1/);
+  assert.match(src.current, /v = 2/);
+  assert.ok(src.revision);
+  assert.equal((await d.call(`/v1/site-source?siteKey=${siteKey}&file=nope.js`)).status, 404);
+
+  const byFile = await d.call(`/v1/sourcemap?siteKey=${siteKey}&file=src/shared.js`);
+  assert.equal(byFile.status, 200);
+  assert.equal(byFile.json.version, 3);
+  assert.equal((await d.call(`/v1/sourcemap?url=${encodeURIComponent(`${origin}/shared.js`)}`)).json.version, 3);
+
+  const noConfirm = await d.call('/v1/sites/purge', { method: 'POST', body: { siteKey } });
+  assert.equal(noConfirm.status, 400);
+  assert.equal(noConfirm.json.error, 'confirm_site_key_required');
+  const purged = await d.call('/v1/sites/purge', { method: 'POST', body: { siteKey, confirmSiteKey: siteKey } });
+  assert.equal(purged.status, 200);
+  assert.equal(purged.json.url, `${origin}/a`);
+  assert.equal((await d.call('/v1/sites/purge', { method: 'POST', body: { siteKey, confirmSiteKey: siteKey } })).status, 404);
+});
+
+test('heal: pageDataPolicy gates page data; sourcemedicHeaders reach the endpoint; job fields', async (t) => {
+  const origin = await startSite(t);
+  const seen = [];
+  const fakeSm = http.createServer((req, res) => {
+    seen.push({ url: req.url, headers: req.headers });
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'bad_request', message: 'fixture refuses' }));
+    });
+  });
+  await new Promise((r) => fakeSm.listen(0, '127.0.0.1', r));
+  t.after(() => { fakeSm.closeAllConnections?.(); fakeSm.close(); });
+
+  const decisions = [];
+  const d = await startDaemon(t, {
+    sourcemedicUrl: `http://127.0.0.1:${fakeSm.address().port}`,
+    sourcemedicHeaders: { 'X-Cache-Scope': 'private' },
+    pageDataPolicy: (ctx, info) => {
+      decisions.push(info);
+      return info.siteKey.includes('__b') ? { allowed: false, reason: 'user_opt_out' } : { allowed: true };
+    },
+  });
+  const a = await capture(d, `${origin}/a`);
+  const b = await capture(d, `${origin}/b`);
+
+  const denied = await d.call('/v1/heal-site', { method: 'POST', body: { url: `${origin}/b` } });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.error, 'page_data_not_allowed');
+  assert.equal(denied.json.reason, 'user_opt_out');
+  assert.equal(denied.json.siteKey, b.siteKey, 'url resolves to the siteKey');
+  assert.equal(seen.length, 0, 'nothing left the machine');
+
+  const healed = await d.call('/v1/heal-site', { method: 'POST', body: { siteKey: a.siteKey, cluster_mode: 'auto' } });
+  assert.equal(healed.json.ok, false, 'the fixture refuses every request');
+  assert.ok(seen.length > 0, 'the configured endpoint was called');
+  assert.equal(seen[0].headers['x-cache-scope'], 'private');
+  assert.deepEqual(decisions.map((x) => x.purpose), ['heal', 'heal']);
+
+  const job = await d.call('/v1/heal-site', { method: 'POST', body: { siteKey: a.siteKey, async: true } });
+  assert.equal(job.status, 202);
+  assert.match(job.json.jobId, /^heal_[a-f0-9]+$/);
+  let state;
+  for (let i = 0; i < 100; i++) {
+    state = (await d.call(`/v1/heal-jobs/${job.json.jobId}`)).json;
+    if (state.status !== 'running') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(state.status, 'failed');
+  assert.ok(state.error);
+  assert.ok(state.createdAt && state.updatedAt);
+  assert.equal(typeof state.progress, 'number');
+  assert.equal(state.controller, undefined);
+  const cancel = await d.call(`/v1/heal-jobs/${job.json.jobId}/cancel`, { method: 'POST' });
+  assert.equal(cancel.json.alreadyFinished, true);
+});

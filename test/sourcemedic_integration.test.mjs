@@ -6,8 +6,34 @@ import os from 'node:os';
 import path from 'node:path';
 import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
 import { loadSnapshotFiles } from '../src/sliverback_store.mjs';
+import { loadSourceMedic } from '../src/sourcemedic_bridge.mjs';
 
-test('heals mounted site via @vitamin-browser/sourcemedic and reuses prior on subsequent deploy', async (t) => {
+// The installed SourceMedic may predate extractSources/mapAssets (registry 0.1.0-alpha.1). Run the
+// heal path against a capable copy (npm run dev:link, or a newer release); otherwise skip loudly.
+const sourceMedicMissing = await loadSourceMedic().then(() => false, (error) => error.message);
+if (sourceMedicMissing && process.env.SLIVERBACK_REQUIRE_SOURCEMEDIC === '1') {
+  throw new Error(`SLIVERBACK_REQUIRE_SOURCEMEDIC=1 but ${sourceMedicMissing}`);
+}
+
+test('heal reports sourcemedic_unavailable instead of crashing when SourceMedic is missing or too old', { skip: !sourceMedicMissing && 'a capable SourceMedic is installed' }, async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-sm-missing-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const { healMountedSite } = await import('../src/sourcemedic_bridge.mjs');
+  const { captureSiteSnapshot } = await import('../src/sliverback_store.mjs');
+  const site = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': req.url === '/' ? 'text/html' : 'application/javascript' });
+    res.end(req.url === '/' ? '<script src="/a.js"></script>' : 'function a(b){return b}');
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  t.after(() => site.close());
+  const storeDir = path.join(tmpRoot, 'store');
+  const cap = await captureSiteSnapshot(`http://127.0.0.1:${site.address().port}/`, { storeDir, useChrome: false });
+  const res = await healMountedSite(cap.siteKey, { storeDir, baseUrl: 'http://127.0.0.1:9' });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'sourcemedic_unavailable');
+});
+
+test('heals mounted site via @vitamin-browser/sourcemedic and reuses prior on subsequent deploy', { skip: sourceMedicMissing && `SourceMedic unavailable: ${sourceMedicMissing}` }, async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-sm-test-'));
   const storeDir = path.join(tmpRoot, 'store');
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));

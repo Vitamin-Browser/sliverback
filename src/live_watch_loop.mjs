@@ -23,31 +23,135 @@ import * as esbuild from 'esbuild';
 import * as parser from '@babel/parser';
 import { buildWasmHotSwapShim } from './wasm_hotswap.mjs';
 
+const SKIP_DIRS = new Set(['node_modules', 'dist', '_esm_rebundle']);
+
 function walkJsFiles(dir, baseDir = dir) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name.startsWith('.') || ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '_esm_rebundle') continue;
+    if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) out.push(...walkJsFiles(full, baseDir));
-    else if (/\.(?:m?js|jsx|ts|tsx)$/.test(ent.name) && !ent.name.endsWith('.map')) {
+    else if (/\.(?:[mc]?js|jsx|ts|tsx)$/.test(ent.name) && !ent.name.endsWith('.map')) {
       out.push({ abs: full, rel: path.relative(baseDir, full).replace(/\\/g, '/') });
     }
   }
   return out.sort((a, b) => a.rel.localeCompare(b.rel));
 }
 
+/** Parser options by extension: `.js` is parsed as browsers run it (no TypeScript). */
+function parseOptionsFor(relPath) {
+  const f = String(relPath || '').toLowerCase();
+  let plugins = [];
+  if (f.endsWith('.tsx')) plugins = ['typescript', 'jsx', 'decorators-legacy'];
+  else if (/\.(?:ts|mts|cts)$/.test(f)) plugins = ['typescript', 'decorators-legacy'];
+  else if (f.endsWith('.jsx')) plugins = ['jsx'];
+  return {
+    sourceType: 'unambiguous',
+    errorRecovery: false,
+    allowReturnOutsideFunction: true,
+    allowAwaitOutsideFunction: true,
+    plugins,
+  };
+}
+
 function validateSyntax(code, relPath) {
   try {
-    parser.parse(code, {
-      sourceType: 'unambiguous',
-      errorRecovery: false,
-      allowReturnOutsideFunction: true,
-      plugins: ['jsx', 'typescript', 'classProperties', 'optionalChaining', 'nullishCoalescingOperator', 'topLevelAwait'],
-    });
-    return { ok: true };
+    const ast = parser.parse(code, parseOptionsFor(relPath));
+    return { ok: true, ast };
   } catch (err) {
-    return { ok: false, file: relPath, error: String(err?.message || err).slice(0, 160) };
+    return { ok: false, file: relPath, line: err?.loc?.line || 0, col: err?.loc?.column || 0, error: String(err?.message || err).slice(0, 160) };
+  }
+}
+
+/** True when the program is an ES module (has `import`/`export` declarations or `import.meta`). */
+export function isEsmProgram(astOrCode, relPath = 'module.js') {
+  let ast = astOrCode;
+  if (typeof astOrCode === 'string') {
+    try { ast = parser.parse(astOrCode, parseOptionsFor(relPath)); } catch { return false; }
+  }
+  return ast?.program?.sourceType === 'module';
+}
+
+// True when a changed path lies under a skipped directory segment (not merely contains "dist").
+function isIgnoredPath(fname) {
+  const segments = String(fname || '').split(/[\\/]+/);
+  return segments.some((seg) => SKIP_DIRS.has(seg) || (seg.startsWith('.') && seg.length > 1)) || fname.endsWith('.map');
+}
+
+/**
+ * Page load order of the workspace's scripts: `<script src>` order in `index.html` (via
+ * `.sliverback/asset_map.json`), then remaining mapped scripts in capture order. Paths not
+ * listed keep their relative order after these.
+ */
+export function workspaceScriptOrder(root) {
+  const order = [];
+  let assetMap = {};
+  try { assetMap = JSON.parse(fs.readFileSync(path.join(root, '.sliverback', 'asset_map.json'), 'utf8')); } catch {}
+  const entries = Object.entries(assetMap || {});
+  const pageUrl = entries.find(([, vp]) => vp === 'index.html')?.[0] || '';
+  const byUrl = new Map(entries);
+  try {
+    const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    for (const m of html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+      const src = m[1] ?? m[2] ?? m[3];
+      let vp = byUrl.get(src);
+      if (!vp && pageUrl) { try { vp = byUrl.get(new URL(src, pageUrl).href); } catch {} }
+      if (vp && !order.includes(vp)) order.push(vp);
+    }
+  } catch {}
+  for (const [, vp] of entries) if (/\.(?:[mc]?js|jsx|ts|tsx)$/.test(vp) && !order.includes(vp)) order.push(vp);
+  return order;
+}
+
+function orderFiles(files, order = []) {
+  const rank = new Map(order.map((rel, i) => [rel, i]));
+  return files
+    .map((f, i) => ({ f, i }))
+    .sort((a, b) => (rank.get(a.f.rel) ?? order.length + a.i) - (rank.get(b.f.rel) ?? order.length + b.i))
+    .map(({ f }) => f);
+}
+
+const RESOLVE_EXTS = ['', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '/index.js', '/index.ts'];
+
+/**
+ * Bundle one entry's source with esbuild without wrapping it: `format: 'esm'` keeps a classic
+ * script's top-level declarations top-level (globals other scripts read), tree shaking is off so
+ * nothing the page reaches through globals is dropped. Relative imports that resolve to files on
+ * disk are bundled; bare/URL specifiers, missing files and `keepExternal` specifiers stay imports.
+ */
+export async function bundleEntrySource({ contents, resolveDir, sourcefile = 'entry.js', keepExternal = [], loader = 'js' }) {
+  const keep = new Set(keepExternal);
+  const externals = {
+    name: 'sliverback-externals',
+    setup(build) {
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (args.kind === 'entry-point') return undefined;
+        const spec = args.path;
+        if (!/^\.{1,2}\//.test(spec)) return { path: spec, external: true };
+        if (args.importer === '<stdin>' && keep.has(spec)) return { path: spec, external: true };
+        const abs = path.resolve(args.resolveDir, spec);
+        if (!RESOLVE_EXTS.some((ext) => fs.existsSync(abs + ext) && fs.statSync(abs + ext).isFile())) {
+          return { path: spec, external: true };
+        }
+        return undefined;
+      });
+    },
+  };
+  try {
+    const out = await esbuild.build({
+      stdin: { contents, resolveDir, sourcefile, loader },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      treeShaking: false,
+      target: 'esnext',
+      logLevel: 'silent',
+      plugins: [externals],
+    });
+    return { ok: true, code: out.outputFiles[0].text };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err).slice(0, 400) };
   }
 }
 
@@ -59,6 +163,8 @@ export async function rebuildWorkspaceOnce(workspaceDir, {
   outFile = '',
   overrideFile = '',
   wasmOutFile = '',
+  order = null,
+  skipJsBundle = false,
 } = {}) {
   const t0 = Date.now();
   const root = path.resolve(workspaceDir);
@@ -69,13 +175,15 @@ export async function rebuildWorkspaceOnce(workspaceDir, {
 
   // Separate regular JS/TS modules vs lifted WASM modules under `src/wasm/`
   const wasmFiles = files.filter((f) => f.rel.startsWith('src/wasm/') || f.rel.startsWith('wasm/'));
-  const jsFiles = files.filter((f) => !wasmFiles.includes(f));
+  const jsFiles = orderFiles(files.filter((f) => !wasmFiles.includes(f)), order || workspaceScriptOrder(root));
 
   const syntaxErrors = [];
+  const esmFiles = new Set();
   for (const f of files) {
     const code = fs.readFileSync(f.abs, 'utf8');
     const v = validateSyntax(code, f.rel);
     if (!v.ok) syntaxErrors.push(v);
+    else if (isEsmProgram(v.ast)) esmFiles.add(f);
   }
   if (syntaxErrors.length) {
     return { ok: false, stage: 'syntax', errors: syntaxErrors, latency_ms: Date.now() - t0 };
@@ -87,19 +195,18 @@ export async function rebuildWorkspaceOnce(workspaceDir, {
 
   let bundledCode = '';
   let bundledBytes = 0;
-  if (jsFiles.length) {
+  if (jsFiles.length && !skipJsBundle) {
     // Pick explicit entry or create a deterministic barrel importing all edited modules
     let entryAbs = entryFile ? path.resolve(root, entryFile) : '';
     let tempEntry = '';
     if (!entryAbs || !fs.existsSync(entryAbs)) {
-      const hasEsm = jsFiles.some((f) => /\b(?:import|export)\b/.test(fs.readFileSync(f.abs, 'utf8')));
-      if (hasEsm) {
+      if (esmFiles.size) {
         tempEntry = path.join(distDir, '_wdm_watch_entry.js');
         const lines = jsFiles.map((f) => `import ${JSON.stringify(path.relative(distDir, f.abs).replace(/\\/g, '/'))};`);
         fs.writeFileSync(tempEntry, lines.join('\n') + '\n', 'utf8');
         entryAbs = tempEntry;
       } else {
-        // Flat non-ESM concatenation preserving exact file order
+        // Flat non-ESM concatenation in page load order (classic scripts share one global scope)
         tempEntry = path.join(distDir, '_wdm_watch_flat.js');
         const combined = jsFiles.map((f) => `// === ${f.rel} ===\n${fs.readFileSync(f.abs, 'utf8')}`).join('\n;\n');
         fs.writeFileSync(tempEntry, combined, 'utf8');
@@ -107,13 +214,15 @@ export async function rebuildWorkspaceOnce(workspaceDir, {
       }
     }
     try {
+      // `esm` output adds no wrapper: top-level declarations of classic scripts stay globals.
       await esbuild.build({
         entryPoints: [entryAbs],
         outfile: targetOut,
         bundle: true,
         sourcemap: true,
-        format: 'iife',
-        target: 'es2020',
+        format: 'esm',
+        treeShaking: false,
+        target: 'esnext',
         logLevel: 'silent',
       });
       bundledCode = fs.readFileSync(targetOut, 'utf8');
@@ -168,7 +277,7 @@ export async function rebuildWorkspaceOnce(workspaceDir, {
   return {
     ok: true,
     files_checked: files.length,
-    bundle_out: jsFiles.length ? targetOut : null,
+    bundle_out: jsFiles.length && !skipJsBundle ? targetOut : null,
     bundle_bytes: bundledBytes,
     override_written: overrideFile ? path.resolve(overrideFile) : null,
     wasm_hotswap_out: wasmShimWritten,
@@ -183,9 +292,11 @@ export function startWatchLoop(workspaceDir, opts = {}) {
   const root = path.resolve(workspaceDir);
   let timer = null;
   let running = false;
+  let pending = null;
 
   const trigger = async (reason = 'init') => {
-    if (running) return;
+    // A change during a running build is not dropped: one rerun is queued for after it.
+    if (running) { pending = reason; return; }
     running = true;
     try {
       const res = await rebuildWorkspaceOnce(root, opts);
@@ -194,15 +305,22 @@ export function startWatchLoop(workspaceDir, opts = {}) {
       } else {
         console.error(`[watch:${reason}] BUILD FAILED (${res.stage}):`, res.error || JSON.stringify(res.errors));
       }
+    } catch (err) {
+      console.error(`[watch:${reason}] BUILD FAILED:`, err?.message || err);
     } finally {
       running = false;
+      if (pending !== null) {
+        const next = pending;
+        pending = null;
+        trigger(next);
+      }
     }
   };
 
   trigger('init');
   const watcher = fs.watch(root, { recursive: true }, (_ev, fname) => {
-    if (!fname || fname.includes('dist') || fname.includes('_esm_rebundle') || fname.endsWith('.map')) return;
-    if (!/\.(?:m?js|jsx|ts|tsx)$/.test(fname)) return;
+    if (!fname || isIgnoredPath(String(fname))) return;
+    if (!/\.(?:[mc]?js|jsx|ts|tsx)$/.test(fname)) return;
     clearTimeout(timer);
     timer = setTimeout(() => trigger(fname), 120);
   });

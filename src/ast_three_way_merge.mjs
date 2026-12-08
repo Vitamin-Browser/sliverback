@@ -26,6 +26,7 @@ import generateMod from '@babel/generator';
 import * as t from '@babel/types';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isAllowedAssetOrigin } from './html_assets.mjs';
 
 function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
@@ -389,61 +390,197 @@ export function threeWayAstMerge(baseCode, leftCode, rightCode) {
   };
 }
 
+const GLOBAL_OBJECTS = new Set(['window', 'self', 'globalThis', 'top', 'parent', 'frames']);
+const HTTP_METHODS = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i;
+
+// `x.name`, `x["name"]` or `x[`name`]` -> "name"; otherwise null.
+function memberPropName(node) {
+  if (!node || !(t.isMemberExpression(node) || t.isOptionalMemberExpression(node))) return null;
+  if (!node.computed && t.isIdentifier(node.property)) return node.property.name;
+  return staticString(node.property);
+}
+
+function staticString(node) {
+  if (t.isStringLiteral(node)) return node.value;
+  if (t.isTemplateLiteral(node) && node.expressions.length === 0) return node.quasis.map((q) => q.value.cooked ?? q.value.raw).join('');
+  return null;
+}
+
+// `window.x`, `self.x`, `globalThis.x`, `window.document.x`... -> true when the object is a global object.
+function isGlobalObject(node) {
+  if (t.isIdentifier(node)) return GLOBAL_OBJECTS.has(node.name);
+  const prop = memberPropName(node);
+  return Boolean(prop && GLOBAL_OBJECTS.has(prop) && isGlobalObject(node.object));
+}
+
+// `name`, `window.name`, `window["name"]`, `(0, name)` -> true when the callee is the global `name`.
+function isGlobalRef(node, name) {
+  if (t.isSequenceExpression(node)) return isGlobalRef(node.expressions.at(-1), name);
+  if (t.isIdentifier(node, { name })) return true;
+  return memberPropName(node) === name && isGlobalObject(node.object);
+}
+
+function isLocationExpr(node, props) {
+  const prop = memberPropName(node);
+  if (!prop || !props.includes(prop)) return false;
+  const obj = node.object;
+  return t.isIdentifier(obj, { name: 'location' }) || (memberPropName(obj) === 'location' && (isGlobalObject(obj.object) || t.isIdentifier(obj.object, { name: 'document' })));
+}
+
+// Leading static text of a URL expression: `"https://" + host + "/x"` -> { text: "https://", rest: host }.
+function urlPrefix(node) {
+  if (t.isStringLiteral(node)) return { text: node.value, complete: true };
+  if (t.isTemplateLiteral(node)) {
+    const text = node.quasis[0]?.value?.cooked ?? '';
+    return node.expressions.length ? { text, complete: false, rest: node.expressions[0] } : { text, complete: true };
+  }
+  if (t.isBinaryExpression(node, { operator: '+' })) {
+    const left = urlPrefix(node.left);
+    if (!left.complete) return left;
+    const right = urlPrefix(node.right);
+    return { text: left.text + right.text, complete: right.complete, rest: right.rest };
+  }
+  return { text: '', complete: false, rest: node };
+}
+
+/**
+ * Classify a URL argument: 'relative' and 'same' (same site) are local; 'external' leaves the
+ * site; 'dynamic' cannot be decided statically.
+ */
+function classifyUrl(node, siteOrigin) {
+  if (!node) return 'dynamic';
+  const { text, complete, rest } = urlPrefix(node);
+  if (!text) {
+    // `location.origin + "/x"` or `location.href` stays on the page's own origin.
+    let head = rest;
+    while (t.isBinaryExpression(head, { operator: '+' })) head = head.left;
+    if (isLocationExpr(head, ['origin', 'href'])) return 'same';
+    return complete ? 'relative' : 'dynamic';
+  }
+  const trimmed = text.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed)?.[1]?.toLowerCase();
+  if (!scheme && !trimmed.startsWith('//')) {
+    return trimmed.startsWith('\\') ? 'external' : 'relative';
+  }
+  if (scheme && !['http', 'https', 'ws', 'wss'].includes(scheme)) {
+    return ['data', 'blob', 'about'].includes(scheme) ? 'relative' : 'external';
+  }
+  const afterSlashes = trimmed.replace(/^[a-z][a-z0-9+.-]*:/i, '');
+  if (!afterSlashes.startsWith('//')) return 'external';
+  const hostPart = afterSlashes.slice(2);
+  const hostEnd = hostPart.search(/[/?#]/);
+  if (hostEnd < 0 && !complete) {
+    // `"wss://" + location.host + "/ws"`: the host is the page's own.
+    if (!hostPart && isLocationExpr(rest, ['host', 'hostname'])) return 'same';
+    return 'external';
+  }
+  if (!siteOrigin) return 'external';
+  const host = hostEnd < 0 ? hostPart : hostPart.slice(0, hostEnd);
+  const httpScheme = scheme === 'wss' ? 'https' : scheme === 'ws' ? 'http' : (scheme || 'https');
+  try {
+    return isAllowedAssetOrigin(`${httpScheme}://${host}/`, siteOrigin) ? 'same' : 'external';
+  } catch {
+    return 'external';
+  }
+}
+
+const leavesSite = (kind) => kind === 'external' || kind === 'dynamic';
+
+export function collectSecurityFindings(code, { siteOrigin = '' } = {}) {
+  const counts = {
+    document_cookie: 0,
+    eval_or_function: 0,
+    send_beacon: 0,
+    websocket: 0,
+    remote_script_inject: 0,
+    external_fetch: 0,
+  };
+  const ast = parser.parse(String(code || ''), PARSE_OPTS);
+  const isStringish = (node) => t.isStringLiteral(node) || t.isTemplateLiteral(node) ||
+    (t.isBinaryExpression(node, { operator: '+' }) && (isStringish(node.left) || isStringish(node.right)));
+  const onCall = (node, isNew) => {
+    const { callee } = node;
+    const args = node.arguments || [];
+    if (isGlobalRef(callee, 'Function')) counts.eval_or_function++;
+    if (!isNew && ['setTimeout', 'setInterval', 'setImmediate', 'execScript'].some((n) => isGlobalRef(callee, n)) && isStringish(args[0])) {
+      counts.eval_or_function++;
+    }
+    if (!isNew && (isGlobalRef(callee, 'fetch') || isGlobalRef(callee, 'importScripts')) && args[0] &&
+      classifyUrl(args[0], siteOrigin) === 'external') {
+      if (isGlobalRef(callee, 'importScripts')) counts.remote_script_inject++;
+      else counts.external_fetch++;
+    }
+    if (isNew && isGlobalRef(callee, 'Request') && args[0] && classifyUrl(args[0], siteOrigin) === 'external') counts.external_fetch++;
+    if (isNew && (isGlobalRef(callee, 'WebSocket') || isGlobalRef(callee, 'EventSource')) && leavesSite(classifyUrl(args[0], siteOrigin))) {
+      counts.websocket++;
+    }
+    const method = memberPropName(callee);
+    if (!isNew && method === 'sendBeacon' && leavesSite(classifyUrl(args[0], siteOrigin))) counts.send_beacon++;
+    // XMLHttpRequest#open(method, url)
+    if (!isNew && method === 'open' && args.length >= 2 && HTTP_METHODS.test(staticString(args[0]) || '') &&
+      classifyUrl(args[1], siteOrigin) === 'external') counts.external_fetch++;
+    if (!isNew && (method === 'createElement' || method === 'createElementNS')) {
+      const tag = staticString(method === 'createElement' ? args[0] : args[1]);
+      if (tag && tag.trim().toLowerCase() === 'script') counts.remote_script_inject++;
+    }
+  };
+  traverse(ast, {
+    'MemberExpression|OptionalMemberExpression'(p) {
+      const prop = memberPropName(p.node);
+      if (prop === 'cookie') counts.document_cookie++;
+      if (prop === 'eval' && isGlobalObject(p.node.object)) counts.eval_or_function++;
+    },
+    Identifier(p) {
+      if (!p.isReferencedIdentifier() || p.scope.getBinding(p.node.name)) return;
+      if (p.node.name === 'eval') counts.eval_or_function++;
+      if (p.node.name === 'cookieStore') counts.document_cookie++;
+    },
+    'CallExpression|OptionalCallExpression'(p) {
+      const { callee } = p.node;
+      if (t.isImport(callee) && p.node.arguments[0] && classifyUrl(p.node.arguments[0], siteOrigin) === 'external') {
+        counts.remote_script_inject++;
+        return;
+      }
+      onCall(p.node, false);
+    },
+    NewExpression(p) {
+      onCall(p.node, true);
+    },
+    ImportExpression(p) {
+      if (classifyUrl(p.node.source, siteOrigin) === 'external') counts.remote_script_inject++;
+    },
+    'ImportDeclaration|ExportAllDeclaration|ExportNamedDeclaration'(p) {
+      if (p.node.source && classifyUrl(p.node.source, siteOrigin) === 'external') counts.remote_script_inject++;
+    },
+  });
+  return counts;
+}
+
 /**
  * Defense-in-Depth Static AST Heuristic Lint for User Patches (NOT a standalone security boundary).
- * Flags newly introduced naive calls to `document.cookie`, external `fetch`/`sendBeacon`/`WebSocket`,
- * `eval`/`new Function`, or `createElement('script')` relative to `baseCode`. Because JS is dynamic
- * (e.g., computed property access or URL mutation), real isolation relies on user diff approval & CSP.
+ * Flags newly introduced cookie reads, `eval`/`Function`/string timers (also via `window.eval`,
+ * `(0, eval)`), external `fetch`/`XMLHttpRequest`/`import()`, beacons and sockets leaving the site,
+ * and `createElement('script')` relative to `baseCode`. Relative and same-site URLs are not flagged.
+ * Because JS is dynamic, real isolation relies on user diff approval & CSP.
+ *
+ * `baseCode` / `patchedCode` may each be one source or an array of sources (e.g. every inline
+ * `<script>` of a page); counts are summed. `siteOrigin` lets same-site absolute URLs pass.
  */
-export function scanPatchSecurity(baseCode, patchedCode) {
-  const collectFindings = (code) => {
-    const counts = {
-      document_cookie: 0,
-      eval_or_function: 0,
-      send_beacon: 0,
-      websocket: 0,
-      remote_script_inject: 0,
-      external_fetch: 0,
-    };
-    const ast = parser.parse(code, PARSE_OPTS);
-    traverse(ast, {
-      MemberExpression(p) {
-        if (t.isIdentifier(p.node.object, { name: 'document' }) && t.isIdentifier(p.node.property, { name: 'cookie' })) {
-          counts.document_cookie++;
-        }
-        if (t.isIdentifier(p.node.property, { name: 'sendBeacon' })) {
-          counts.send_beacon++;
-        }
-      },
-      CallExpression(p) {
-        if (t.isIdentifier(p.node.callee, { name: 'eval' })) counts.eval_or_function++;
-        if (t.isIdentifier(p.node.callee, { name: 'fetch' }) && p.node.arguments[0]) {
-          const argCode = generate(p.node.arguments[0], { compact: true }).code;
-          if (/https?:\/\//i.test(argCode)) counts.external_fetch++;
-        }
-        if (
-          t.isMemberExpression(p.node.callee) &&
-          t.isIdentifier(p.node.callee.property, { name: 'createElement' }) &&
-          t.isStringLiteral(p.node.arguments[0], { value: 'script' })
-        ) {
-          counts.remote_script_inject++;
-        }
-      },
-      NewExpression(p) {
-        if (t.isIdentifier(p.node.callee, { name: 'Function' })) counts.eval_or_function++;
-        if (t.isIdentifier(p.node.callee, { name: 'WebSocket' })) counts.websocket++;
-      },
-    });
-    return counts;
+export function scanPatchSecurity(baseCode, patchedCode, { siteOrigin = '' } = {}) {
+  const sum = (codes) => {
+    const total = {};
+    for (const code of Array.isArray(codes) ? codes : [codes]) {
+      for (const [k, v] of Object.entries(collectSecurityFindings(code || '', { siteOrigin }))) total[k] = (total[k] || 0) + v;
+    }
+    return total;
   };
-
   try {
-    const b = collectFindings(baseCode || '');
-    const p = collectFindings(patchedCode || '');
+    const b = sum(baseCode);
+    const p = sum(patchedCode);
     const violations = [];
     for (const k of Object.keys(p)) {
-      if (p[k] > b[k]) {
-        violations.push({ rule: k, added_count: p[k] - b[k] });
+      if (p[k] > (b[k] || 0)) {
+        violations.push({ rule: k, added_count: p[k] - (b[k] || 0) });
       }
     }
     return { ok: true, blocked: violations.length > 0, violations };
@@ -460,7 +597,7 @@ if (process.argv[1] && process.argv[1].endsWith('ast_three_way_merge.mjs')) {
   }
   const req = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
   const out = mode === 'security-gate'
-    ? scanPatchSecurity(req.base || '', req.patched || '')
+    ? scanPatchSecurity(req.base || '', req.patched || '', { siteOrigin: req.site_origin || '' })
     : threeWayAstMerge(req.base || '', req.left || '', req.right || '');
   process.stdout.write(JSON.stringify(out));
 }

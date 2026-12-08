@@ -177,6 +177,7 @@ export function startWorkspaceWatch({
 
   let stopped = false;
   let debounceTimer = null;
+  let pollTimer = null;
   let syncInFlight = false;
   let resyncQueued = false;
   const watchers = new Map(); // absPath -> FSWatcher
@@ -297,17 +298,66 @@ export function startWorkspaceWatch({
     } catch {}
   }
 
-  // Prefer native recursive watch, with automatic per-directory fallback if unsupported
-  try {
-    const rootWatcher = fs.watch(absDir, { recursive: true, persistent: true }, (eventType, filename) => {
-      onFsEvent('', eventType, filename);
-    });
-    rootWatcher.on('error', () => {
-      watchers.delete(absDir);
-    });
-    watchers.set(absDir, rootWatcher);
-  } catch {
+  function snapshotFingerprint() {
+    const parts = [];
+    const scan = (curDir, relPrefix) => {
+      let entries;
+      try { entries = fs.readdirSync(curDir, { withFileTypes: true }); } catch { return; }
+      for (const ent of entries) {
+        if (ent.isSymbolicLink()) continue;
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          if (IGNORED_DIRS.has(ent.name)) continue;
+          scan(path.join(curDir, ent.name), rel);
+          continue;
+        }
+        if (!ent.isFile() || shouldIgnoreRelPath(rel)) continue;
+        try {
+          const st = fs.statSync(path.join(curDir, ent.name));
+          parts.push(`${rel}:${st.size}:${st.mtimeMs}`);
+        } catch {}
+      }
+    };
+    scan(absDir, '');
+    return parts.sort().join('\n');
+  }
+
+  function startPollingFallback() {
+    if (stopped || pollTimer) return;
+    let lastFp = snapshotFingerprint();
+    const intervalMs = Math.max(80, Math.min(400, effectiveDebounce));
+    pollTimer = setInterval(() => {
+      if (stopped) return;
+      const nextFp = snapshotFingerprint();
+      if (nextFp !== lastFp) {
+        lastFp = nextFp;
+        scheduleSync();
+      }
+    }, intervalMs);
+    if (typeof pollTimer.unref === 'function') pollTimer.unref();
+  }
+
+  // On Linux, Node's `{ recursive: true }` silently swallows EMFILE/ENOSPC errors inside subdirectories,
+  // so prefer explicit per-directory watchers on Linux (which throw EMFILE synchronously and fall back
+  // cleanly to polling) and native recursive watch on macOS/Windows.
+  if (process.platform === 'linux') {
     attachFallbackDirectoryWatchers(absDir, '');
+  } else {
+    try {
+      const rootWatcher = fs.watch(absDir, { recursive: true, persistent: true }, (eventType, filename) => {
+        onFsEvent('', eventType, filename);
+      });
+      rootWatcher.on('error', () => {
+        watchers.delete(absDir);
+        if (watchers.size === 0) startPollingFallback();
+      });
+      watchers.set(absDir, rootWatcher);
+    } catch {
+      attachFallbackDirectoryWatchers(absDir, '');
+    }
+  }
+  if (watchers.size === 0) {
+    startPollingFallback();
   }
 
   async function stop() {
@@ -316,6 +366,10 @@ export function startWorkspaceWatch({
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
     }
     for (const w of watchers.values()) {
       try { w.close(); } catch {}

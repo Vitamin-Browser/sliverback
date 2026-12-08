@@ -21,11 +21,13 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import tls from 'node:tls';
 import { threeWayAstMerge, scanPatchSecurity } from './ast_three_way_merge.mjs';
+import { corsReflectHeaders, decodeHtmlBody, normalizeHtmlCharsetDeclarations, withUtf8Charset } from './cdp_interceptor.mjs';
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
-import { generateHostLeafCert, generateRootCa } from './x509_certs.mjs';
+import { generateHostLeafCert, generateRootCa, validateCaPair } from './x509_certs.mjs';
 
 const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-csrf-token|x-xsrf-token)$/i;
 const HOP_BY_HOP_HEADERS = new Set([
@@ -64,43 +66,109 @@ export function ensureLocalCa(caDir) {
   ensurePrivateDirectory(caDir);
   const keyPath = path.join(caDir, 'ca.key');
   const certPath = path.join(caDir, 'ca.crt');
-  if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+
+  const readPair = () => {
+    if (!fs.existsSync(keyPath) || !fs.existsSync(certPath)) return null;
+    try {
+      return { key: fs.readFileSync(keyPath, 'utf8'), cert: fs.readFileSync(certPath, 'utf8') };
+    } catch {
+      return null;
+    }
+  };
+  const asResult = (pair, extra = {}) => ({ keyPath, certPath, key: pair.key, cert: pair.cert, created: false, ...extra });
+
+  const existing = readPair();
+  let invalidReason = '';
+  if (existing) {
+    const check = validateCaPair({ keyPem: existing.key, certPem: existing.cert });
+    if (check.ok) return asResult(existing);
+    invalidReason = check.reason;
+  }
+
+  return withCaDirLock(caDir, () => {
+    // Another process may have (re)generated a good CA while we waited for the lock.
+    const again = readPair();
+    if (again && validateCaPair({ keyPem: again.key, certPem: again.cert }).ok) return asResult(again);
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    for (const file of [keyPath, certPath]) {
+      // Keep whatever was there (corrupt / expired / mismatched) instead of destroying it silently.
+      if (fs.existsSync(file)) { try { fs.renameSync(file, `${file}.invalid-${stamp}`); } catch {} }
+    }
+    const generated = generateRootCa();
+    // Write both files to temp names first, then rename into place: a crash mid-way can never leave a
+    // truncated key/cert behind (a stray new key with the old cert is caught by validateCaPair next start).
+    const tmpKey = `${keyPath}.tmp-${process.pid}`;
+    const tmpCert = `${certPath}.tmp-${process.pid}`;
+    try {
+      fs.writeFileSync(tmpKey, generated.key, { encoding: 'utf8', mode: 0o600, flag: 'w' });
+      fs.writeFileSync(tmpCert, generated.cert, { encoding: 'utf8', mode: 0o644, flag: 'w' });
+      if (process.platform !== 'win32') fs.chmodSync(tmpKey, 0o600);
+      fs.renameSync(tmpKey, keyPath);
+      fs.renameSync(tmpCert, certPath);
+    } finally {
+      for (const f of [tmpKey, tmpCert]) { try { fs.rmSync(f, { force: true }); } catch {} }
+    }
     return {
       keyPath,
       certPath,
-      key: fs.readFileSync(keyPath, 'utf8'),
-      cert: fs.readFileSync(certPath, 'utf8'),
-      created: false,
+      key: generated.key,
+      cert: generated.cert,
+      created: true,
+      ...(invalidReason ? { regenerated: true, regeneratedReason: invalidReason } : {}),
     };
-  }
-  const generated = generateRootCa();
-  fs.writeFileSync(keyPath, generated.key, { encoding: 'utf8', mode: 0o600 });
-  fs.writeFileSync(certPath, generated.cert, { encoding: 'utf8', mode: 0o644 });
-  if (process.platform !== 'win32') fs.chmodSync(keyPath, 0o600);
-
-  return {
-    keyPath,
-    certPath,
-    key: generated.key,
-    cert: generated.cert,
-    created: true,
-  };
+  });
 }
+
+/** Tiny cross-process lock (exclusive-create lock file) so two proxies starting at once don't generate two CAs. */
+function withCaDirLock(caDir, fn) {
+  const lockPath = path.join(caDir, 'ca.lock');
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const deadline = Date.now() + 10_000;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > 30_000) { fs.rmSync(lockPath, { force: true }); continue; } // stale
+      } catch {}
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for the CA lock ${lockPath}`);
+      sleep(50);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.rmSync(lockPath, { force: true }); } catch {}
+  }
+}
+
+const LEAF_VALID_DAYS = 30;
+const LEAF_RENEW_MARGIN_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Sign a short-lived SAN leaf certificate for one allowlisted hostname using pure Node.js `node:crypto`.
+ * Cached leaves are re-issued a day before they expire (a long-running proxy would otherwise start serving an
+ * expired certificate after ~30 days) or when the signing CA changed.
  */
 export function issueHostCertificate(hostname, ca, cache = new Map()) {
   const norm = String(hostname || '').trim().toLowerCase();
   if (!norm || /[^a-z0-9._:-]/.test(norm)) {
     throw new Error(`Invalid hostname for leaf certificate: ${hostname}`);
   }
-  if (cache.has(norm)) return cache.get(norm);
-  const entry = generateHostLeafCert(norm, {
+  const cached = cache.get(norm);
+  if (cached && cached.caCert === ca.cert && cached.notAfter && cached.notAfter.getTime() - Date.now() > LEAF_RENEW_MARGIN_MS) {
+    return cached;
+  }
+  const generated = generateHostLeafCert(norm, {
     caKeyPem: ca.key,
     caCertPem: ca.cert,
-    validDays: 30,
+    validDays: LEAF_VALID_DAYS,
   });
+  const entry = { ...generated, caCert: ca.cert };
   cache.set(norm, entry);
   return entry;
 }
@@ -120,43 +188,152 @@ export function getCaTrustInstructions(certPath, platform = process.platform) {
   ].join('\n');
 }
 
-function readStreamBuffer(req) {
+const MAX_RPC_BODY_BYTES = 10 * 1024 * 1024;
+
+/** Buffer a (small, JSON) request body; bodies over `maxBytes` are drained and rejected with `payload_too_large`. */
+function readStreamBuffer(req, maxBytes = MAX_RPC_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0)));
+    let chunks = [];
+    let total = 0;
+    let exceeded = false;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) { exceeded = true; chunks = []; return; }
+      if (!exceeded) chunks.push(c);
+    });
+    req.on('end', () => {
+      if (exceeded) {
+        const err = new Error(`request body exceeds ${maxBytes} bytes`);
+        err.code = 'payload_too_large';
+        reject(err);
+      } else {
+        resolve(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
+      }
+    });
     req.on('error', reject);
+    req.on('close', () => reject(new Error('request closed before the body was fully received')));
   });
 }
 
 const CONDITIONAL_REQ_HEADERS = new Set(['if-none-match', 'if-modified-since']);
 const MAX_HTML_BUFFER_BYTES = 10 * 1024 * 1024;
+const DEFAULT_ALLOWLIST_TTL_MS = 2000;
+const ALLOWLIST_RETRY_MS = 1000;
+const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 30_000;
 
-function openUpstreamRequest({ targetUrl, method, headers, body, upstreamTlsRejectUnauthorized = true }) {
+const stripBrackets = (h) => String(h || '').replace(/^\[|\]$/g, '');
+const LOOPBACK_BIND_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/** Send a small fixed body with an explicit Content-Length (also `0` for empty bodies: no chunked framing). */
+function sendBody(res, statusCode, headers, body = '') {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  if (res.headersSent) { try { res.end(); } catch {} return; }
+  res.writeHead(statusCode, { ...headers, 'Content-Length': String(buf.length) });
+  res.end(buf);
+}
+
+/**
+ * `Host` header check for the proxy's own control endpoints (/health, /pac.js): when listening on loopback only
+ * `127.0.0.1` / `localhost` / `[::1]` (optionally with our port) may be used. Blocks DNS-rebinding pages from
+ * reading the allowlist (i.e. which sites the user is working on).
+ */
+function isAllowedControlHost(hostHeader, { bindHost, boundPort }) {
+  if (!LOOPBACK_BIND_HOSTS.has(stripBrackets(bindHost).toLowerCase())) return true; // deliberate LAN exposure
+  const m = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(String(hostHeader || '').trim().toLowerCase());
+  if (!m) return false;
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(m[1])) return false;
+  return !m[2] || Number(m[2]) === Number(boundPort);
+}
+
+/** Collect up to `maxBytes` of a stream. On overflow the stream is paused with the overflow chunk KEPT in `chunks`. */
+function readBounded(stream, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    const cleanup = () => {
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('error', onError);
+      stream.off('close', onClose);
+    };
+    const onData = (chunk) => {
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total > maxBytes) {
+        cleanup();
+        stream.pause();
+        resolve({ overflow: true, chunks });
+      }
+    };
+    const onEnd = () => { cleanup(); resolve({ overflow: false, chunks }); };
+    const onError = (err) => { cleanup(); reject(err); };
+    const onClose = () => {
+      cleanup();
+      if (stream.complete) resolve({ overflow: false, chunks });
+      else reject(new Error('upstream closed the connection before the response completed'));
+    };
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+    stream.on('close', onClose);
+  });
+}
+
+function openUpstreamRequest({
+  targetUrl, method, headers, bodyStream = null, clientRes = null,
+  upstreamTlsRejectUnauthorized = true, headersTimeoutMs = DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+}) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
     const mod = parsed.protocol === 'https:' ? https : http;
     const reqHeaders = {};
     for (const [k, v] of Object.entries(headers || {})) {
       const lk = k.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lk) || CONDITIONAL_REQ_HEADERS.has(lk) || lk === 'content-length' || lk === 'accept-encoding') continue;
+      if (HOP_BY_HOP_HEADERS.has(lk) || CONDITIONAL_REQ_HEADERS.has(lk) || lk === 'accept-encoding' || lk === 'expect') continue;
+      // Request bodies are streamed, so the client's own framing headers stay valid; without a body they would not.
+      if (lk === 'content-length' && !bodyStream) continue;
       reqHeaders[k] = v;
     }
     reqHeaders['accept-encoding'] = 'identity';
-    if (body && body.length) reqHeaders['content-length'] = String(body.length);
 
+    let settled = false;
     const upstreamReq = mod.request({
       protocol: parsed.protocol,
-      hostname: parsed.hostname,
+      hostname: stripBrackets(parsed.hostname),
       port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
       path: `${parsed.pathname}${parsed.search}`,
       method,
       headers: reqHeaders,
       ...(parsed.protocol === 'https:' ? { rejectUnauthorized: upstreamTlsRejectUnauthorized } : {}),
-    }, (upstreamRes) => resolve(upstreamRes));
-    upstreamReq.on('error', reject);
-    if (body && body.length) upstreamReq.write(body);
-    upstreamReq.end();
+    });
+    // Time out waiting for response *headers* only: SSE / long downloads may legitimately idle for a long time afterwards.
+    const headerTimer = setTimeout(() => {
+      upstreamReq.destroy(Object.assign(new Error(`upstream did not answer within ${headersTimeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, headersTimeoutMs);
+    headerTimer.unref?.();
+    upstreamReq.once('response', (upstreamRes) => {
+      clearTimeout(headerTimer);
+      settled = true;
+      resolve(upstreamRes);
+    });
+    upstreamReq.on('error', (err) => {
+      clearTimeout(headerTimer);
+      if (!settled) { settled = true; reject(err); }
+    });
+    // Client went away (tab closed / navigation cancelled): stop the upstream transfer too.
+    if (clientRes) {
+      clientRes.once('close', () => {
+        clearTimeout(headerTimer);
+        if (!clientRes.writableFinished) upstreamReq.destroy();
+      });
+    }
+    if (bodyStream) {
+      pipeline(bodyStream, upstreamReq, (err) => {
+        if (err && !settled) { settled = true; clearTimeout(headerTimer); reject(err); }
+      });
+    } else {
+      upstreamReq.end();
+    }
   });
 }
 
@@ -173,6 +350,8 @@ export function createScopedMitmProxy({
   resolveAllowlist = null, // optional `() => Promise<string[]> | string[]`
   enableHttpsMitm = true,
   upstreamTlsRejectUnauthorized = true,
+  allowlistTtlMs = DEFAULT_ALLOWLIST_TTL_MS,
+  upstreamHeadersTimeoutMs = DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
 } = {}) {
   const baseStoreDir = getSliverbackHome(storeDir);
   const resolvedCaDir = caDir || path.join(baseStoreDir, 'ca');
@@ -180,42 +359,86 @@ export function createScopedMitmProxy({
   const overrides = new Map(); // fullUrl -> { body, contentType }
   const modifiedUrlKeys = new Set();
   const certCache = new Map();
+  const liveSockets = new Set(); // CONNECT tunnels, TLS sockets, upgraded sockets: closed on stop()
   let ca = null;
   let boundPort = port;
+  let dynamicAllowlist = { hosts: null, freshUntil: 0, lastFailed: false };
+  let allowlistInflight = null;
 
   const ensureCaReady = () => {
     if (!ca) ca = ensureLocalCa(resolvedCaDir);
     return ca;
   };
 
-  async function effectiveAllowlist() {
-    const hosts = new Set(allowlist);
+  function trackSocket(socket) {
+    liveSockets.add(socket);
+    socket.once('close', () => liveSockets.delete(socket));
+    // A reset by the peer must never become an uncaught exception that takes the whole proxy down.
+    socket.on('error', () => {});
+    return socket;
+  }
+
+  /** Allowlisted hostnames according to the daemon / resolver, or `null` when that lookup failed. */
+  async function fetchDynamicAllowlist() {
     if (typeof resolveAllowlist === 'function') {
       try {
+        const hosts = new Set();
         for (const h of (await resolveAllowlist()) || []) {
           if (h) hosts.add(String(h).trim().toLowerCase());
         }
-      } catch {}
-    } else if (daemonUrl) {
-      try {
-        const hdrs = daemonToken ? { 'X-Sliverback-Token': daemonToken } : {};
-        const resp = await fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/status`, {
-          headers: hdrs,
-          signal: AbortSignal.timeout(1500),
-        });
-        if (resp.ok) {
-          const data = await resp.json();
-          for (const site of data.sites || []) {
-            if (!site.enabled) continue;
-            const urls = [site.url, ...(site.assetOrigins || []), ...(site.overrideUrls || [])];
-            for (const u of urls) {
-              if (!u) continue;
-              try { hosts.add(new URL(u).hostname.toLowerCase()); } catch {}
-            }
-          }
-        }
-      } catch {}
+        return hosts;
+      } catch {
+        return null;
+      }
     }
+    if (!daemonUrl) return new Set();
+    try {
+      const hdrs = daemonToken ? { 'X-Sliverback-Token': daemonToken } : {};
+      const resp = await fetch(`${daemonUrl.replace(/\/+$/, '')}/v1/status`, {
+        headers: hdrs,
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (!Array.isArray(data?.sites)) return null; // unauthenticated daemons only report liveness
+      const hosts = new Set();
+      for (const site of data.sites) {
+        if (!site.enabled) continue;
+        const urls = [site.url, ...(site.assetOrigins || []), ...(site.overrideUrls || [])];
+        for (const u of urls) {
+          if (!u) continue;
+          try { hosts.add(stripBrackets(new URL(u).hostname).toLowerCase()); } catch {}
+        }
+      }
+      return hosts;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Static + daemon-derived allowlist. The daemon answer is cached for `allowlistTtlMs`, and the last good answer
+   * keeps being served when the daemon is unreachable (blip / restart): otherwise CONNECTs would start returning
+   * 403 — which Chrome does NOT treat as "proxy down", so the PAC `DIRECT` fallback would never kick in.
+   * `{ fresh: true }` (PAC / health) always revalidates against the daemon first.
+   */
+  async function effectiveAllowlist({ fresh = false } = {}) {
+    const hosts = new Set(allowlist);
+    if (typeof resolveAllowlist !== 'function' && !daemonUrl) return hosts;
+    const stale = Date.now() >= dynamicAllowlist.freshUntil;
+    if (stale || fresh) {
+      if (!allowlistInflight) {
+        allowlistInflight = (async () => {
+          const got = await fetchDynamicAllowlist();
+          dynamicAllowlist = got
+            ? { hosts: got, freshUntil: Date.now() + allowlistTtlMs, lastFailed: false }
+            : { hosts: dynamicAllowlist.hosts, freshUntil: Date.now() + ALLOWLIST_RETRY_MS, lastFailed: true };
+        })().finally(() => { allowlistInflight = null; });
+      }
+      // Degraded mode (daemon down, cache present): answer from the cache immediately, retry in the background.
+      if (!(dynamicAllowlist.hosts && dynamicAllowlist.lastFailed && !fresh)) await allowlistInflight;
+    }
+    for (const h of dynamicAllowlist.hosts || []) hosts.add(h);
     return hosts;
   }
 
@@ -228,7 +451,12 @@ export function createScopedMitmProxy({
       const hit = await lookupOverride(fullUrl);
       if (hit) {
         if (hit.passthroughHtmlSriStrip) {
-          return { hit: false, stripSriUrls: hit.modifiedUrls || [], relaxCsp: true };
+          return {
+            hit: false,
+            stripSriUrls: hit.modifiedUrls || [],
+            ...(hit.inlinePatches ? { inlinePatches: hit.inlinePatches } : {}),
+            relaxCsp: true,
+          };
         }
         return { hit: true, ...hit, relaxCsp: true };
       }
@@ -252,113 +480,205 @@ export function createScopedMitmProxy({
   async function handleProxiedRequest(req, res, fullUrl) {
     let parsed;
     try { parsed = new URL(fullUrl); } catch {
-      res.writeHead(400, { 'Content-Type': 'text/plain' });
-      res.end('bad url');
+      sendBody(res, 400, { 'Content-Type': 'text/plain' }, 'bad url');
       return;
     }
-    const hostname = parsed.hostname.toLowerCase();
+    const hostname = stripBrackets(parsed.hostname).toLowerCase();
     const allowed = await effectiveAllowlist();
     if (!allowed.has(hostname)) {
-      res.writeHead(403, { 'Content-Type': 'text/plain' });
-      res.end(`sliverback-proxy refused non-allowlisted host: ${hostname}`);
+      sendBody(res, 403, { 'Content-Type': 'text/plain' }, `sliverback-proxy refused non-allowlisted host: ${hostname}`);
       return;
     }
 
-    const ov = await resolveOverrideForUrl(fullUrl);
-    if (ov?.hit && typeof ov.body === 'string') {
+    const method = String(req.method || 'GET').toUpperCase();
+    const readOnly = method === 'GET' || method === 'HEAD';
+    // Overrides replace resources, never side effects: POST/PUT/DELETE/... always reach the real upstream.
+    let ov = readOnly ? await resolveOverrideForUrl(fullUrl) : null;
+    if (readOnly && ov?.hit && typeof ov.body === 'string') {
       const bodyBuf = Buffer.from(ov.body, 'utf8');
-      res.writeHead(200, {
+      const headers = {
         'Content-Type': ov.contentType || 'application/javascript; charset=utf-8',
         'Content-Length': String(bodyBuf.length),
         'Cache-Control': 'no-store',
         'X-Sliverback-Override': '1',
-      });
+      };
+      // The override may not exist upstream (no CORS headers there) and may be fetched cross-origin
+      // (module scripts, fonts, crossorigin stylesheets): reflect the requesting Origin.
+      for (const h of corsReflectHeaders(String(req.headers.origin || ''))) headers[h.name] = h.value;
+      res.writeHead(200, headers);
       res.end(bodyBuf);
       return;
     }
 
     try {
-      const method = String(req.method || 'GET').toUpperCase();
-      const hasBody = !['GET', 'HEAD'].includes(method);
-      const reqBody = hasBody ? await readStreamBuffer(req) : undefined;
+      const hasBody = !readOnly;
       const upstreamRes = await openUpstreamRequest({
         targetUrl: fullUrl,
         method,
         headers: req.headers,
-        body: reqBody,
+        bodyStream: hasBody ? req : null,
+        clientRes: res,
         upstreamTlsRejectUnauthorized,
+        headersTimeoutMs: upstreamHeadersTimeoutMs,
       });
 
       const ct = String(upstreamRes.headers['content-type'] || '');
+      const isHtml = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct);
+      // Write responses (form POST -> HTML page) may still need SRI/CSP/inline rewriting for the page's assets.
+      if (!readOnly && isHtml) {
+        const rewriteOnly = await resolveOverrideForUrl(fullUrl);
+        ov = rewriteOnly ? { ...rewriteOnly, hit: false } : null;
+      }
       const hasInlinePatches = Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length > 0;
-      const needsHtmlRewrite = /^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct) &&
+      const needsHtmlRewrite = isHtml && method !== 'HEAD' &&
         ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0) || hasInlinePatches);
 
-      const outHeaders = {};
+      const passHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
         const lk = k.toLowerCase();
         if (HOP_BY_HOP_HEADERS.has(lk)) continue;
-        if (needsHtmlRewrite && (lk === 'content-length' || lk === 'content-encoding' || lk === 'etag' || lk === 'last-modified')) continue;
         if (ov?.relaxCsp && CSP_HEADER_RE.test(lk)) continue;
-        outHeaders[k] = v;
+        passHeaders[k] = v;
       }
+      const statusCode = upstreamRes.statusCode || 200;
 
       if (!needsHtmlRewrite) {
-        // Stream directly (supports SSE text/event-stream, large media, and low-latency APIs!)
-        res.writeHead(upstreamRes.statusCode || 200, outHeaders);
-        upstreamRes.pipe(res);
-        req.on('close', () => { try { upstreamRes.destroy(); } catch {} });
+        // Stream directly (supports SSE text/event-stream, large media, and low-latency APIs!).
+        // pipeline() tears both sides down on a mid-stream upstream error, so the client never hangs.
+        res.writeHead(statusCode, passHeaders);
+        pipeline(upstreamRes, res, () => {});
         return;
       }
 
-      const chunks = [];
-      let totalBytes = 0;
-      let overflow = false;
-      for await (const chunk of upstreamRes) {
-        totalBytes += chunk.length;
-        if (totalBytes > MAX_HTML_BUFFER_BYTES) {
-          overflow = true;
-          break;
-        }
-        chunks.push(chunk);
-      }
+      const { overflow, chunks } = await readBounded(upstreamRes, MAX_HTML_BUFFER_BYTES);
       if (overflow) {
-        res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+        // Too large to rewrite safely in memory: stream it through untouched (overflow chunk included).
+        res.writeHead(statusCode, passHeaders);
         for (const c of chunks) res.write(c);
-        upstreamRes.pipe(res);
+        pipeline(upstreamRes, res, () => {});
         return;
       }
-      const cleaned = rewriteHtmlForOverrides(Buffer.concat(chunks).toString('utf8'), new Set(ov?.stripSriUrls || []), {
+      const rawBuf = Buffer.concat(chunks);
+      const decoded = decodeHtmlBody(rawBuf, ct);
+      if (!decoded.ok) {
+        // Unsupported charset: serve the page byte-for-byte rather than corrupting it.
+        res.writeHead(statusCode, { ...passHeaders, 'content-length': String(rawBuf.length) });
+        res.end(rawBuf);
+        return;
+      }
+      const cleaned = normalizeHtmlCharsetDeclarations(rewriteHtmlForOverrides(decoded.text, new Set(ov?.stripSriUrls || []), {
         stripMetaCsp: true,
         inlinePatches: ov?.inlinePatches || [],
-      });
+      }));
       const outBuf = Buffer.from(cleaned, 'utf8');
+      const outHeaders = {};
+      for (const [k, v] of Object.entries(passHeaders)) {
+        const lk = k.toLowerCase();
+        if (['content-length', 'content-encoding', 'etag', 'last-modified', 'content-type', 'cache-control'].includes(lk)) continue;
+        outHeaders[k] = v;
+      }
+      outHeaders['content-type'] = withUtf8Charset(ct);
       outHeaders['cache-control'] = 'no-store, max-age=0';
       outHeaders['content-length'] = String(outBuf.length);
-      res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+      res.writeHead(statusCode, outHeaders);
       res.end(outBuf);
     } catch (err) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
-      res.end(`Upstream proxy error: ${String(err?.message || err)}`);
+      if (res.headersSent) { res.destroy(); return; }
+      sendBody(res, 502, { 'Content-Type': 'text/plain' }, `Upstream proxy error: ${String(err?.message || err)}`);
     }
   }
 
+  /**
+   * WebSocket / Upgrade tunnelling for allowlisted hosts (plain `ws://` absolute-form requests and `wss://`
+   * inside MITM'd TLS tunnels): forward the handshake verbatim and then pipe both directions.
+   */
+  async function handleUpgrade(req, socket, head, fullUrl) {
+    trackSocket(socket);
+    const refuse = (status, text) => {
+      try { socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch {}
+      socket.destroy();
+    };
+    let parsed;
+    try { parsed = new URL(fullUrl); } catch { refuse(400, 'Bad Request'); return; }
+    if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
+    else if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { refuse(400, 'Bad Request'); return; }
+    const hostname = stripBrackets(parsed.hostname).toLowerCase();
+    const allowed = await effectiveAllowlist();
+    if (socket.destroyed) return;
+    if (!allowed.has(hostname)) { refuse(403, 'Forbidden'); return; }
+
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const reqHeaders = {};
+    for (const [k, v] of Object.entries(req.headers || {})) {
+      const lk = k.toLowerCase();
+      if (lk === 'proxy-connection' || lk === 'proxy-authorization') continue;
+      reqHeaders[k] = v;
+    }
+    const upstreamReq = mod.request({
+      protocol: parsed.protocol,
+      hostname: stripBrackets(parsed.hostname),
+      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: req.method || 'GET',
+      headers: reqHeaders,
+      ...(parsed.protocol === 'https:' ? { rejectUnauthorized: upstreamTlsRejectUnauthorized } : {}),
+    });
+    const headerTimer = setTimeout(() => upstreamReq.destroy(new Error('upstream did not answer the upgrade')), upstreamHeadersTimeoutMs);
+    headerTimer.unref?.();
+    const writeHead = (upRes) => {
+      let raw = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage || ''}\r\n`;
+      for (let i = 0; i < upRes.rawHeaders.length; i += 2) raw += `${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}\r\n`;
+      return `${raw}\r\n`;
+    };
+    upstreamReq.once('upgrade', (upRes, upSocket, upHead) => {
+      clearTimeout(headerTimer);
+      trackSocket(upSocket);
+      upSocket.setTimeout(0);
+      socket.write(writeHead(upRes));
+      if (upHead?.length) socket.write(upHead);
+      if (head?.length) upSocket.write(head);
+      upSocket.pipe(socket);
+      socket.pipe(upSocket);
+      socket.once('close', () => upSocket.destroy());
+      upSocket.once('close', () => socket.destroy());
+    });
+    // Upstream declined the upgrade (auth failure, 404, ...): relay that answer instead of hanging.
+    upstreamReq.once('response', (upRes) => {
+      clearTimeout(headerTimer);
+      socket.write(writeHead(upRes));
+      pipeline(upRes, socket, () => socket.destroy());
+    });
+    upstreamReq.on('error', () => { clearTimeout(headerTimer); refuse(502, 'Bad Gateway'); });
+    socket.once('close', () => { clearTimeout(headerTimer); upstreamReq.destroy(); });
+    upstreamReq.end();
+  }
+
   // Dedicated internal HTTP server for decrypted TLS sockets inside CONNECT tunnels
-  const mitmHttpServer = http.createServer(async (req, res) => {
+  const mitmUrlFor = (req) => {
     const hostHdr = String(req.headers.host || req.socket?.__sliverbackHost || '');
-    const fullUrl = /^https?:\/\//i.test(req.url || '')
-      ? req.url
-      : `https://${hostHdr}${req.url || '/'}`;
-    await handleProxiedRequest(req, res, fullUrl);
+    return /^https?:\/\//i.test(req.url || '') ? req.url : `https://${hostHdr}${req.url || '/'}`;
+  };
+  const mitmHttpServer = http.createServer((req, res) => {
+    handleProxiedRequest(req, res, mitmUrlFor(req)).catch((err) => {
+      try { sendBody(res, 500, { 'Content-Type': 'text/plain' }, `sliverback proxy error: ${String(err?.message || err)}`); } catch {}
+    });
+  });
+  mitmHttpServer.on('upgrade', (req, socket, head) => {
+    void handleUpgrade(req, socket, head, mitmUrlFor(req));
   });
 
-  const server = http.createServer(async (req, res) => {
+  async function handleControlRequest(req, res) {
     const reqUrl = String(req.url || '/');
+    const controlHostOk = () => isAllowedControlHost(req.headers.host, { bindHost: host, boundPort });
 
     if (reqUrl === '/health') {
-      const allowed = await effectiveAllowlist();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      if (!controlHostOk()) {
+        sendBody(res, 403, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'forbidden_host' }));
+        return;
+      }
+      const allowed = await effectiveAllowlist({ fresh: true });
+      sendBody(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify({
         ok: true,
         port: boundPort,
         httpsMitm: enableHttpsMitm,
@@ -370,45 +690,51 @@ export function createScopedMitmProxy({
     }
 
     if (reqUrl === '/pac.js') {
-      const allowed = await effectiveAllowlist();
-      res.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig', 'Cache-Control': 'no-store' });
-      res.end(buildScopedWhitelistPacScript([...allowed], boundPort));
+      if (!controlHostOk()) {
+        sendBody(res, 403, { 'Content-Type': 'text/plain' }, 'forbidden host');
+        return;
+      }
+      const allowed = await effectiveAllowlist({ fresh: true });
+      sendBody(res, 200, { 'Content-Type': 'application/x-ns-proxy-autoconfig', 'Cache-Control': 'no-store' }, buildScopedWhitelistPacScript([...allowed], boundPort));
       return;
     }
 
     if (reqUrl === '/ca.crt') {
       const localCa = ensureCaReady();
-      res.writeHead(200, { 'Content-Type': 'application/x-x509-ca-cert' });
-      res.end(localCa.cert);
+      sendBody(res, 200, { 'Content-Type': 'application/x-x509-ca-cert' }, localCa.cert);
       return;
     }
 
     if (reqUrl === '/rpc' && req.method === 'POST') {
       const supplied = String(req.headers['x-sliverback-token'] || req.headers['x-grease-token'] || '').trim();
       if (supplied !== token) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'unauthorized_token' }));
+        sendBody(res, 401, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'unauthorized_token' }));
         return;
       }
-      const rawBody = await readStreamBuffer(req);
+      let rawBody;
+      try {
+        rawBody = await readStreamBuffer(req);
+      } catch (err) {
+        if (err?.code === 'payload_too_large') {
+          sendBody(res, 413, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'payload_too_large' }));
+        }
+        return;
+      }
       let body;
       try { body = JSON.parse(rawBody.toString('utf8') || '{}'); } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+        sendBody(res, 400, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'invalid_json' }));
         return;
       }
       if (body.method === 'whitelist_add') {
         allowlist.add(String(body.host || '').trim().toLowerCase());
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, whitelisted: [...allowlist] }));
+        sendBody(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: true, whitelisted: [...allowlist] }));
         return;
       }
       if (body.method === 'register_override') {
         if (body.base_code && body.patched_code) {
           const gate = scanPatchSecurity(body.base_code, body.patched_code);
           if (gate.blocked && !body.user_override_security) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: 'security_gate_blocked', violations: gate.violations }));
+            sendBody(res, 403, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'security_gate_blocked', violations: gate.violations }));
             return;
           }
         }
@@ -417,18 +743,15 @@ export function createScopedMitmProxy({
           contentType: body.content_type || 'application/javascript; charset=utf-8',
         });
         modifiedUrlKeys.add(String(body.url_match || body.url));
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, overrides: overrides.size }));
+        sendBody(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: true, overrides: overrides.size }));
         return;
       }
       if (body.method === 'three_way_merge') {
         const m = threeWayAstMerge(body.base || '', body.left || '', body.right || '');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(m));
+        sendBody(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify(m));
         return;
       }
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'unknown_rpc_method' }));
+      sendBody(res, 404, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'unknown_rpc_method' }));
       return;
     }
 
@@ -437,34 +760,61 @@ export function createScopedMitmProxy({
       return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
-    res.end('sliverback scoped proxy');
+    sendBody(res, 404, { 'Content-Type': 'text/plain' }, 'sliverback scoped proxy');
+  }
+
+  const server = http.createServer((req, res) => {
+    handleControlRequest(req, res).catch((err) => {
+      try { sendBody(res, 500, { 'Content-Type': 'text/plain' }, `sliverback proxy error: ${String(err?.message || err)}`); } catch {}
+    });
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const reqUrl = String(req.url || '');
+    if (/^(?:https?|wss?):\/\//i.test(reqUrl)) {
+      void handleUpgrade(req, socket, head, reqUrl);
+    } else {
+      trackSocket(socket);
+      try { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch {}
+      socket.destroy();
+    }
   });
 
   // HTTPS CONNECT handler: strictly allowlist-gated MITM TLS termination!
   server.on('connect', async (req, clientSocket, head) => {
+    // FIRST thing: a client reset while we await the allowlist (up to 1.5s) must not crash the process.
+    trackSocket(clientSocket);
+
     const rawTarget = String(req.url || '');
     const lastColon = rawTarget.lastIndexOf(':');
-    const targetHost = (lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget).replace(/^\[|\]$/g, '').toLowerCase();
+    const targetHost = stripBrackets(lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget).toLowerCase();
     const targetPort = Number(lastColon > 0 ? rawTarget.slice(lastColon + 1) : 443) || 443;
 
     const allowed = await effectiveAllowlist();
+    if (clientSocket.destroyed) return;
     if (!allowed.has(targetHost)) {
-      clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nRefused non-allowlisted CONNECT host');
-      clientSocket.destroy();
+      const denial = 'Refused non-allowlisted CONNECT host';
+      try {
+        clientSocket.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ${denial.length}\r\nConnection: close\r\n\r\n${denial}`);
+      } catch {}
+      setTimeout(() => clientSocket.destroy(), 250).unref?.();
       return;
     }
 
     if (!enableHttpsMitm) {
       // Blind TCP tunnel fallback when MITM is disabled
-      const upSocket = net.connect(targetPort, targetHost, () => {
+      const upSocket = trackSocket(net.connect(targetPort, targetHost));
+      upSocket.setTimeout(upstreamHeadersTimeoutMs, () => upSocket.destroy());
+      upSocket.once('connect', () => {
+        upSocket.setTimeout(0);
+        if (clientSocket.destroyed) { upSocket.destroy(); return; }
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head?.length) upSocket.write(head);
         upSocket.pipe(clientSocket);
         clientSocket.pipe(upSocket);
       });
-      upSocket.on('error', () => clientSocket.destroy());
-      clientSocket.on('error', () => upSocket.destroy());
+      upSocket.once('close', () => clientSocket.destroy());
+      clientSocket.once('close', () => upSocket.destroy());
       return;
     }
 
@@ -477,8 +827,9 @@ export function createScopedMitmProxy({
         key: leaf.key,
         cert: leaf.cert,
       });
+      trackSocket(tlsSocket);
       tlsSocket.__sliverbackHost = targetPort === 443 ? targetHost : `${targetHost}:${targetPort}`;
-      tlsSocket.on('error', () => { try { tlsSocket.destroy(); } catch {} });
+      clientSocket.once('close', () => tlsSocket.destroy());
       if (head?.length) tlsSocket.unshift(head);
       mitmHttpServer.emit('connection', tlsSocket);
     } catch (err) {
@@ -513,6 +864,10 @@ export function createScopedMitmProxy({
       });
     }),
     stop: () => new Promise((resolve) => {
+      // Hijacked sockets (CONNECT tunnels, TLS-in-CONNECT, WebSocket upgrades) are invisible to
+      // closeAllConnections(); without destroying them server.close() would wait for them forever.
+      for (const s of [...liveSockets]) { try { s.destroy(); } catch {} }
+      liveSockets.clear();
       server.closeAllConnections?.();
       mitmHttpServer.closeAllConnections?.();
       server.close(() => resolve());
