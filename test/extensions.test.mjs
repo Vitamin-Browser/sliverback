@@ -955,7 +955,8 @@ async function daemonStatus(home) {
 }
 
 test('native host installer takes host name, description, store, daemon, port and launchers as parameters', { skip: !hasPython }, () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-'));
+  // realpath: on macOS the temp dir is under /var -> /private/var, and the installer resolves paths.
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-')));
   try {
     const store = path.join(tmp, 'store');
     const daemon = path.join(tmp, 'app-daemon'); // not a .mjs: executed directly, so no node is needed
