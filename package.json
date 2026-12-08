@@ -1,6 +1,6 @@
 {
   "name": "@vitamin-browser/sliverback",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.0",
   "description": "Treat any live website as a Git remote: capture & recover source with SourceMedic, edit locally in any coding agent, and git push live overrides straight into your browser.",
   "type": "module",
   "license": "MIT",
