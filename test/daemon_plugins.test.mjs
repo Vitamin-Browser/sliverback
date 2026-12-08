@@ -603,3 +603,60 @@ test('heal: pageDataPolicy gates page data; sourcemedicHeaders reach the endpoin
   const cancel = await d.call(`/v1/heal-jobs/${job.json.jobId}/cancel`, { method: 'POST' });
   assert.equal(cancel.json.alreadyFinished, true);
 });
+
+test('token file is created exclusively (concurrent daemons agree) and explicit tokens report no tokenPath', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-token-race-'));
+  try {
+    const a = createSliverbackDaemon({ port: 0, storeDir: dir });
+    const b = createSliverbackDaemon({ port: 0, storeDir: dir });
+    assert.equal(a.token, b.token, 'second daemon reads the first one\'s token instead of overwriting it');
+    assert.equal(a.tokenPath, path.join(dir, 'daemon.token'));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(a.tokenPath).mode & 0o777, 0o600);
+    const explicit = createSliverbackDaemon({ port: 0, storeDir: dir, token: 'e'.repeat(64) });
+    assert.equal(explicit.tokenPath, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('heal can run over a custom sourcemedicFetch transport with extra headers and a per-daemon timeout', async (t) => {
+  const { loadSourceMedic } = await import('../src/sourcemedic_bridge.mjs');
+  const missing = await loadSourceMedic().then(() => null, (e) => e.message);
+  if (missing) return t.skip(`SourceMedic unavailable: ${missing}`);
+  const { captureSiteSnapshot } = await import('../src/sliverback_store.mjs');
+  const http = await import('node:http');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-heal-transport-'));
+  const site = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': req.url === '/' ? 'text/html' : 'application/javascript' });
+    res.end(req.url === '/' ? '<script src="/a.js"></script><script src="/b.js"></script>' : 'function a(b){return b+1}');
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  const calls = [];
+  const daemon = createSliverbackDaemon({
+    port: 0,
+    storeDir: dir,
+    sourcemedicHeaders: { 'X-Route': 'cloud-jobs' },
+    sourcemedicTimeoutMs: 4321,
+    sourcemedicFetch: async (url, init) => {
+      calls.push({ path: new URL(url).pathname, route: new Headers(init.headers).get('x-route') });
+      return new Response(JSON.stringify({ error: 'busy' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+    },
+  });
+  const info = await daemon.start();
+  try {
+    const cap = await captureSiteSnapshot(`http://127.0.0.1:${site.address().port}/`, { storeDir: dir, useChrome: false });
+    const res = await fetch(`http://127.0.0.1:${info.port}/v1/heal-site`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sliverback-Token': info.token },
+      body: JSON.stringify({ siteKey: cap.siteKey }),
+    });
+    const body = await res.json();
+    assert.notEqual(body.error, 'sourcemedic_not_configured', 'a transport alone enables heal');
+    assert.ok(calls.length >= 1, 'heal requests went through the transport');
+    assert.ok(calls.every((c) => c.path === '/v1/map' && c.route === 'cloud-jobs'), JSON.stringify(calls));
+  } finally {
+    await daemon.stop();
+    site.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

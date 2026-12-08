@@ -135,6 +135,8 @@ createSliverbackDaemon({
   overridePageScope,            // 'prefer' (default) | 'strict'
   sourcemedicUrl, sourcemedicApiKey,
   sourcemedicHeaders,           // extra headers (object or () => object) on every heal request
+  sourcemedicTimeoutMs,         // per-daemon heal request timeout (default: SOURCEMEDIC_TIMEOUT_MS)
+  sourcemedicFetch,             // (url, init) => Response: custom heal transport (queues, jobs APIs); enables heal without a URL
   pageDataPolicy,               // (ctx, { siteKey, url, purpose: 'heal' }) => { allowed, reason }
   allowAnyOrigin,               // with strictCors: false, answer `Access-Control-Allow-Origin: *`
   plugins: [{

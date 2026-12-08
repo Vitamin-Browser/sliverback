@@ -24,9 +24,10 @@ import {
   normalizeHtmlCharsetDeclarations,
 } from '../src/cdp_interceptor.mjs';
 import { discoverLiveChromeEndpoints, resolveChromeWsUrl } from '../src/chrome_attach.mjs';
+import * as protocol from '../src/browser_protocol.mjs';
 import { normalizeEngineName } from '../src/browser_protocol.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
-import { createScopedMitmProxy, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
+import { buildScopedWhitelistPacScript, createScopedMitmProxy, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
 import { generateHostLeafCert, generateRootCa, validateCaPair } from '../src/x509_certs.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -244,6 +245,21 @@ test('HTML charset handling: header, BOM and <meta> prescan decode correctly; un
   );
   assert.deepEqual(corsReflectHeaders('https://app.example').map((h) => h.name), ['Access-Control-Allow-Origin', 'Access-Control-Allow-Credentials', 'Vary']);
   assert.deepEqual(corsReflectHeaders('').map((h) => h.name), ['Vary']);
+});
+
+test('one implementation each: CdpConnection is the browser-protocol class (still exported from index), the PAC builder is the extension-core one', async () => {
+  const index = await import('../src/index.mjs');
+  const { BidiConnection } = protocol;
+  assert.equal(index.CdpConnection, protocol.CdpConnection, 'src/index.mjs keeps exporting CdpConnection (re-exported shared class)');
+  assert.equal(typeof BidiConnection, 'function');
+  const cdp = new index.CdpConnection('ws://127.0.0.1:1/devtools/browser/x');
+  await assert.rejects(cdp.send('Browser.getVersion'), (err) => err.code === 'session_closed', 'unconnected connections reject with the shared session_closed code');
+  const core = (await import('../extensions/shared/sliverback_ext_core.js'), globalThis.SliverbackExtCore);
+  assert.equal(buildScopedWhitelistPacScript, core.buildScopedWhitelistPacScript, 'proxy PAC builder IS the extension core function');
+  const pac = buildScopedWhitelistPacScript(['A.example', 'a.example', ''], 4242);
+  assert.match(pac, /shExpMatch\(host, "a\.example"\)/);
+  assert.match(pac, /PROXY 127\.0\.0\.1:4242; DIRECT/);
+  assert.match(pac, /host === "127\.0\.0\.1"[\s\S]*return "DIRECT"/);
 });
 
 // ---------------------------------------------------------------------------------------------------------

@@ -293,7 +293,9 @@ function injectWasmShim(html, shim) {
 /**
  * Create the daemon. Options (all optional):
  *   port, host, storeDir, token, requireToken=true, strictCors=true, allowAnyOrigin=false,
- *   sourcemedicUrl, sourcemedicApiKey, sourcemedicHeaders ({} or () => ({})),
+ *   sourcemedicUrl, sourcemedicApiKey, sourcemedicHeaders ({} or () => ({})), sourcemedicTimeoutMs,
+ *   sourcemedicFetch ((url, init) => Promise<Response>: a custom transport for heal requests, e.g.
+ *   a queue/jobs adapter; enables heal even without sourcemedicUrl),
  *   maxBodyBytes (default 16 MiB), instanceId (written to daemon.json as `instance`),
  *   captureDefaults ({ useChrome, exploreLazy }), overridePageScope ('prefer' | 'strict'),
  *   publicationAckTimeoutMs (default 1500), pageDataPolicy(ctx, { siteKey, url, purpose }),
@@ -310,6 +312,8 @@ export function createSliverbackDaemon({
   sourcemedicUrl = '',
   sourcemedicApiKey = '',
   sourcemedicHeaders = null,
+  sourcemedicTimeoutMs = undefined,
+  sourcemedicFetch = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   instanceId = process.env.SLIVERBACK_INSTANCE_ID || '',
   captureDefaults = {},
@@ -334,15 +338,29 @@ export function createSliverbackDaemon({
 
   const tokenPath = path.join(baseStoreDir, 'daemon.token');
   let activeToken = String(token || process.env.SLIVERBACK_AUTH_TOKEN || process.env.SLIVERBACK_DAEMON_TOKEN || '').trim();
+  let tokenFileBacked = false;
   if (!activeToken && requireToken) {
-    try {
-      if (fs.existsSync(tokenPath)) activeToken = fs.readFileSync(tokenPath, 'utf8').trim();
-    } catch {}
-    if (!activeToken) {
-      activeToken = crypto.randomBytes(32).toString('hex');
-      fs.writeFileSync(tokenPath, `${activeToken}\n`, { encoding: 'utf8', mode: 0o600 });
+    // Exclusive create: two daemons starting at once must agree on one token, so whoever loses
+    // the race reads the winner's file instead of overwriting it.
+    for (let attempt = 0; attempt < 3 && !activeToken; attempt++) {
+      try {
+        activeToken = fs.readFileSync(tokenPath, 'utf8').trim();
+      } catch {}
+      if (activeToken) break;
+      const fresh = crypto.randomBytes(32).toString('hex');
+      try {
+        fs.writeFileSync(tokenPath, `${fresh}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        activeToken = fresh;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        // Another process created it between our read and write; read theirs on the next pass.
+      }
     }
+    if (!activeToken) throw new Error(`Could not read or create the daemon token at ${tokenPath}`);
+    tokenFileBacked = true;
   }
+  // Only report a token file when this daemon's token actually lives there.
+  const exposedTokenPath = tokenFileBacked ? tokenPath : null;
 
   let activeSourceMedicUrl = String(sourcemedicUrl || resolveSourceMedicConfig().baseUrl || '').trim().replace(/\/+$/, '');
   let activeSourceMedicApiKey = String(sourcemedicApiKey || resolveSourceMedicConfig().apiKey || '').trim();
@@ -974,10 +992,21 @@ export function createSliverbackDaemon({
     const headers = extra && typeof extra === 'object' ? extra : null;
     // Extra headers ride on a fetch wrapper (only when an endpoint is configured, so the
     // "not configured" answer stays intact).
-    const fetchWithHeaders = baseUrl && headers && Object.keys(headers).length
-      ? (url, init = {}) => fetch(url, { ...init, headers: { ...headers, ...(init.headers || {}) } })
+    const transport = typeof sourcemedicFetch === 'function' ? sourcemedicFetch : null;
+    const send = transport || fetch;
+    const hasHeaders = Boolean(headers && Object.keys(headers).length);
+    // Extra headers and custom transports ride on a fetch wrapper. With neither an endpoint nor a
+    // transport the "not configured" answer stays intact.
+    const wrapped = (baseUrl || transport) && (hasHeaders || transport)
+      ? (url, init = {}) => send(url, { ...init, headers: { ...(hasHeaders ? headers : {}), ...(init.headers || {}) } })
       : undefined;
-    return { baseUrl, apiKey, ...(fetchWithHeaders ? { fetch: fetchWithHeaders } : {}) };
+    const timeoutMs = Number(body.sourcemedicTimeoutMs || sourcemedicTimeoutMs) > 0 ? Number(body.sourcemedicTimeoutMs || sourcemedicTimeoutMs) : undefined;
+    return {
+      baseUrl: baseUrl || (transport ? 'http://sourcemedic.transport.invalid' : ''),
+      apiKey,
+      ...(timeoutMs ? { timeoutMs } : {}),
+      ...(wrapped ? { fetch: wrapped } : {}),
+    };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -2152,7 +2181,7 @@ export function createSliverbackDaemon({
     get port() { return boundPort; },
     get url() { return daemonUrl(); },
     get token() { return activeToken; },
-    get tokenPath() { return tokenPath; },
+    get tokenPath() { return exposedTokenPath; },
     get server() { return server; },
     get instanceId() { return instanceId; },
     get requireToken() { return Boolean(requireToken); },
@@ -2294,7 +2323,7 @@ export function createSliverbackDaemon({
 
   return {
     get token() { return activeToken; },
-    get tokenPath() { return tokenPath; },
+    get tokenPath() { return exposedTokenPath; },
     get storeDir() { return baseStoreDir; },
     get port() { return boundPort; },
     get server() { return server; },
@@ -2341,7 +2370,7 @@ export function createSliverbackDaemon({
         await this.stop().catch(() => {});
         throw err;
       }
-      return { port: boundPort, host, token: activeToken, tokenPath, url: daemonUrl() };
+      return { port: boundPort, host, token: activeToken, tokenPath: exposedTokenPath, url: daemonUrl() };
     },
     async stop() {
       for (const job of healJobs.values()) {

@@ -304,6 +304,36 @@ function waitForChildExit(child, timeoutMs = 3000) {
 }
 
 /**
+ * Remove a directory a browser may still be writing into: a SIGKILLed browser's helper processes (zygote / GPU /
+ * utility) can keep creating files for a moment (seconds on a loaded machine), which makes `rmSync` fail with
+ * ENOTEMPTY. Retry on a fixed budget with real (non-blocking) sleeps instead of leaking the directory.
+ * (`fs.rmSync`'s own `maxRetries` backs off linearly and blocks the event loop, so it is deliberately not used.)
+ */
+async function removeDirWithRetries(dir, budgetMs = 6000) {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      if (Date.now() >= deadline) return false;
+      await sleep(150);
+    }
+  }
+}
+
+/**
+ * Chromium/Firefox helper processes inherit the browser's stdout/stderr pipes and can outlive the main process
+ * (or never exit at all if their profile directory vanishes). Drop our end of those pipes so a straggler can never
+ * keep the embedding Node process alive.
+ */
+function releaseChildStdio(child) {
+  for (const stream of [child.stdout, child.stderr]) {
+    try { stream?.destroy(); } catch {}
+  }
+}
+
+/**
  * Stop a browser and remove its temp profile. Escalates politely so the browser can clean up its own files
  * (e.g. Chromium's `.com.google.Chrome.*` singleton dirs, a persistent profile's session store): optional
  * protocol-level `graceful()` close, then SIGTERM, then SIGKILL (skipped when `rec.forceKill` is false).
@@ -323,11 +353,8 @@ async function terminateBrowserProcess(rec, { graceful = null, gracefulMs = 1500
     try { child.kill('SIGKILL'); } catch {}
     await waitForChildExit(child, 3000);
   }
-  if (rec.temporaryProfile) {
-    // A SIGKILLed browser's helper processes (zygote / GPU / utility) can keep writing into the profile for a
-    // moment (seconds on a loaded machine): retry ENOTEMPTY for a few seconds instead of leaking the directory.
-    try { fs.rmSync(rec.profileDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }); } catch {}
-  }
+  releaseChildStdio(child);
+  if (rec.temporaryProfile) await removeDirWithRetries(rec.profileDir);
   liveBrowserProcs.delete(rec);
 }
 
@@ -854,6 +881,9 @@ export async function launchBrowser({
       : new CdpConnection(wsUrl, { commandTimeoutMs, label: 'chrome' });
     if (!childRunning(child)) throw sessionClosedError(isFirefox ? 'firefox_exited' : 'chrome_exited');
     await connection.connect(remaining());
+    // Startup output has been parsed; keep draining the pipes (so the browser never blocks on a full pipe) but
+    // never let them keep this process alive.
+    for (const stream of [child.stdout, child.stderr]) { try { stream?.unref?.(); } catch {} }
 
     return {
       engine: eng,

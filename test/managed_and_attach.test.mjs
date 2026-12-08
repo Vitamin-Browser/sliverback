@@ -32,7 +32,23 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-cdp-test-'));
   const storeDir = path.join(tmpRoot, 'store');
-  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  // Teardown runs LIFO (like `defer`): browsers, sessions and the daemon stop before their
+  // profile dirs are removed, and one failing step cannot skip the rest. The tmp removal retries
+  // while straggling browser helpers release their files.
+  const cleanups = [];
+  const defer = (fn) => cleanups.push(fn);
+  t.after(async () => {
+    const errors = [];
+    for (const fn of cleanups.reverse()) {
+      try { await fn(); } catch (e) { errors.push(e); }
+    }
+    const end = Date.now() + 8000;
+    for (;;) {
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); break; }
+      catch (e) { if (Date.now() > end) { errors.push(e); break; } await new Promise((r) => setTimeout(r, 200)); }
+    }
+    if (errors.length) throw errors[0];
+  });
 
   const site = http.createServer((req, res) => {
     if (req.url === '/') {
@@ -50,7 +66,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     }
   });
   await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
-  t.after(() => { site.closeAllConnections?.(); site.close(); });
+  defer(() => { site.closeAllConnections?.(); site.close(); });
   const siteUrl = `http://127.0.0.1:${site.address().port}/`;
 
   // Capture & publish a live override
@@ -63,7 +79,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
 
   const daemon = createSliverbackDaemon({ port: 0, storeDir });
   const info = await daemon.start();
-  t.after(() => daemon.stop());
+  defer(() => daemon.stop());
 
   // --- 1. Test `sliverback open` (managed persistent Chromium session) ---
   const managed = await openManagedBrowser({
@@ -74,7 +90,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     daemonUrl: `http://127.0.0.1:${info.port}`,
     daemonToken: info.token,
   });
-  t.after(() => managed.close());
+  defer(() => managed.close());
 
   const pageTarget = managed.controller.listTargets().find((x) => x.type === 'page');
   assert.ok(pageTarget, 'managed session armed page target');
@@ -106,7 +122,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     '--no-first-run',
     'about:blank',
   ], { stdio: 'ignore' });
-  t.after(() => { try { chromeChild.kill('SIGKILL'); } catch {} });
+  defer(() => { try { chromeChild.kill('SIGKILL'); } catch {} });
 
   // Wait for Chrome to write DevToolsActivePort (same file Chrome 144+ writes on chrome://inspect/#remote-debugging)
   let discovered = [];
@@ -122,7 +138,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     daemonUrl: `http://127.0.0.1:${info.port}`,
     daemonToken: info.token,
   });
-  t.after(() => attached.close());
+  defer(() => attached.close());
   assert.equal(attached.source, 'devtools_active_port');
 
   const tab = await attached.controller.openTab(siteUrl);
@@ -146,7 +162,7 @@ test('managed Chromium session (sliverback open) & Path 1 attach (DevToolsActive
     res.end('<html><body>unmounted-site</body></html>');
   });
   await new Promise((resolve) => otherSite.listen(0, '127.0.0.1', resolve));
-  t.after(() => { otherSite.closeAllConnections?.(); otherSite.close(); });
+  defer(() => { otherSite.closeAllConnections?.(); otherSite.close(); });
   const pausedBefore = attached.controller.stats.pausedRequests;
   const otherTab = await attached.controller.openTab(`http://127.0.0.1:${otherSite.address().port}/`);
   let otherBody = '';

@@ -680,7 +680,7 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     } else {
       console.log(`Sliverback daemon listening on http://${info.host}:${info.port}`);
       console.log(`  Store:       ${daemon.storeDir}`);
-      console.log(`  Auth token:  ${info.tokenPath}`);
+      console.log(`  Auth token:  ${info.tokenPath || (info.token ? "provided via SLIVERBACK_AUTH_TOKEN / token option" : "disabled (SLIVERBACK_INSECURE_NO_AUTH=1)")}`);
       if (sourcemedicUrl) console.log(`  SourceMedic: ${sourcemedicUrl}`);
     }
     await new Promise((resolve) => {
