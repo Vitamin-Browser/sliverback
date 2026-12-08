@@ -208,13 +208,17 @@ function readManifest(name) {
   return manifest;
 }
 
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+// Manifests only take dot-separated integers, so a prerelease (0.1.0-alpha.0) is stored as its
+// numeric core (0.1.0) and the full string rides along as Chrome's display-only `version_name`.
+const MANIFEST_VERSION = PKG_VERSION.replace(/[-+].*$/, '');
+
 // Both stores reject mismatched/stale versions late; fail the build early instead.
 function validateVersions() {
-  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  const versions = { 'package.json': pkg.version, 'firefox/manifest.json': readManifest('firefox').version, 'chrome/manifest.json': readManifest('chrome').version };
+  const versions = { 'package.json (numeric core)': MANIFEST_VERSION, 'firefox/manifest.json': readManifest('firefox').version, 'chrome/manifest.json': readManifest('chrome').version };
   const distinct = new Set(Object.values(versions));
   if (distinct.size !== 1) {
-    throw new Error(`extension versions out of sync: ${JSON.stringify(versions)}`);
+    throw new Error(`extension versions out of sync with package.json ${PKG_VERSION}: ${JSON.stringify(versions)}`);
   }
 }
 
@@ -252,7 +256,11 @@ function buildTarget(name, baseFiles, archiveName) {
     const src = sourceOf(rel);
     const dst = path.join(outDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
+    if (rel === 'manifest.json' && name === 'chrome' && PKG_VERSION !== MANIFEST_VERSION) {
+      fs.writeFileSync(dst, `${JSON.stringify({ ...manifest, version_name: PKG_VERSION }, null, 2)}\n`);
+    } else {
+      fs.copyFileSync(src, dst);
+    }
     if (rel.endsWith('.js')) {
       execFileSync(process.execPath, ['--check', dst], { stdio: 'pipe' });
     }
