@@ -33,7 +33,7 @@ import {
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { attachToRunningChrome, discoverRunningChromeEndpoints } from '../src/chrome_attach.mjs';
 import { createScopedMitmProxy, ensureLocalCa, getCaTrustInstructions } from '../src/scoped_mitm_proxy.mjs';
-import { startWorkspaceWatcher } from '../src/workspace_watcher.mjs';
+import { startWorkspaceWatch } from '../src/workspace_watcher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -470,7 +470,7 @@ export async function main(argv = process.argv.slice(2)) {
     const workspaceDir = getFlag(rest, '--workspace', process.cwd());
     const siteKey = getFlag(rest, '--site', '');
     const daemonUrl = getFlag(rest, '--daemon', resolveDaemonBase());
-    const watcher = await startWorkspaceWatcher({ workspaceDir, siteKey, daemonUrl });
+    const watcher = await startWorkspaceWatch({ workspaceDir, siteKey, daemonUrl });
     console.log(`Watching ${workspaceDir} -> live preview on ${daemonUrl} (Ctrl+C to stop)`);
     await new Promise((resolve) => {
       for (const sig of ['SIGINT', 'SIGTERM']) {
