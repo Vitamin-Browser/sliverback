@@ -82,7 +82,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test --test-concurrency=3 test/*.test.mjs",
+    "test": "node --test --test-concurrency=3 --test-timeout=300000 test/*.test.mjs",
     "test:fast": "node --test --test-concurrency=4 test/ast_correctness.test.mjs test/extensions.test.mjs test/mitm_proxy.test.mjs",
     "check": "node scripts/check.mjs",
     "check:pack": "node scripts/pack-smoke.mjs",

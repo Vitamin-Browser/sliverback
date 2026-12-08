@@ -873,13 +873,17 @@ test('native host installer validates extension IDs, accepts several and bakes a
       assert.match(res.stderr, /invalid Chrome extension ID/);
     }
 
-    // Auto-detection installs only for browsers that have a profile dir.
-    fs.mkdirSync(path.join(tmp, 'home', '.config', 'chromium'), { recursive: true });
-    fs.mkdirSync(path.join(tmp, 'home', '.config', 'BraveSoftware', 'Brave-Browser'), { recursive: true });
+    // Auto-detection installs only for browsers that have a profile dir (per-OS roots, as in the installer).
+    const roots = process.platform === 'darwin'
+      ? { chromium: ['Library', 'Application Support', 'Chromium'], brave: ['Library', 'Application Support', 'BraveSoftware', 'Brave-Browser'], chrome: ['Library', 'Application Support', 'Google', 'Chrome'] }
+      : { chromium: ['.config', 'chromium'], brave: ['.config', 'BraveSoftware', 'Brave-Browser'], chrome: ['.config', 'google-chrome'] };
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(home, ...roots.chromium), { recursive: true });
+    fs.mkdirSync(path.join(home, ...roots.brave), { recursive: true });
     execFileSync('python3', ['-I', script, idA, '--node', process.execPath], { env, stdio: 'pipe' });
-    assert.ok(fs.existsSync(path.join(tmp, 'home', '.config', 'chromium', 'NativeMessagingHosts', 'dev.sliverback.host.json')));
-    assert.ok(fs.existsSync(path.join(tmp, 'home', '.config', 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts', 'dev.sliverback.host.json')));
-    assert.ok(!fs.existsSync(path.join(tmp, 'home', '.config', 'google-chrome')));
+    assert.ok(fs.existsSync(path.join(home, ...roots.chromium, 'NativeMessagingHosts', 'dev.sliverback.host.json')));
+    assert.ok(fs.existsSync(path.join(home, ...roots.brave, 'NativeMessagingHosts', 'dev.sliverback.host.json')));
+    assert.ok(!fs.existsSync(path.join(home, ...roots.chrome)));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

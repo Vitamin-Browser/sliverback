@@ -7,6 +7,15 @@ import path from 'node:path';
 import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
 import { loadSiteHistory, loadSnapshotFiles, materializeAndPublishPush, resolveOwnerStoreDir } from '../src/sliverback_store.mjs';
 import { recordChange } from '../src/change_history.mjs';
+import { loadSourceMedic } from '../src/sourcemedic_bridge.mjs';
+
+// Heal needs a SourceMedic client with extractSources/mapAssets. CI's registry copy can lag main;
+// the `integration (sourcemedic main)` job sets SLIVERBACK_REQUIRE_SOURCEMEDIC=1 so these never skip there.
+const sourceMedicMissing = await loadSourceMedic().then(() => null, (e) => e.message);
+if (sourceMedicMissing && process.env.SLIVERBACK_REQUIRE_SOURCEMEDIC === '1') {
+  throw new Error(`SLIVERBACK_REQUIRE_SOURCEMEDIC=1 but ${sourceMedicMissing}`);
+}
+const healSkip = sourceMedicMissing ? `SourceMedic unavailable: ${sourceMedicMissing}` : false;
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -547,7 +556,7 @@ test('status, CORS, daemon.json, purge confirmation, snapshot/site-source/source
   assert.equal((await d.call('/v1/sites/purge', { method: 'POST', body: { siteKey, confirmSiteKey: siteKey } })).status, 404);
 });
 
-test('heal: pageDataPolicy gates page data; sourcemedicHeaders reach the endpoint; job fields', async (t) => {
+test('heal: pageDataPolicy gates page data; sourcemedicHeaders reach the endpoint; job fields', { skip: healSkip }, async (t) => {
   const origin = await startSite(t);
   const seen = [];
   const fakeSm = http.createServer((req, res) => {
@@ -619,10 +628,7 @@ test('token file is created exclusively (concurrent daemons agree) and explicit 
   }
 });
 
-test('heal can run over a custom sourcemedicFetch transport with extra headers and a per-daemon timeout', async (t) => {
-  const { loadSourceMedic } = await import('../src/sourcemedic_bridge.mjs');
-  const missing = await loadSourceMedic().then(() => null, (e) => e.message);
-  if (missing) return t.skip(`SourceMedic unavailable: ${missing}`);
+test('heal can run over a custom sourcemedicFetch transport with extra headers and a per-daemon timeout', { skip: healSkip }, async () => {
   const { captureSiteSnapshot } = await import('../src/sliverback_store.mjs');
   const http = await import('node:http');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-heal-transport-'));

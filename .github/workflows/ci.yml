@@ -138,4 +138,4 @@ jobs:
       - working-directory: sliverback
         run: npm run check
       - working-directory: sliverback
-        run: node --test test/sourcemedic_integration.test.mjs test/cli_ux_and_core.test.mjs test/store_and_git_remote.test.mjs
+        run: node --test --test-timeout=300000 test/sourcemedic_integration.test.mjs test/daemon_plugins.test.mjs test/cli_ux_and_core.test.mjs test/store_and_git_remote.test.mjs
