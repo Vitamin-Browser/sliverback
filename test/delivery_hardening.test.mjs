@@ -30,6 +30,8 @@ import { openManagedBrowser } from '../src/managed_session.mjs';
 import { buildScopedWhitelistPacScript, createScopedMitmProxy, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
 import { generateHostLeafCert, generateRootCa, validateCaPair } from '../src/x509_certs.mjs';
 
+import { removeWithRetry, useLifoTeardown } from './teardown_helpers.mjs';
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function pollUntil(fn, pred = Boolean, { timeout = 10_000, interval = 80 } = {}) {
@@ -49,7 +51,8 @@ async function pollUntil(fn, pred = Boolean, { timeout = 10_000, interval = 80 }
 
 function tmpDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  useLifoTeardown(t);
+  t.after(() => removeWithRetry(dir));
   return dir;
 }
 

@@ -264,7 +264,9 @@ export async function attachSliverbackFirefoxBidi({
 
   bidi.onEvent(async (ev) => {
     if (ev.method === 'browsingContext.load') {
-      if (ev.params?.url) currentUrl = String(ev.params.url);
+      // The initial about:blank load can be delivered late (after the real page's load); only
+      // http(s) loads may move the tracked URL, or errors would stop mapping to their site.
+      if (ev.params?.url && /^https?:/i.test(String(ev.params.url))) currentUrl = String(ev.params.url);
       if (showPill) {
         await refreshSiteInfo();
         await injectCornerPill();
@@ -277,7 +279,17 @@ export async function attachSliverbackFirefoxBidi({
       const text = String(p.text || '');
       const isErr = level === 'error' || /hydration|did not match|mismatch/i.test(text);
       if (isErr) {
-        const sk = siteKeyForUrl(currentUrl);
+        let sk = siteKeyForUrl(currentUrl);
+        if (!sk) {
+          // The tracked URL can lag the page (event ordering); ask the browser where the source context is.
+          const ctx = p.source?.context || activeContext;
+          try {
+            const tree = ctx ? await bidi.send('browsingContext.getTree', { root: ctx, maxDepth: 0 }) : null;
+            const liveUrl = tree?.contexts?.[0]?.url || '';
+            sk = siteKeyForUrl(liveUrl);
+            if (sk && ctx === activeContext) currentUrl = liveUrl;
+          } catch {}
+        }
         if (sk) {
           const nextCount = (errorCountsBySite.get(sk) || 0) + 1;
           errorCountsBySite.set(sk, nextCount);

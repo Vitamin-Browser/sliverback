@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
+import { removeWithRetry, useLifoTeardown } from './teardown_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,8 @@ test('full E2E workflow: git clone -> edit JS & CSS -> push -> live Chrome & Fir
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-e2e-live-'));
   const storeDir = path.join(tmpRoot, 'store');
   const cloneDir = path.join(tmpRoot, 'site-repo');
-  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  useLifoTeardown(t); // browsers close before tmpRoot is removed
+  t.after(() => removeWithRetry(tmpRoot));
 
   // Realistic production app with strict CSP header + <meta CSP> + SRI hashes + immutable cache headers
   const site = http.createServer((req, res) => {
