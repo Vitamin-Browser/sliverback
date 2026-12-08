@@ -167,6 +167,7 @@ function emitResult(res, { json, summary }) {
   }
   if (data?.ok === false || res?.ok === false) {
     console.error(`Error: ${data?.error || 'failed'}${data?.detail ? ` — ${data.detail}` : ''}`);
+    for (const w of healWarnings(data)) console.error(`  ${w}`);
     const hint = hintForError(data);
     if (hint) console.error(`  hint: ${brandCommands(hint)}`);
     if (res?.requestId && res?.reachable) console.error(`  request id: ${res.requestId} (search daemon.log for it)`);
@@ -209,11 +210,24 @@ function rollbackSummary(d) {
   ];
 }
 
+/** What a heal did not do as asked: a page not mapped whole, and files SourceMedic could not map. */
+function healWarnings(heal) {
+  if (!heal) return [];
+  const out = [];
+  if (heal.wholePage === false && heal.fallbackReason) {
+    out.push(`SourceMedic mapped the scripts one request each, without whole-page context (${heal.fallbackReason}): ${heal.fallbackDetail || ''}`.trim());
+  }
+  for (const w of [...(heal.warnings || []), ...(heal.errors || [])]) {
+    if (w && typeof w === 'object' && w.file) out.push(`${w.file} not healed: ${w.error || 'unknown error'}`);
+  }
+  return out;
+}
+
 function captureSummary(d) {
   const lines = [`Captured ${d.url} (rev ${d.rev}, ${(d.files || []).length} files via ${d.captureMethod || 'http'})`, `  siteKey: ${d.siteKey}`];
   if (d.dynamicChunksCount) lines.push(`  dynamic chunks: ${d.dynamicChunksCount}`);
   if (d.heal) lines.push(`  SourceMedic: ${d.heal.ok ? `healed ${(d.heal.healedFiles || []).length} files` : `heal failed (${d.heal.error || 'unknown'})`}`);
-  for (const w of d.warnings || []) lines.push(`  warning: ${w}`);
+  for (const w of [...(d.warnings || []), ...healWarnings(d.heal)]) lines.push(`  warning: ${w}`);
   return lines;
 }
 
@@ -950,6 +964,7 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
       json,
       summary: (d) => [
         `Healed ${(d.healedFiles || []).length} file(s) with SourceMedic (rev ${d.rev}).`,
+        ...healWarnings(d).map((w) => `  warning: ${w}`),
         'Run `sliverback pull` in your workspace to fetch the recovered names.',
       ],
     });

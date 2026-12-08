@@ -25,9 +25,6 @@ const BINARY_EXTENSIONS = new Set([
   '.zip', '.tar', '.gz', '.bz2', '.7z', '.pdf', '.wasm', '.exe', '.bin',
 ]);
 
-const MAX_PREVIEW_FILES = 100;
-const MAX_PREVIEW_FILE_BYTES = 5 * 1024 * 1024;
-
 function shouldIgnoreRelPath(relPath) {
   const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!norm) return true;
@@ -88,10 +85,11 @@ export function inferWorkspaceSiteKey(workspaceDir, { storeDir = null } = {}) {
 }
 
 /**
- * Recursively collect editable text files in `workspaceDir` suitable for
- * ephemeral previewing via `POST /v1/preview`.
+ * Recursively collect every editable text file in `workspaceDir` (any number, any size) for
+ * ephemeral previewing via `POST /v1/preview`. `maxFiles`/`maxFileBytes` exist for callers that
+ * want a bound; by default there is none, so a preview never silently drops part of the tree.
  */
-export function collectWorkspacePreviewFiles(workspaceDir, { maxFiles = MAX_PREVIEW_FILES, maxFileBytes = MAX_PREVIEW_FILE_BYTES } = {}) {
+export function collectWorkspacePreviewFiles(workspaceDir, { maxFiles = Infinity, maxFileBytes = Infinity } = {}) {
   const absDir = path.resolve(String(workspaceDir || '.'));
   const files = {};
   const collectedPaths = [];

@@ -13,6 +13,7 @@ import { openManagedBrowser } from '../src/managed_session.mjs';
 import { createScopedMitmProxy } from '../src/scoped_mitm_proxy.mjs';
 import { runSliverbackSetup } from '../src/setup_onboarding.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
+import { createTempDirTracker } from './teardown_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,9 +21,7 @@ const PKG_ROOT = path.resolve(__dirname, '..');
 const BIN_DIR = path.join(PKG_ROOT, 'bin');
 const CLI_PATH = path.join(BIN_DIR, 'sliverback.mjs');
 
-function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+const makeTempDir = createTempDirTracker();
 
 function startHttpServer(handler) {
   return new Promise((resolve) => {

@@ -135,21 +135,16 @@ export function deterministicPreName(normalizedCode, { filename = '' } = {}) {
     return { ok: false, pre_renames: preRenames, use_state_pairs: useStatePairs, vendor };
   }
 
-  // Exact same DFS scope numbering as `ast_rename_engine.mjs`!
+  // The shared DFS scope numbering `applyJsManifest` resolves `s<N>:<name>` keys with: numbered
+  // exactly as `indexScopes` does, but in the same traversal as the matching below, which saves a
+  // full pass over a large bundle. A node's own scope and every enclosing one are numbered on
+  // entering it, before its visitor runs.
   const scopeToId = new Map();
-  let nextId = 0;
-  traverse(ast, {
-    enter(p) {
-      if (p.scope && !scopeToId.has(p.scope)) {
-        scopeToId.set(p.scope, `s${nextId++}`);
-      }
-    },
-  });
 
   // Unbound names the program reads (`location.reload()`, cross-chunk globals): a readable name
   // must never shadow one of these or a host global, or later agent code referencing it is captured.
-  const programScope = scopeToId.keys().next().value?.getProgramParent();
-  const programGlobals = new Set(Object.keys(programScope?.globals || {}));
+  // The program scope is crawled, its globals complete, before the first node is visited.
+  let programGlobals = null;
   const blocked = (name) => BROWSER_GLOBALS.has(name) || RESERVED_AND_BUILTINS.has(name) || programGlobals.has(name);
   const usedPerScope = new Map(); // sid -> Set<name>
   const claim = (sid, origName, proposed) => {
@@ -165,6 +160,10 @@ export function deterministicPreName(normalizedCode, { filename = '' } = {}) {
   };
 
   traverse(ast, {
+    enter(p) {
+      if (p.scope && !scopeToId.has(p.scope)) scopeToId.set(p.scope, `s${scopeToId.size}`);
+      programGlobals ??= new Set(Object.keys(p.scope?.getProgramParent()?.globals || {}));
+    },
     VariableDeclarator(p) {
       const sid = scopeToId.get(p.scope);
       if (!sid) return;

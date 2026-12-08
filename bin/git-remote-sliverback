@@ -10,6 +10,7 @@
  * Implements the `gitremote-helpers(7)` import and push commands.
  */
 
+import { constants as bufferConstants } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -99,9 +100,9 @@ function readCommitTree(ref) {
   const oid = execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
     encoding: 'utf8',
   }).trim();
-  const maxBuffer = 128 * 1024 * 1024;
+  // Git's output is read whole; Node's own maximums (a string, a Buffer) are the only bounds.
   const entries = execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', oid], {
-    encoding: 'utf8', maxBuffer,
+    encoding: 'utf8', maxBuffer: bufferConstants.MAX_STRING_LENGTH,
   }).split('\0').filter(Boolean).map((entry) => {
     const tab = entry.indexOf('\t');
     const [mode, type, hash] = entry.slice(0, tab).split(' ');
@@ -112,7 +113,7 @@ function readCommitTree(ref) {
     return { file, hash };
   });
   const blobs = execFileSync('git', ['cat-file', '--batch'], {
-    input: entries.map(({ hash }) => `${hash}\n`).join(''), maxBuffer,
+    input: entries.map(({ hash }) => `${hash}\n`).join(''), maxBuffer: bufferConstants.MAX_LENGTH,
   });
   const files = Object.create(null);
   const skipped = [];

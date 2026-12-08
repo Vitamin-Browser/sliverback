@@ -11,15 +11,14 @@
 // Shared, browser-agnostic logic: extensions/shared/sliverback_ext_core.js, loaded before this
 // file via manifest `background.scripts` (extensions/build.mjs copies it next to this file).
 const {
-  DEFAULT_DAEMON, STATUS_PATH, HTML_TYPE_RE, RELOAD_EVENTS, REFRESH_EVENTS,
+  DEFAULT_DAEMON, STATUS_PATH, RELOAD_EVENTS, REFRESH_EVENTS,
   normalizeDaemonBase, daemonRequest, healthFromError, readStatusResponse, tokenStateOf: coreTokenStateOf,
-  readDaemonJson, enabledOriginsOf, originsForSiteKey, snapshotSites, getHeader,
-  stripSriAttributes, decodeHtmlBytes, encodeRewrittenHtml, overrideContentType, hotSwapCssLinks, computeActionBadge,
+  readDaemonJson, enabledOriginsOf, originsForSiteKey, snapshotSites, createStreamFilterRewriter,
+  hotSwapCssLinks, computeActionBadge,
 } = SliverbackExtCore;
 
 const LOOKUP_TIMEOUT_MS = 3000;
 const API_TIMEOUT_MS = 30000;
-const MAX_FILTER_BYTES = 10 * 1024 * 1024;
 const ORIGINS_KEY = 'sliverbackOrigins';
 const KEEPALIVE_ALARM = 'sliverback-keepalive';
 const SSE_BACKOFF_MIN_MS = 1000;
@@ -35,7 +34,6 @@ let lastHealth = { ok: false, reachable: false, tokenRejected: false, status: 0,
 let sseSource = null;
 let sseRetryTimer = null;
 let sseBackoffMs = SSE_BACKOFF_MIN_MS;
-const pendingRequests = new Map();
 
 // Config + persisted mounted origins are loaded before any request is considered, so requests
 // that fire while the browser is starting (before the first status refresh) are still filtered.
@@ -217,78 +215,27 @@ function isOriginMounted(urlStr) {
   }
 }
 
-// Synchronous response-body rewriting via Firefox native StreamFilter.
+// Response rewriting via Firefox's native StreamFilter: the shared delivery engine buffers,
+// decodes, rewrites (full override, SRI strip, inline-script splice) and writes; this file only
+// says which requests to look up. The override lookup starts as soon as the request does.
+const overrideLookups = new Map();
+const delivery = createStreamFilterRewriter({
+  openFilter: (requestId) => browser.webRequest.filterResponseData(requestId),
+  decide: async (details) => {
+    const lookup = overrideLookups.get(details.requestId);
+    overrideLookups.delete(details.requestId);
+    return { ov: await lookup };
+  },
+});
+const pendingRequests = delivery.pending;
+
 function handleBeforeRequest(details) {
   if (!isOriginMounted(details.url)) return {};
-  const filter = browser.webRequest.filterResponseData(details.requestId);
-  const state = {
-    url: details.url,
-    type: details.type,
-    overridePromise: daemonFetch(`/v1/override?url=${encodeURIComponent(details.url)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS)
+  overrideLookups.set(details.requestId,
+    daemonFetch(`/v1/override?url=${encodeURIComponent(details.url)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS)
       .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null),
-    contentType: '',
-    chunks: [],
-    totalBytes: 0,
-    overflow: false,
-  };
-  pendingRequests.set(details.requestId, state);
-
-  filter.ondata = (ev) => {
-    if (state.overflow) return;
-    state.totalBytes += ev.data.byteLength;
-    if (state.totalBytes > MAX_FILTER_BYTES) {
-      state.overflow = true;
-      for (const c of state.chunks) filter.write(c);
-      state.chunks = [];
-      filter.write(ev.data);
-      filter.disconnect();
-      // `onstop` never fires after disconnect(); don't leak the entry.
-      pendingRequests.delete(details.requestId);
-      return;
-    }
-    state.chunks.push(new Uint8Array(ev.data));
-  };
-
-  filter.onstop = async () => {
-    pendingRequests.delete(details.requestId);
-    if (state.overflow) return;
-    const ov = await state.overridePromise;
-    const encoder = new TextEncoder();
-
-    if (ov?.hit && typeof ov.body === 'string') {
-      filter.write(encoder.encode(ov.body));
-      filter.close();
-      return;
-    }
-
-    const combined = new Uint8Array(state.totalBytes);
-    let off = 0;
-    for (const c of state.chunks) { combined.set(c, off); off += c.length; }
-
-    if (
-      ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length)) &&
-      HTML_TYPE_RE.test(state.contentType || (details.type === 'main_frame' ? 'text/html' : ''))
-    ) {
-      // Decode with the page's real charset (BOM > header > <meta>); undeclared non-UTF-8 -> null.
-      const decoded = decodeHtmlBytes(combined, state.contentType);
-      if (decoded) {
-        const cleaned = stripSriAttributes(decoded.text, ov.stripSriUrls || [], ov.inlinePatches || []);
-        // Response headers are already committed: a non-UTF-8 page is re-declared in-document
-        // (rewritten <meta charset> + UTF-8 BOM).
-        filter.write(encodeRewrittenHtml(cleaned, decoded.charset));
-        filter.close();
-        return;
-      }
-    }
-
-    filter.write(combined);
-    filter.close();
-  };
-
-  filter.onerror = () => {
-    pendingRequests.delete(details.requestId);
-  };
+      .catch(() => null));
+  delivery.attach(details);
   return {};
 }
 
@@ -302,26 +249,9 @@ browser.webRequest.onBeforeRequest.addListener(
   ['blocking'],
 );
 
-// Relax CSP headers strictly on mounted origins with active overrides
+// CSP relaxed (and Content-Type/Length corrected) only on responses that are actually rewritten.
 browser.webRequest.onHeadersReceived.addListener(
-  async (details) => {
-    const state = pendingRequests.get(details.requestId);
-    if (!state) return {};
-    state.contentType = getHeader(details.responseHeaders, 'content-type');
-    const ov = await state.overridePromise;
-    if (!ov || (!ov.hit && !ov.relaxCsp)) return {};
-    const filtered = (details.responseHeaders || []).filter((h) => {
-      const n = String(h?.name || '').toLowerCase();
-      return n !== 'content-security-policy' && n !== 'content-security-policy-report-only' && n !== 'content-length';
-    });
-    if (ov.hit && ov.contentType) {
-      const idx = filtered.findIndex((h) => String(h.name || '').toLowerCase() === 'content-type');
-      const value = overrideContentType(ov.contentType);
-      if (idx >= 0) filtered[idx] = { name: 'Content-Type', value };
-      else filtered.push({ name: 'Content-Type', value });
-    }
-    return { responseHeaders: filtered };
-  },
+  (details) => delivery.headersReceived(details),
   { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'script', 'stylesheet', 'xmlhttprequest'] },
   ['blocking', 'responseHeaders'],
 );
@@ -330,7 +260,7 @@ browser.webRequest.onHeadersReceived.addListener(
 for (const evt of [browser.webRequest.onCompleted, browser.webRequest.onErrorOccurred]) {
   try {
     evt?.addListener(
-      (details) => { pendingRequests.delete(details.requestId); },
+      (details) => { delivery.forget(details.requestId); overrideLookups.delete(details.requestId); },
       { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'script', 'stylesheet', 'xmlhttprequest'] },
     );
   } catch {}
@@ -366,6 +296,8 @@ browser.runtime.onMessage.addListener(async (msg) => {
       killSwitch,
       sites: mountedSites,
       sourcemedic: st.data?.sourcemedic || null,
+      // Rewrite outcomes; `degraded`/`lastDegraded` count edits that could not be applied.
+      delivery: delivery.stats,
     };
   }
   if (msg?.type === 'SAVE_CONFIG') {

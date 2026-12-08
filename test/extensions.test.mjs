@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -657,15 +657,21 @@ test('Firefox declares UTF-8 on text overrides and persists a trimmed origin sna
   assert.ok(!hdrs.some((x) => x.name.toLowerCase() === 'content-security-policy'));
 });
 
-test('Firefox does not leak pendingRequests when a response overflows the buffer cap', async () => {
+test('Firefox hands a response over the catastrophe buffer cap back visibly and does not leak pendingRequests', async () => {
   const h = loadFirefox({ state: { override: () => ({ hit: false, relaxCsp: true }) } });
   await h.settle();
   await h.listeners.before({ requestId: 'big-1', url: 'https://app.test/big.js', type: 'script' });
   assert.equal(h.run('pendingRequests.size'), 1);
   const filter = h.filters.get('big-1');
-  filter.ondata({ data: new Uint8Array(10 * 1024 * 1024 + 1).buffer });
+  const cap = h.run('SliverbackExtCore.MAX_REWRITE_BUFFER_BYTES');
+  assert.ok(cap >= 64 * 1024 * 1024, 'the cap is a catastrophe line, not a page-size limit');
+  filter.ondata({ data: new Uint8Array(cap + 1).buffer });
   assert.equal(filter.disconnected, true, 'overflow hands the stream back to the browser');
   assert.equal(h.run('pendingRequests.size'), 0);
+  const { delivery } = await h.send({ type: 'GET_STATE' });
+  assert.equal(delivery.degraded, 1, 'the unmodified pass-through is reported, not silent');
+  assert.equal(delivery.lastDegraded.reason, 'buffer_cap');
+  assert.equal(delivery.lastDegraded.url, 'https://app.test/big.js');
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -885,6 +891,233 @@ test('native host installer validates extension IDs, accepts several and bakes a
     assert.ok(fs.existsSync(path.join(home, ...roots.brave, 'NativeMessagingHosts', 'dev.sliverback.host.json')));
     assert.ok(!fs.existsSync(path.join(home, ...roots.chrome)));
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// The native host is shared with embedding apps: everything app-specific is a parameter of the installer.
+const NATIVE_HOST_DIR = path.join(EXT_ROOT, 'chrome', 'native-host');
+const EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
+const pythonBin = hasPython ? execFileSync('python3', ['-c', 'import sys;print(sys.executable)'], { encoding: 'utf8' }).trim() : '';
+
+function installNativeHost(tmp, args, env = {}) {
+  const outDir = path.join(tmp, 'out');
+  const res = spawnSync(pythonBin, ['-I', path.join(NATIVE_HOST_DIR, 'install_native_host.py'), ...args, '--manifest-dir', outDir],
+    { env: { ...process.env, HOME: path.join(tmp, 'home'), SLIVERBACK_HOME: path.join(tmp, 'default-home'), ...env }, encoding: 'utf8' });
+  return { ...res, outDir };
+}
+
+// Speaks Chrome's framing to a running host: 4-byte little-endian length + JSON, both directions.
+function nativeHostSession(command, env) {
+  const child = spawn(command, [], { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buffered = Buffer.alloc(0);
+  let stderr = '';
+  const waiting = [];
+  const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const drain = () => {
+    while (waiting.length && buffered.length >= 4 && buffered.length >= 4 + buffered.readUInt32LE(0)) {
+      const size = buffered.readUInt32LE(0);
+      waiting.shift()(JSON.parse(buffered.subarray(4, 4 + size).toString('utf8')));
+      buffered = buffered.subarray(4 + size);
+    }
+  };
+  child.stdout.on('data', (chunk) => { buffered = Buffer.concat([buffered, chunk]); drain(); });
+  return {
+    child,
+    exited,
+    stderr: () => stderr,
+    ask(message) {
+      const data = Buffer.from(JSON.stringify(message));
+      const header = Buffer.alloc(4);
+      header.writeUInt32LE(data.length);
+      const reply = new Promise((resolve, reject) => {
+        waiting.push(resolve);
+        setTimeout(() => reject(new Error(`no reply to ${message.operation}: ${stderr}`)), 30000).unref();
+      });
+      child.stdin.write(Buffer.concat([header, data]));
+      return reply;
+    },
+    async close() {
+      child.stdin.end();
+      return exited;
+    },
+  };
+}
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+async function daemonStatus(home) {
+  const { port } = readJson(path.join(home, 'daemon.json'));
+  const token = fs.readFileSync(path.join(home, 'daemon.token'), 'utf8').trim();
+  const res = await fetch(`http://127.0.0.1:${port}/v1/status?readiness=1`, { headers: { 'X-Sliverback-Token': token } });
+  return res.status;
+}
+
+test('native host installer takes host name, description, store, daemon, port and launchers as parameters', { skip: !hasPython }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-'));
+  try {
+    const store = path.join(tmp, 'store');
+    const daemon = path.join(tmp, 'app-daemon'); // not a .mjs: executed directly, so no node is needed
+    fs.writeFileSync(daemon, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const args = [EXT_ID, '--host-name', 'com.example.app', '--description', 'Example app companion', '--home', store,
+      '--daemon', daemon, '--port', '0', '--own-daemon', '--launcher', 'app=app-cli --cli', '--launcher', 'mcp="/opt/my app/cli" --mcp'];
+    // PATH without node: a binary daemon must not require one.
+    const res = installNativeHost(tmp, args, { PATH: path.join(tmp, 'empty'), NODE_BIN: '' });
+    assert.equal(res.status, 0, res.stderr);
+    const manifest = readJson(path.join(res.outDir, 'com.example.app.json'));
+    assert.equal(manifest.name, 'com.example.app');
+    assert.equal(manifest.description, 'Example app companion');
+    assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${EXT_ID}/`]);
+    assert.equal(manifest.path, path.join(store, 'native-host', 'com.example.app.sh'));
+    const wrapper = fs.readFileSync(manifest.path, 'utf8');
+    assert.match(wrapper, /SLIVERBACK_HOME=.*store/);
+    assert.doesNotMatch(wrapper, /NODE_BIN/);
+    const config = readJson(path.join(store, 'native-host', 'com.example.app.config.json'));
+    assert.deepEqual(config, { daemon, port: 0, ownDaemon: true, launchers: { app: ['app-cli', '--cli'], mcp: ['/opt/my app/cli', '--mcp'] } });
+    assert.ok(wrapper.includes(path.join(store, 'native-host', 'com.example.app.config.json')));
+    assert.ok(!fs.existsSync(path.join(tmp, 'default-home', 'native-host')), '--home moves the launcher out of the default store');
+
+    // A script daemon runs under node, so node is still baked in (and required) for it.
+    const script = path.join(tmp, 'app-daemon.mjs');
+    fs.writeFileSync(script, '');
+    const withScript = installNativeHost(tmp, [EXT_ID, '--daemon', script, '--node', process.execPath]);
+    assert.equal(withScript.status, 0, withScript.stderr);
+    assert.ok(fs.readFileSync(readJson(path.join(withScript.outDir, 'dev.sliverback.host.json')).path, 'utf8').includes(process.execPath));
+    const noNode = installNativeHost(tmp, [EXT_ID, '--daemon', script], { PATH: path.join(tmp, 'empty'), NODE_BIN: '' });
+    assert.notEqual(noNode.status, 0);
+    assert.match(noNode.stderr, /Could not find `node`/);
+
+    // Defaults stay as before: no config file, no extra variables.
+    const plain = installNativeHost(tmp, [EXT_ID, '--node', process.execPath], { SLIVERBACK_HOME: '' });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.doesNotMatch(fs.readFileSync(readJson(path.join(plain.outDir, 'dev.sliverback.host.json')).path, 'utf8'), /SLIVERBACK_HOST_CONFIG/);
+
+    for (const [bad, message] of [
+      [['--host-name', 'Bad Name'], /invalid native messaging host name/],
+      [['--host-name', '..'], /invalid native messaging host name/],
+      [['--launcher', '../evil=cmd'], /invalid launcher/],
+      [['--launcher', 'noCommand'], /invalid launcher/],
+      [['--launcher', 'name='], /invalid launcher/],
+      [['--daemon', path.join(tmp, 'missing')], /--daemon is not a file/],
+      [['--port', '70000'], /--port must be between/],
+    ]) {
+      const res = installNativeHost(tmp, [EXT_ID, '--node', process.execPath, ...bad]);
+      assert.notEqual(res.status, 0, `${bad.join(' ')} must be rejected`);
+      assert.match(res.stderr, message);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('native host answers framed requests and ends on unbounded or truncated frames', { skip: !hasPython }, async () => {
+  const host = path.join(NATIVE_HOST_DIR, 'host.py');
+  const env = { ...process.env, SLIVERBACK_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-home-')) };
+  const run = (input) => spawnSync(pythonBin, ['-I', host], { input, env, timeout: 30000 });
+  const frame = (payload) => { const data = Buffer.from(payload); const header = Buffer.alloc(4); header.writeUInt32LE(data.length); return Buffer.concat([header, data]); };
+  const decode = (out) => { assert.equal(out.readUInt32LE(0), out.length - 4); return JSON.parse(out.subarray(4)); };
+  try {
+    const unknown = run(frame(JSON.stringify({ operation: 'read-file', path: '/etc/passwd' })));
+    assert.equal(unknown.status, 0);
+    assert.deepEqual(decode(unknown.stdout), { ok: false, error: 'unsupported_operation' });
+    // One reply per frame, and a malformed frame body is an error reply, not a crash.
+    const two = run(Buffer.concat([frame('not json'), frame(JSON.stringify({ operation: 'nope' }))]));
+    assert.equal(two.status, 0);
+    const first = two.stdout.readUInt32LE(0);
+    assert.equal(decode(two.stdout.subarray(0, 4 + first)).ok, false);
+    assert.deepEqual(decode(two.stdout.subarray(4 + first)), { ok: false, error: 'unsupported_operation' });
+
+    const oversized = Buffer.alloc(4);
+    oversized.writeUInt32LE(64 * 1024 * 1024 + 1);
+    const tooBig = run(oversized);
+    assert.notEqual(tooBig.status, 0);
+    assert.deepEqual(decode(tooBig.stdout), { ok: false, error: 'frame_too_large', size: 64 * 1024 * 1024 + 1, limit: 64 * 1024 * 1024 }, 'a garbage length header gets a reply saying why');
+    assert.match(String(tooBig.stderr), /exceeds limit/);
+    for (const truncated of [Buffer.from([1, 0]), Buffer.concat([Buffer.from([10, 0, 0, 0]), Buffer.from('{}')])]) {
+      const res = run(truncated);
+      assert.notEqual(res.status, 0);
+      assert.equal(res.stdout.length, 0);
+      assert.match(String(res.stderr), /Truncated native/);
+    }
+  } finally {
+    fs.rmSync(env.SLIVERBACK_HOME, { recursive: true, force: true });
+  }
+});
+
+test('native host starts the daemon, writes launchers on request and leaves a shared daemon running', { skip: !hasPython }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-'));
+  let pid = 0;
+  try {
+    const store = path.join(tmp, 'store');
+    const probe = `probe="${process.execPath}" -p process.env.SLIVERBACK_DAEMON_URL`;
+    const res = installNativeHost(tmp, [EXT_ID, '--node', process.execPath, '--home', store, '--port', '0', '--launcher', probe]);
+    assert.equal(res.status, 0, res.stderr);
+    const host = nativeHostSession(readJson(path.join(res.outDir, 'dev.sliverback.host.json')).path, {});
+    try {
+      const connection = await host.ask({ operation: 'connect' });
+      assert.equal(connection.ok, true, JSON.stringify(connection));
+      assert.equal(connection.home, store);
+      assert.ok(connection.port > 0 && /^[a-f0-9]{64}$/.test(connection.token));
+      assert.equal(await daemonStatus(store), 200);
+      pid = readJson(path.join(store, 'daemon.json')).pid;
+
+      // The same host (or another one) finds the running daemon instead of starting a second one.
+      assert.deepEqual(await host.ask({ operation: 'connect' }), connection);
+
+      const preview = await host.ask({ operation: 'developer-tools' });
+      assert.equal(preview.ok, true);
+      assert.equal(preview.directory, path.join(store, 'bin'));
+      assert.deepEqual(preview.launchers.map((entry) => path.basename(entry.file)), ['probe']);
+      assert.ok(!fs.existsSync(path.join(store, 'bin')), 'a preview writes nothing');
+      const written = await host.ask({ operation: 'developer-tools', confirm: true });
+      assert.deepEqual(written.launchers, preview.launchers);
+      const launcher = path.join(store, 'bin', 'probe');
+      assert.ok(fs.statSync(launcher).mode & 0o100, 'launcher is executable');
+      assert.equal(execFileSync(launcher, { encoding: 'utf8' }).trim(), `http://127.0.0.1:${connection.port}`);
+    } finally {
+      await host.close();
+    }
+    assert.ok(alive(pid), 'a daemon the host did not own keeps running after the browser disconnects');
+    assert.equal(await daemonStatus(store), 200);
+  } finally {
+    if (pid) try { process.kill(pid, 'SIGTERM'); } catch {}
+    await waitFor(() => !alive(pid), 5000);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('native host restarts an owned daemon on the port clients already hold and stops it with the browser', { skip: !hasPython }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-nmh-'));
+  const pids = [];
+  try {
+    const store = path.join(tmp, 'store');
+    const res = installNativeHost(tmp, [EXT_ID, '--node', process.execPath, '--home', store, '--port', '0', '--own-daemon']);
+    assert.equal(res.status, 0, res.stderr);
+    const host = nativeHostSession(readJson(path.join(res.outDir, 'dev.sliverback.host.json')).path, {});
+    let current;
+    try {
+      const connection = await host.ask({ operation: 'connect' });
+      assert.equal(connection.ok, true, JSON.stringify(connection));
+      current = readJson(path.join(store, 'daemon.json')).pid;
+      pids.push(current);
+      // A graceful stop removes daemon.json, so the port must be remembered by the host, not read back from disk.
+      process.kill(current, 'SIGTERM');
+      assert.ok(await waitFor(() => {
+        try { return readJson(path.join(store, 'daemon.json')).pid !== current; } catch { return false; }
+      }, 20000), `daemon was not restarted: ${host.stderr()}`);
+      const restarted = readJson(path.join(store, 'daemon.json'));
+      pids.push(restarted.pid);
+      assert.equal(restarted.port, connection.port, 'restart keeps the port the extension holds');
+      assert.equal(await daemonStatus(store), 200);
+      assert.equal(fs.readFileSync(path.join(store, 'daemon.token'), 'utf8').trim(), connection.token);
+      current = restarted.pid;
+    } finally {
+      await host.close();
+    }
+    assert.ok(await waitFor(() => !alive(current), 10000), 'an owned daemon stops when the browser disconnects');
+  } finally {
+    for (const pid of pids) try { process.kill(pid, 'SIGKILL'); } catch {}
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

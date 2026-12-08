@@ -16,7 +16,11 @@
  * independent of the core handlers; see docs/ARCHITECTURE.md ("Daemon plugins").
  */
 
-export const DEFAULT_MAX_BODY_BYTES = Number(process.env.SLIVERBACK_MAX_BODY_BYTES || 16 * 1024 * 1024);
+// Only a guard against a body that would take the daemon down, not a policy limit: a body becomes one
+// V8 string (at most ~512 MiB, `buffer.constants.MAX_STRING_LENGTH`) and is then parsed next to it, so
+// 256 MiB is about the most one request can hold. A push or preview of a whole site (tens of MiB of
+// bundles) is far below it. Beyond it: a 413 naming the limit, the size and the remedy.
+export const DEFAULT_MAX_BODY_BYTES = Number(process.env.SLIVERBACK_MAX_BODY_BYTES || 256 * 1024 * 1024);
 
 const ROUTE_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', '*']);
 
@@ -33,11 +37,17 @@ export function makeHttpError(statusCode, code, detail, extra = undefined) {
 /** Read a JSON object body, enforcing `maxBytes` (413 `payload_too_large`) and an object shape. */
 export function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
   return new Promise((resolve, reject) => {
-    const tooLarge = () => makeHttpError(413, 'payload_too_large', `Request body exceeds ${maxBytes} bytes`);
     const contentLength = Number(req.headers['content-length'] || 0);
+    const tooLarge = (atLeast) => makeHttpError(413, 'payload_too_large',
+      `Request body of ${atLeast ? `more than ${maxBytes}` : contentLength} bytes exceeds this route's limit of ${maxBytes} bytes.`,
+      {
+        limitBytes: maxBytes,
+        ...(atLeast ? { actualBytesAtLeast: maxBytes + 1 } : { actualBytes: contentLength }),
+        remedy: 'Send less per request, or raise SLIVERBACK_MAX_BODY_BYTES (the daemon-wide default) when starting the daemon.',
+      });
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
       req.resume();
-      reject(tooLarge());
+      reject(tooLarge(false));
       return;
     }
     const chunks = [];
@@ -48,8 +58,9 @@ export function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
       total += c.length;
       if (total > maxBytes) {
         settled = true;
+        chunks.length = 0;
         req.resume();
-        reject(tooLarge());
+        reject(tooLarge(true));
         return;
       }
       chunks.push(c);

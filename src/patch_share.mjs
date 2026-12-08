@@ -15,11 +15,15 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { constants as bufferConstants } from 'node:buffer';
 import { scanPatchSecurity } from './ast_three_way_merge.mjs';
+import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import { runPrePushVerificationGate } from './reverse_splice_engine.mjs';
 
 const HEADER_PREFIX = '# sliverback-patch-v1 ';
-const MAX_REMOTE_PATCH_BYTES = 2 * 1024 * 1024;
+// A patch to a site's bundles can be as large as the bundles. A remote patch is read up to the daemon's
+// memory guard (it comes from an arbitrary URL), and refused loudly past it.
+const MAX_REMOTE_PATCH_BYTES = DEFAULT_MAX_BODY_BYTES;
 
 function isGitWorkTree(dir) {
   try {
@@ -101,10 +105,32 @@ export async function fetchRemoteSliverbackPatch(urlStr, {
   if (!resp.ok) {
     return { ok: false, error: 'http_error', status: resp.status, detail: `HTTP ${resp.status} fetching ${parsed.href}` };
   }
-  const text = await resp.text();
-  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-    return { ok: false, error: 'patch_too_large', detail: `Remote patch exceeds ${maxBytes} bytes.` };
+  const tooLarge = (size, atLeast = false) => ({ ok: false, error: 'patch_too_large', limitBytes: maxBytes,
+    ...(atLeast ? { actualBytesAtLeast: size } : { actualBytes: size }),
+    detail: `Remote patch of ${atLeast ? `more than ${maxBytes}` : size} bytes exceeds the limit of ${maxBytes} bytes; download it and apply the file instead.` });
+  const declared = Number(resp.headers?.get?.('content-length') || 0);
+  if (declared > maxBytes) {
+    await resp.body?.cancel?.().catch(() => {});
+    return tooLarge(declared);
   }
+  // Read with a running count, so an endless or oversized response stops at the limit instead of filling memory.
+  const chunks = [];
+  let size = 0;
+  if (resp.body?.getReader) {
+    const reader = resp.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return tooLarge(size, true);
+      }
+      chunks.push(value);
+    }
+  }
+  const text = resp.body?.getReader ? Buffer.concat(chunks).toString('utf8') : await resp.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) return tooLarge(Buffer.byteLength(text, 'utf8'));
   if (!text.includes('diff --git ') && !text.startsWith(HEADER_PREFIX) && !/^From [0-9a-f]{40} /m.test(text)) {
     return { ok: false, error: 'invalid_patch_content', detail: 'Remote URL did not return a valid Git or Sliverback patch.' };
   }
@@ -145,7 +171,7 @@ export function exportSliverbackPatch({ workspaceDir = process.cwd(), outPath = 
   try {
     rawPatch = execFileSync('git', ['-C', root, 'format-patch', '--stdout', patchRange], {
       encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: bufferConstants.MAX_STRING_LENGTH, // the most a string can hold: any real patch fits
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {

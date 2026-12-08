@@ -17,6 +17,9 @@ import {
 } from '../src/sliverback_daemon.mjs';
 import { resolveDaemonUrl } from '../src/daemon_client.mjs';
 
+// Detached daemons started by this file's CLI runs stop when the test process dies (even if killed).
+process.env.SLIVERBACK_EXIT_WITH_PID = String(process.pid);
+
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');

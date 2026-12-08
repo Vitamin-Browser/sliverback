@@ -20,10 +20,9 @@ import {
   prepareAgentHandoffWorkspace,
 } from '../src/agent_handoff.mjs';
 import { runSliverbackDoctor, satisfiesNodeRange } from '../src/setup_onboarding.mjs';
+import { createTempDirTracker } from './teardown_helpers.mjs';
 
-function tmp(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+const tmp = createTempDirTracker();
 
 function mockBins(names) {
   const dir = tmp('sb-handoff-bin-');

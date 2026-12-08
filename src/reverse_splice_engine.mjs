@@ -31,7 +31,7 @@ import path from 'node:path';
 import { scanPatchSecurity } from './ast_three_way_merge.mjs';
 import { rebuildWorkspaceOnce, bundleEntrySource } from './live_watch_loop.mjs';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
-import { BROWSER_GLOBALS } from './ast_transform.mjs';
+import { BROWSER_GLOBALS, indexScopes } from './ast_transform.mjs';
 
 const traverse = traverseMod.default || traverseMod;
 
@@ -247,17 +247,11 @@ export function buildSymbolTableAndAgentsMd({
 
 // Scopes in the DFS order the prenamer and `applyJsManifest` number them (`s0` = program).
 function numberScopes(ast) {
-  const order = [];
-  const ids = new Map();
+  const order = [...indexScopes(ast).idToScope.values()];
+  const ids = new Map(order.map((scope, i) => [scope, i]));
   const names = new Set();
   traverse(ast, {
-    enter(p) {
-      if (p.scope && !ids.has(p.scope)) {
-        ids.set(p.scope, order.length);
-        order.push(p.scope);
-      }
-      if (p.node.type === 'Identifier' || p.node.type === 'JSXIdentifier') names.add(p.node.name);
-    },
+    'Identifier|JSXIdentifier'(p) { names.add(p.node.name); },
   });
   return { ids, order, names };
 }

@@ -24,6 +24,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream';
 import tls from 'node:tls';
 import { threeWayAstMerge, scanPatchSecurity } from './ast_three_way_merge.mjs';
+import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import { corsReflectHeaders, decodeHtmlBody, normalizeHtmlCharsetDeclarations, withUtf8Charset } from './cdp_interceptor.mjs';
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
@@ -184,9 +185,11 @@ export function getCaTrustInstructions(certPath, platform = process.platform) {
   ].join('\n');
 }
 
-const MAX_RPC_BODY_BYTES = 10 * 1024 * 1024;
+// An override carries whole bundles (patched and base code), so an RPC body is as large as the site's
+// scripts: the daemon's memory guard is the only bound.
+const MAX_RPC_BODY_BYTES = DEFAULT_MAX_BODY_BYTES;
 
-/** Buffer a (small, JSON) request body; bodies over `maxBytes` are drained and rejected with `payload_too_large`. */
+/** Buffer a JSON request body; bodies over `maxBytes` are drained and rejected with `payload_too_large`. */
 function readStreamBuffer(req, maxBytes = MAX_RPC_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let chunks = [];
@@ -199,8 +202,10 @@ function readStreamBuffer(req, maxBytes = MAX_RPC_BODY_BYTES) {
     });
     req.on('end', () => {
       if (exceeded) {
-        const err = new Error(`request body exceeds ${maxBytes} bytes`);
+        const err = new Error(`request body of ${total} bytes exceeds the limit of ${maxBytes} bytes`);
         err.code = 'payload_too_large';
+        err.details = { limitBytes: maxBytes, actualBytes: total,
+          remedy: 'Register fewer or smaller overrides per call, or raise SLIVERBACK_MAX_BODY_BYTES.' };
         reject(err);
       } else {
         resolve(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
@@ -212,7 +217,9 @@ function readStreamBuffer(req, maxBytes = MAX_RPC_BODY_BYTES) {
 }
 
 const CONDITIONAL_REQ_HEADERS = new Set(['if-none-match', 'if-modified-since']);
-const MAX_HTML_BUFFER_BYTES = 10 * 1024 * 1024;
+// A page is rewritten as one string in memory; past the daemon's memory guard it is passed through
+// unrewritten, and that is reported (a warning and an `X-Sliverback-Rewrite-Skipped` header).
+const MAX_HTML_BUFFER_BYTES = DEFAULT_MAX_BODY_BYTES;
 const DEFAULT_ALLOWLIST_TTL_MS = 2000;
 const ALLOWLIST_RETRY_MS = 1000;
 const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 30_000;
@@ -549,7 +556,8 @@ export function createScopedMitmProxy({
       const { overflow, chunks } = await readBounded(upstreamRes, MAX_HTML_BUFFER_BYTES);
       if (overflow) {
         // Too large to rewrite safely in memory: stream it through untouched (overflow chunk included).
-        res.writeHead(statusCode, passHeaders);
+        console.warn(`[sliverback-proxy] ${fullUrl}: page over ${MAX_HTML_BUFFER_BYTES} bytes served without its overrides' rewrites (SRI/CSP/inline patches)`);
+        res.writeHead(statusCode, { ...passHeaders, 'x-sliverback-rewrite-skipped': `html_too_large; limit=${MAX_HTML_BUFFER_BYTES}` });
         for (const c of chunks) res.write(c);
         pipeline(upstreamRes, res, () => {});
         return;
@@ -712,7 +720,7 @@ export function createScopedMitmProxy({
         rawBody = await readStreamBuffer(req);
       } catch (err) {
         if (err?.code === 'payload_too_large') {
-          sendBody(res, 413, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'payload_too_large' }));
+          sendBody(res, 413, { 'Content-Type': 'application/json' }, JSON.stringify({ ok: false, error: 'payload_too_large', detail: err.message, ...err.details }));
         }
         return;
       }

@@ -18,8 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 import { ingestLiveUrl } from './live_site_ingestor.mjs';
 import { threeWayAstMerge } from './ast_three_way_merge.mjs';
-import { deterministicPreName } from './deterministic_prenamer.mjs';
 import { normalizeJs, applyJsManifest, buildShippedMap } from './ast_transform.mjs';
+import { normalizeCapturedScript, normalizeWarning } from './capture_normalizer.mjs';
 import { buildSymbolTableAndAgentsMd, integrateAgentPush, runPrePushVerificationGate } from './reverse_splice_engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -311,8 +311,6 @@ function clampAssetSegment(seg, isLast, suffix) {
   return `${clean.slice(0, 48)}--${h}`;
 }
 
-const MAX_INLINE_NORMALIZE_BYTES = Number(process.env.SLIVERBACK_MAX_NORMALIZE_BYTES || 750 * 1024);
-
 function assetVirtualPath(url, base, prefix, claimedPaths) {
   const rawName = url.pathname.replace(/^\/+/, '').replace(/\.\./g, '_') || (prefix === 'styles' ? 'site.css' : 'script.js');
   const rawExt = path.posix.extname(rawName);
@@ -410,32 +408,28 @@ async function fastHttpSnapshot(targetUrl, { includeHosts = [], includeSubdomain
       ? assetVirtualPath(new URL(srcUrl), documentUrl, 'src', claimed)
       : `src/inline/script_${idx}.js`;
     try {
-      if (code.length > MAX_INLINE_NORMALIZE_BYTES) {
-        scripts.push({
-          url: srcUrl,
-          virtualPath: safePath,
-          raw_code: code,
-          code,
-          sourcemap: null,
-          manifest: { bindings: {}, provenance: 'raw_large_bundle', formal_score: 1.0 },
-        });
-      } else {
-        const norm = normalizeJs(code);
-        const pre = deterministicPreName(norm.code, { filename: safePath });
-        const applied = applyJsManifest(norm.code, pre.pre_renames || {}, {
-          virtualPath: safePath,
-          normSourceMap: norm.sourcemap || null,
-        });
-        const outCode = applied.ok ? applied.code : norm.code;
-        scripts.push({
-          url: srcUrl,
-          virtualPath: safePath,
-          raw_code: code,
-          code: outCode,
-          sourcemap: applied.sourcemap || norm.sourcemap || null,
-          manifest: { bindings: pre.pre_renames || {}, provenance: 'deterministic-prename', formal_score: 1.0 },
-        });
+      // Every script is normalized, whatever its size; one that cannot be is kept as shipped and reported.
+      let normalized = null;
+      try {
+        normalized = await normalizeCapturedScript({ code, filename: safePath });
+      } catch (error) {
+        warnings.push(normalizeWarning({ url: srcUrl, path: safePath, error }));
       }
+      scripts.push(normalized ? {
+        url: srcUrl,
+        virtualPath: safePath,
+        raw_code: code,
+        code: normalized.code,
+        sourcemap: normalized.sourcemap,
+        manifest: { bindings: normalized.preRenames, provenance: 'deterministic-prename', formal_score: 1.0 },
+      } : {
+        url: srcUrl,
+        virtualPath: safePath,
+        raw_code: code,
+        code,
+        sourcemap: null,
+        manifest: { bindings: {}, provenance: 'shipped-not-normalized', formal_score: 1.0 },
+      });
       if (srcUrl) assetMap[srcUrl] = safePath;
       else inlineScripts[safePath] = idx;
     } catch (error) {
@@ -573,23 +567,25 @@ export async function captureSiteSnapshot(
       let outCode = rawCode;
       let outSm = null;
       let mergedBindings = { ...(extMf?.bindings || {}) };
-      if (rawCode.length <= MAX_INLINE_NORMALIZE_BYTES || extMf) {
-        try {
-          const norm = normalizeJs(rawCode);
-          const pre = deterministicPreName(norm.code, { filename: vp });
-          mergedBindings = { ...(pre.pre_renames || {}), ...(extMf?.bindings || {}) };
-          const applied = applyJsManifest(norm.code, mergedBindings, {
-            virtualPath: vp,
+      let notNormalized = false;
+      try {
+        const normalized = await normalizeCapturedScript({
+          code: rawCode,
+          filename: vp,
+          bindings: extMf?.bindings || {},
+          applyOptions: {
             propRenames: extMf?.prop_renames || {},
             cssRenames: extMf?.classes || {},
             closureMode: Boolean(extMf?.closure_mode || Object.keys(extMf?.prop_renames || {}).length > 0),
-            normSourceMap: norm.sourcemap || null,
-          });
-          outCode = applied.ok ? applied.code : norm.code;
-          outSm = applied.sourcemap || norm.sourcemap || null;
-        } catch {
-          outCode = rawCode;
-        }
+          },
+        });
+        mergedBindings = normalized.bindings;
+        outCode = normalized.code;
+        outSm = normalized.sourcemap;
+      } catch (error) {
+        notNormalized = true;
+        outCode = rawCode;
+        (liveMeta.capture_warnings ||= []).push(normalizeWarning({ url: srcUrl, path: vp, error }));
       }
       files[vp] = outCode;
       if (outSm) {
@@ -600,7 +596,7 @@ export async function captureSiteSnapshot(
         bindings: mergedBindings,
         prop_renames: extMf?.prop_renames || {},
         classes: extMf?.classes || {},
-        provenance: extMf ? (extMf.provenance || 'sourcemedic-athelas-26b') : (rawCode.length > MAX_INLINE_NORMALIZE_BYTES ? 'raw_large_bundle' : 'vitamin-wolf-privileged'),
+        provenance: extMf ? (extMf.provenance || 'sourcemedic-athelas-26b') : (notNormalized ? 'shipped-not-normalized' : 'vitamin-wolf-privileged'),
         formal_score: extMf?.formal_score ?? 1.0,
       };
       if (srcUrl) {
@@ -625,7 +621,8 @@ export async function captureSiteSnapshot(
       });
       if (site && site.ok) {
         captureMethod = 'chrome_cdp';
-        liveMeta = { stats: site.stats, live_ui: site.live_ui, screenshot_path: site.screenshot_path };
+        liveMeta = { stats: site.stats, live_ui: site.live_ui, screenshot_path: site.screenshot_path,
+          ...(site.warnings?.length ? { capture_warnings: [...site.warnings] } : {}) };
         // Fetch root HTML so index.html is always editable too
         try {
           const hr = await fetch(parsed.targetUrl);
@@ -668,27 +665,34 @@ export async function captureSiteSnapshot(
               vp = assetVirtualPath(new URL(srcUrl), new URL(parsed.targetUrl), 'src', claimedScriptPaths);
             } catch {}
           }
-          const norm = normalizeJs(m.code || '');
-          const pre = deterministicPreName(norm.code, { filename: vp });
           const extMf = manifestsByPath?.[vp];
-          const mergedBindings = { ...(pre.pre_renames || {}), ...(extMf?.bindings || {}) };
-          const applied = applyJsManifest(norm.code, mergedBindings, {
-            virtualPath: vp,
-            propRenames: extMf?.prop_renames || {},
-            cssRenames: extMf?.classes || {},
-            closureMode: Boolean(extMf?.closure_mode || Object.keys(extMf?.prop_renames || {}).length > 0),
-            normSourceMap: norm.sourcemap || null,
-          });
-          files[vp] = applied.ok ? applied.code : norm.code;
-          if (applied.sourcemap || norm.sourcemap) {
-            sourcemapsByPath[vp] = applied.sourcemap || norm.sourcemap;
+          let mergedBindings = { ...(extMf?.bindings || {}) };
+          let notNormalized = false;
+          try {
+            const normalized = await normalizeCapturedScript({
+              code: m.code || '',
+              filename: vp,
+              bindings: extMf?.bindings || {},
+              applyOptions: {
+                propRenames: extMf?.prop_renames || {},
+                cssRenames: extMf?.classes || {},
+                closureMode: Boolean(extMf?.closure_mode || Object.keys(extMf?.prop_renames || {}).length > 0),
+              },
+            });
+            mergedBindings = normalized.bindings;
+            files[vp] = normalized.code;
+            if (normalized.sourcemap) sourcemapsByPath[vp] = normalized.sourcemap;
+          } catch (error) {
+            notNormalized = true;
+            files[vp] = m.code || '';
+            (liveMeta.capture_warnings ||= []).push(normalizeWarning({ url: srcUrl, path: vp, error }));
           }
           rawByPath[vp] = m.code || '';
           collectedManifests[vp] = {
             bindings: mergedBindings,
             prop_renames: extMf?.prop_renames || {},
             classes: extMf?.classes || {},
-            provenance: extMf ? (extMf.provenance || 'sourcemedic-athelas-26b') : 'deterministic-prename',
+            provenance: extMf ? (extMf.provenance || 'sourcemedic-athelas-26b') : (notNormalized ? 'shipped-not-normalized' : 'deterministic-prename'),
             formal_score: extMf?.formal_score ?? 1.0,
           };
           if (srcUrl) {
@@ -728,18 +732,24 @@ export async function captureSiteSnapshot(
     for (const sc of snap.scripts) {
       const extMf = manifestsByPath?.[sc.virtualPath];
       if (extMf) {
-        const norm = normalizeJs(sc.raw_code);
         const mergedBindings = { ...(sc.manifest?.bindings || {}), ...(extMf.bindings || {}) };
-        const applied = applyJsManifest(norm.code, mergedBindings, {
-          virtualPath: sc.virtualPath,
-          propRenames: extMf.prop_renames || {},
-          cssRenames: extMf.classes || {},
-          closureMode: Boolean(extMf.closure_mode || Object.keys(extMf.prop_renames || {}).length > 0),
-          normSourceMap: norm.sourcemap || null,
-        });
-        files[sc.virtualPath] = applied.ok ? applied.code : sc.code;
-        if (applied.sourcemap || norm.sourcemap) {
-          sourcemapsByPath[sc.virtualPath] = applied.sourcemap || norm.sourcemap;
+        try {
+          const normalized = await normalizeCapturedScript({
+            code: sc.raw_code,
+            filename: sc.virtualPath,
+            prename: false,
+            bindings: mergedBindings,
+            applyOptions: {
+              propRenames: extMf.prop_renames || {},
+              cssRenames: extMf.classes || {},
+              closureMode: Boolean(extMf.closure_mode || Object.keys(extMf.prop_renames || {}).length > 0),
+            },
+          });
+          files[sc.virtualPath] = normalized.applied ? normalized.code : sc.code;
+          if (normalized.sourcemap) sourcemapsByPath[sc.virtualPath] = normalized.sourcemap;
+        } catch (error) {
+          files[sc.virtualPath] = sc.code;
+          (liveMeta.capture_warnings ||= []).push(normalizeWarning({ url: sc.url, path: sc.virtualPath, error }));
         }
         collectedManifests[sc.virtualPath] = {
           bindings: mergedBindings,

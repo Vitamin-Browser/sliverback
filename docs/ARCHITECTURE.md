@@ -117,7 +117,7 @@ All endpoints except unauthenticated liveness (`GET /v1/status` without token re
 | `POST /v1/sites/publication-loaded` | Browser reload / CSS HMR acknowledgement (409 for a publication that is no longer live; recorded per owner as `browser_loaded_revision`) |
 | `POST /v1/sites/rollback-publication` | Rolls back one step along `publication_stack` (up to upstream), waits for the browser ack (`browser_loaded`); 404/409 on failure |
 | `POST /v1/toggle` | Enables or pauses live overrides for a site (`siteKey` or `url`) without losing commits |
-| `POST /v1/preview` / `DELETE /v1/preview` | Registers or clears ephemeral live-preview overrides for `sliverback watch` (only files that differ from what is live; validated paths; at most 100 files of 5 MB; `merge: true`; files new to the workspace are served by path) |
+| `POST /v1/preview` / `DELETE /v1/preview` | Registers or clears ephemeral live-preview overrides for `sliverback watch` (only files that differ from what is live; validated paths; any number and size of files, bounded only by the request body limit; `merge: true`; files new to the workspace are served by path) |
 | `POST /v1/telemetry` & `GET /v1/logs` | Bounded per-site ring buffer (200 entries) for browser exceptions, `console.error`, and SSR hydration mismatch warnings |
 | `GET /v1/changes` & `POST /v1/changes/rollback` | Change history (`ownerProfile`/`containerId` filters, `activeRevision`) and rollback. Rollback honours `Idempotency-Key` and `If-Match`/`expectedRevision`, picks the newest change not yet rolled back, and undoes `restore_git_revision` changes; any other `reverseOp.type` gets `422 unsupported_change_type` (the component that recorded it must undo it) |
 | `POST /v1/sites/purge` | Deletes a site's local store, previews, drift, and logs; requires `confirmSiteKey` equal to `siteKey`; 404 for an unknown site; emits `site_purged { siteKey, url }` |
@@ -129,14 +129,13 @@ All endpoints except unauthenticated liveness (`GET /v1/status` without token re
 ```js
 createSliverbackDaemon({
   // core options …
-  maxBodyBytes,                 // default body limit (16 MiB); core routes use smaller per-route limits
+  maxBodyBytes,                 // default body limit (256 MiB, a memory guard only); core routes use smaller per-route limits
   instanceId,                   // written to daemon.json as `instance` (default $SLIVERBACK_INSTANCE_ID)
   captureDefaults,              // { useChrome, exploreLazy } for /v1/capture
   overridePageScope,            // 'prefer' (default) | 'strict'
-  sourcemedicUrl, sourcemedicApiKey,
+  sourcemedicUrl, sourcemedicApiKey, // passed (even empty) = pinned: no SOURCEMEDIC_* env, requests cannot redirect heal
   sourcemedicHeaders,           // extra headers (object or () => object) on every heal request
   sourcemedicTimeoutMs,         // per-daemon heal request timeout (default: SOURCEMEDIC_TIMEOUT_MS)
-  sourcemedicFetch,             // (url, init) => Response: custom heal transport (queues, jobs APIs); enables heal without a URL
   pageDataPolicy,               // (ctx, { siteKey, url, purpose: 'heal' }) => { allowed, reason }
   allowAnyOrigin,               // with strictCors: false, answer `Access-Control-Allow-Origin: *`
   plugins: [{
@@ -160,6 +159,14 @@ createSliverbackDaemon({
 
 ---
 
+### Running the daemon process
+
+`node src/sliverback_daemon.mjs` (what `sliverback start` spawns) reads `SLIVERBACK_HOME`,
+`SLIVERBACK_PORT`, `SOURCEMEDIC_URL`/`SOURCEMEDIC_API_KEY` (only when no SourceMedic settings are passed
+programmatically) and `SLIVERBACK_EXIT_WITH_PID=<pid>`: the daemon stops once that process is gone, so a
+test runner, supervisor or native host that starts a detached daemon cannot leave it orphaned if it is
+killed first.
+
 ## Programmatic Exports (`package.json`)
 
 Sliverback can also be imported directly in Node.js 22+ ESM projects:
@@ -169,3 +176,5 @@ Sliverback can also be imported directly in Node.js 22+ ESM projects:
 - `@vitamin-browser/sliverback/daemon`, `@vitamin-browser/sliverback/daemon-client`, `@vitamin-browser/sliverback/daemon-plugins`, `@vitamin-browser/sliverback/sourcemedic`, `@vitamin-browser/sliverback/changes`
 - `@vitamin-browser/sliverback/session`, `@vitamin-browser/sliverback/attach`, `@vitamin-browser/sliverback/firefox-bidi`, `@vitamin-browser/sliverback/proxy`, `@vitamin-browser/sliverback/certs`
 - `@vitamin-browser/sliverback/browser`, `@vitamin-browser/sliverback/watcher`, `@vitamin-browser/sliverback/patch`, `@vitamin-browser/sliverback/setup`, `@vitamin-browser/sliverback/handoff`
+
+`@vitamin-browser/sliverback/ast` is the single AST engine that downstream apps build on instead of keeping a copy: `normalizeJs`, `applyJsManifest` (scope-safe span edits that keep exported names and leave `eval`/`with` scopes alone), the scope primitives (`indexScopes`, `findEvalScopes`, `collectFreeGlobalsByScope`) and `buildShippedMap`. Analyses that do not belong in this package plug in through `hazards(ast)` (bindings that must keep their names, e.g. SourceMedic's `protectedRenameBindings`) and `extend(ctx)` (extra edits on the same pass, e.g. closure-shape property renames).

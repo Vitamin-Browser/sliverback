@@ -68,6 +68,7 @@ npm run build:extensions
   python3 extensions/chrome/native-host/install_native_host.py <32-char-extension-id>
   # Optional flags: --browser chrome|chromium|brave|edge|all  --node /abs/path/to/node
   ```
+  Apps that embed Sliverback register this same host under their own identity rather than copying it: `--host-name`, `--description`, `--home`, `--daemon` (their daemon entry), `--port`, `--own-daemon` (restart the daemon if it dies, stop it with the browser) and `--launcher NAME=COMMAND` (CLI launchers for the host's `developer-tools` operation). See `install_native_host.py --help`.
 - **CSS HMR-lite in both extensions:** Both Firefox (`browser.scripting.executeScript`) and Chrome (`chrome.scripting.executeScript`) hot-swap edited `<link rel="stylesheet">` tags (including bundler-hash-stem matches) without reloading the tab.
 - **Extension popup badges:** Both popups display per-site override counts, `redeployed` amber drift badges, and crimson `<N> err` error counts from `/v1/status`.
 - **Privacy policy:** See [`extensions/PRIVACY.md`](../extensions/PRIVACY.md).

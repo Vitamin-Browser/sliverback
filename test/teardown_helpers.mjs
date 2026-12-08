@@ -1,4 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after } from 'node:test';
 
 /**
  * node:test runs t.after hooks in registration order, so a temp dir registered first is removed
@@ -29,4 +32,20 @@ export async function removeWithRetry(dir, timeoutMs = 8000) {
     try { fs.rmSync(dir, { recursive: true, force: true }); return; }
     catch (e) { if (Date.now() > end) throw e; await new Promise((r) => setTimeout(r, 200)); }
   }
+}
+
+/**
+ * makeTempDir for a whole test file: every dir it creates is removed (with retries) once all of the
+ * file's tests and their own teardown hooks have finished, so killed browsers have let go of them.
+ */
+export function createTempDirTracker() {
+  const dirs = [];
+  after(async () => {
+    for (const dir of dirs.splice(0)) await removeWithRetry(dir);
+  });
+  return (prefix) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    dirs.push(dir);
+    return dir;
+  };
 }

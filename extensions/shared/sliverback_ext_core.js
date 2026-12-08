@@ -1,7 +1,8 @@
 /**
  * Sliverback extension core: the browser-agnostic logic every Sliverback extension shares
  * (daemon URL/auth/status handling, HTML charset decoding and re-encoding, SRI/CSP stripping,
- * inline-script splicing, override headers, base64 and CSS hot swap).
+ * inline-script splicing, override delivery over StreamFilters, override headers, base64 and CSS
+ * hot swap). The Node delivery paths (CDP, BiDi, MITM proxy, daemon) import the same HTML rewrite.
  *
  * It is a plain classic script with no imports, so it loads the same way everywhere:
  *   - Chrome MV3 service worker: `importScripts('sliverback_ext_core.js')`
@@ -226,27 +227,70 @@
     return attrs;
   }
 
+  // Bundler content hashes in JS/CSS file names (`app.3f9a1c2e.js`), replaced by `*` so an override
+  // still matches after an upstream redeploy that only renamed the file.
+  const BUNDLER_HASH_RE = /([.-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}(?=\.(?:[cm]?js|css)$)/i;
+
+  function normalizeBundlerHashPath(pathname) {
+    return String(pathname || '').replace(BUNDLER_HASH_RE, '$1*');
+  }
+
+  /** `origin + path` with the bundler hash replaced by `*`, or '' when the URL has no such hash. */
+  function normalizeBundlerHashUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const stripped = normalizeBundlerHashPath(u.pathname);
+      return stripped === u.pathname ? '' : `${u.origin}${stripped}`;
+    } catch {
+      return '';
+    }
+  }
+
+  // One scan over markup: comments, raw-text/RCDATA elements and <template> contents are inert
+  // (an HTML parser never yields scripts from them), so they are consumed whole; group 2/3 are a
+  // real `<script>`'s attributes and body.
+  const ATTRS = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+  const SCRIPT_SCAN_RE = new RegExp(
+    '<!--[\\s\\S]*?(?:-->|$)'
+    + `|<(style|textarea|title|xmp|iframe|noembed|noframes|noscript|template)\\b${ATTRS}>[\\s\\S]*?(?:<\\/\\1\\s*>|$)`
+    + `|<script\\b(${ATTRS})>([\\s\\S]*?)<\\/script\\s*>`,
+    'gi',
+  );
+
+  /**
+   * Inline-script slots of `html` in document order: `{ start, end, code }` for every inline (no
+   * `src`) JavaScript `<script>` with a non-whitespace body. Slot `i` is inline ordinal `i`, the
+   * same numbering the daemon derives from its HTML parser (`getHtmlAssets` in src/html_assets.mjs).
+   */
+  function findInlineScriptSlots(html) {
+    const src = String(html || '');
+    const slots = [];
+    SCRIPT_SCAN_RE.lastIndex = 0;
+    let m;
+    while ((m = SCRIPT_SCAN_RE.exec(src))) {
+      if (m[2] === undefined) continue; // comment or inert element
+      const attrs = parseTagAttrs(m[2]);
+      if (attrs.has('src') || !isJavaScriptScriptType(attrs.get('type')) || !m[3].trim()) continue;
+      const start = m.index + '<script'.length + m[2].length + 1;
+      slots.push({ start, end: start + m[3].length, code: m[3] });
+    }
+    return slots;
+  }
+
   /**
    * Splice edited inline `<script>` bodies into live server HTML. `inlinePatches[i].index` is the
-   * 0-based ordinal among inline (no `src`) JavaScript `<script>` elements with a non-whitespace
-   * body; when `originalBody` is a string the script whose body === originalBody wins (the ordinal is
-   * the fallback). All original tag attributes (nonces, ids) are preserved.
+   * 0-based inline ordinal (see `findInlineScriptSlots`); when `originalBody` is a string the script
+   * whose body === originalBody wins (robust against SSR pages that add/remove inline scripts per
+   * request) and the ordinal is the fallback. Only script bodies change: every tag attribute
+   * (per-request CSP `nonce`, `id`, `type`) and the rest of the live page (SSR payloads, CSRF meta
+   * tags) stay as served. `findInlineScripts(html)` may supply the slots from a real HTML parser.
    */
-  function spliceInlineScripts(html, inlinePatches = []) {
+  function spliceInlineScripts(html, inlinePatches = [], { findInlineScripts = findInlineScriptSlots } = {}) {
     if (!html || !Array.isArray(inlinePatches) || !inlinePatches.length) return html;
     const patches = inlinePatches.filter((p) => Number.isInteger(p?.index) && typeof p.body === 'string');
     if (!patches.length) return html;
     const src = String(html);
-    const slots = [];
-    const re = /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
-    let m;
-    while ((m = re.exec(src))) {
-      if (m[1] === undefined) continue; // HTML comment: inert, never a script slot
-      const attrs = parseTagAttrs(m[1]);
-      if (attrs.has('src') || !isJavaScriptScriptType(attrs.get('type')) || !m[2].trim()) continue;
-      const start = m.index + '<script'.length + m[1].length + 1;
-      slots.push({ start, end: start + m[2].length, code: m[2] });
-    }
+    const slots = findInlineScripts(src);
     const used = new Set();
     const edits = [];
     for (const p of patches) {
@@ -255,6 +299,7 @@
       if (slot < 0 && p.index < slots.length && !used.has(p.index)) slot = p.index;
       if (slot < 0) continue;
       used.add(slot);
+      // `</script` inside the new body would end the element early.
       edits.push({ start: slots[slot].start, end: slots[slot].end, body: p.body.replace(/<\/script/gi, '<\\/script') });
     }
     let out = src;
@@ -262,32 +307,128 @@
     return out;
   }
 
-  // Drop every `integrity="..."` attribute from markup (a tag's attributes or a whole document).
+  // Drop every `integrity=...` attribute from markup (a tag's attributes or a whole document).
   function stripIntegrityAttributes(markup) {
-    return String(markup || '').replace(/\s+\bintegrity\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
+    return String(markup || '').replace(/\s+\bintegrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '');
+  }
+
+  const META_CSP_RE = /<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi;
+  const SRI_TAG_RE = new RegExp(`<(script|link)\\b(${ATTRS})>`, 'gi');
+
+  // Does the `src`/`href` of a tag refer to one of the overridden URLs (directly, by path, or by
+  // bundler-hash stem after an upstream redeploy)?
+  function refMatchesUrls(ref, targets, hashStems) {
+    return targets.some((u) => {
+      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
+      try {
+        const refPath = ref.split('?')[0].split('#')[0];
+        if (new URL(u).pathname === refPath) return true;
+        const stem = normalizeBundlerHashPath(refPath);
+        return stem !== refPath && hashStems.some((t) => t.endsWith(stem));
+      } catch {
+        return false;
+      }
+    });
   }
 
   /**
-   * Prepare live server HTML for overridden assets: remove `<meta http-equiv=CSP>`, splice edited
-   * inline scripts, and strip SRI `integrity` only from `<script>`/`<link>` tags whose src/href is
-   * one of `modifiedUrls` (all other SRI stays intact).
+   * Prepare live server HTML for overridden assets, the one implementation every delivery path
+   * (extensions, CDP, WebDriver BiDi, MITM proxy) uses:
+   *   - remove `<meta http-equiv=Content-Security-Policy>` (unless `stripMetaCsp: false`),
+   *   - splice edited inline scripts (`inlinePatches`, see `spliceInlineScripts`),
+   *   - strip SRI `integrity` only from `<script>`/`<link>` tags whose src/href is one of
+   *     `modifiedUrls` (array or Set); all other SRI stays intact.
    */
-  function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
+  function rewriteHtmlForOverrides(html, modifiedUrls = [], { stripMetaCsp = true, inlinePatches = [], findInlineScripts } = {}) {
     if (!html) return html;
-    let out = String(html).replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
-    if (inlinePatches.length) out = spliceInlineScripts(out, inlinePatches);
-    if (!modifiedUrls.length) return out;
-    return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
-      const m = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
-      if (!m) return full;
-      const ref = m[2];
-      const matched = modifiedUrls.some((u) => {
-        if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
-        try { return new URL(u).pathname === ref.split('?')[0]; } catch { return false; }
-      });
-      if (!matched) return full;
-      return `<${tag}${stripIntegrityAttributes(attrs)}>`;
+    let out = String(html);
+    if (stripMetaCsp) out = out.replace(META_CSP_RE, '');
+    if (Array.isArray(inlinePatches) && inlinePatches.length) {
+      out = spliceInlineScripts(out, inlinePatches, findInlineScripts ? { findInlineScripts } : {});
+    }
+    const targets = [...(modifiedUrls || [])].filter(Boolean).map(String);
+    if (!targets.length) return out;
+    const hashStems = targets.map(normalizeBundlerHashUrl).filter(Boolean);
+    return out.replace(SRI_TAG_RE, (full, tag, attrText) => {
+      const attrs = parseTagAttrs(attrText);
+      const ref = attrs.get('src') || attrs.get('href');
+      if (!ref || !refMatchesUrls(ref, targets, hashStems)) return full;
+      return `<${tag}${stripIntegrityAttributes(attrText)}>`;
     });
+  }
+
+  // Extension-facing name: meta-CSP removal + inline splice + SRI strip for `modifiedUrls`.
+  function stripSriAttributes(html, modifiedUrls = [], inlinePatches = []) {
+    return rewriteHtmlForOverrides(html, modifiedUrls, { inlinePatches });
+  }
+
+  // One char per byte: markup can be edited without knowing (or changing) an ASCII-compatible
+  // document's charset, and unchanged text maps back to the exact original bytes.
+  function bytesToByteString(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 32768) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    return out;
+  }
+
+  function byteStringToBytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i);
+    return out;
+  }
+
+  const SRI_TAG_OPEN_RE = /<(?:script|link)\b/gi;
+  const SRI_TAG_WHOLE_RE = new RegExp(`<(?:script|link)\\b${ATTRS}>`, 'iy');
+  const MAX_SRI_CARRY = 1024 * 1024;
+
+  // Where a chunk can be cut without splitting a `<script>`/`<link>` start tag.
+  function sriSafeCut(str) {
+    let cut = str.length;
+    let last = -1;
+    SRI_TAG_OPEN_RE.lastIndex = 0;
+    for (let m; (m = SRI_TAG_OPEN_RE.exec(str));) last = m.index;
+    if (last >= 0) {
+      SRI_TAG_WHOLE_RE.lastIndex = last;
+      if (!SRI_TAG_WHOLE_RE.test(str)) cut = last;
+    }
+    const tail = str.slice(-7).toLowerCase();
+    const lt = tail.lastIndexOf('<');
+    if (lt >= 0) {
+      const frag = tail.slice(lt);
+      if ('<script'.startsWith(frag) || '<link'.startsWith(frag)) cut = Math.min(cut, str.length - frag.length);
+    }
+    return str.length - cut > MAX_SRI_CARRY ? str.length : cut;
+  }
+
+  /**
+   * Streaming SRI strip for a document whose overridden assets are known locally: `push(bytes)`
+   * returns the bytes that can go out now (a start tag cut by a chunk boundary is held back until
+   * complete), `flush()` the held-back rest; `changed` tells whether any `integrity` was removed.
+   * Byte-preserving, so a document without a matching integrity attribute goes out unmodified.
+   */
+  function createSriStreamStripper(modifiedUrls) {
+    const urls = [...(modifiedUrls || [])];
+    let carry = '';
+    let changed = false;
+    const run = (text) => {
+      if (!text) return new Uint8Array(0);
+      const out = rewriteHtmlForOverrides(text, urls, { stripMetaCsp: false });
+      if (out !== text) changed = true;
+      return byteStringToBytes(out);
+    };
+    return {
+      push(bytes) {
+        const str = carry + bytesToByteString(bytes);
+        const cut = sriSafeCut(str);
+        carry = str.slice(cut);
+        return run(str.slice(0, cut));
+      },
+      flush() {
+        const str = carry;
+        carry = '';
+        return run(str);
+      },
+      get changed() { return changed; },
+    };
   }
 
   // ---- Charset handling: never corrupt non-UTF-8 pages when re-encoding rewritten HTML ----
@@ -377,6 +518,385 @@
     if (!ct || /;\s*charset\s*=/i.test(ct)) return ct;
     if (/^(?:text\/|application\/(?:x-)?(?:java|ecma)script|application\/(?:[\w.+-]+\+)?(?:json|xml)\b)/i.test(ct)) return `${ct}; charset=utf-8`;
     return ct;
+  }
+
+  // ---- Override delivery: one engine for every response-rewriting extension ----
+
+  // Catastrophe line for buffering one original response in an extension (a whole HTML document
+  // has to be held to rewrite it). Not a tuning knob: real pages are orders of magnitude smaller.
+  // A response over it is handed back to the browser unmodified, and that is always reported.
+  const MAX_REWRITE_BUFFER_BYTES = 128 * 1024 * 1024;
+  const CSP_HEADER_RE = /^content-security-policy(?:-report-only)?$/i;
+
+  /** Daemon answer that replaces the whole response body (`hit`/`matched` + string `body`). */
+  function hasFullOverride(ov) {
+    return Boolean(ov && (ov.hit || ov.matched) && typeof ov.body === 'string');
+  }
+
+  /** Daemon answer that rewrites the live HTML (SRI strip and/or inline-script patches). */
+  function hasHtmlPatch(ov) {
+    return Boolean(ov && ((Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length)
+      || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length)));
+  }
+
+  function isDocumentRequestType(type) {
+    return type === 'main_frame' || type === 'sub_frame';
+  }
+
+  /**
+   * Turn a caller's decision for one response into a delivery plan. `decision`:
+   *   - `ov`: the daemon's `/v1/override` answer (full override or HTML patch), or null
+   *   - `transformDocument(html, plan)`: optional (async) extra HTML transform, e.g. injecting a
+   *     runtime; applied to HTML documents after the shared rewrite
+   *   - `headInsert(plan)`: optional; markup to insert right after `<head>` when the transform is
+   *     only that insertion (lets a declared-length UTF-8 document stream instead of buffering);
+   *     return null when it is not available synchronously
+   *   - `localSriUrls`: overridden asset URLs known without a daemon lookup; an HTML document that
+   *     has no override of its own loses `integrity` only on tags referencing them, streamed and
+   *     byte-preserving (a document without such a tag goes out unmodified)
+   *   - `relaxCsp`: override the default (drop CSP headers whenever something is rewritten,
+   *     unless the daemon said `relaxCsp: false`; never for a local SRI strip alone)
+   *   - `reason`: why nothing is rewritten (reported with the pass-through)
+   */
+  function planDelivery(details, responseHeaders, decision = {}, { maxBufferBytes = MAX_REWRITE_BUFFER_BYTES } = {}) {
+    const d = decision || {};
+    const ov = d.ov || null;
+    const headers = responseHeaders || [];
+    const contentType = getHeader(headers, 'content-type');
+    const type = details?.type || '';
+    const htmlResponse = contentType ? isHtmlContentType(contentType) : type === 'main_frame';
+    const full = hasFullOverride(ov);
+    const overrideHtml = full && isDocumentRequestType(type)
+      && (ov.contentType ? isHtmlContentType(ov.contentType) : htmlResponse);
+    const patch = !full && htmlResponse && hasHtmlPatch(ov);
+    const transform = typeof d.transformDocument === 'function' && (full ? overrideHtml : htmlResponse)
+      ? d.transformDocument : null;
+    const contentLength = getHeader(headers, 'content-length');
+    const declaredLength = /^\d+$/.test(contentLength) ? Number(contentLength) : -1;
+    const charset = normalizeCharsetLabel(charsetFromContentType(contentType));
+    const localSri = [...(d.localSriUrls || [])].filter(Boolean);
+    const sri = !full && !patch && htmlResponse && localSri.length && !charset.startsWith('utf-16') ? localSri : null;
+    const plan = {
+      ...d,
+      ov,
+      type,
+      contentType,
+      charset,
+      htmlResponse,
+      full,
+      overrideHtml,
+      patch,
+      transform,
+      sri,
+      sriOnly: Boolean(sri) && !transform,
+      rewrite: full || patch || Boolean(transform) || Boolean(sri),
+      // For identity encoding the wire length is the body length.
+      streamable: declaredLength >= 0 && !getHeader(headers, 'transfer-encoding') && !getHeader(headers, 'content-encoding'),
+      declaredLength,
+      reason: d.reason || '',
+      degraded: false,
+    };
+    if (plan.rewrite && !full && !plan.sriOnly && declaredLength > maxBufferBytes) {
+      // Too large to buffer: a local SRI strip still streams; everything else is handed back.
+      if (sri) Object.assign(plan, { transform: null, sriOnly: true, capped: true });
+      else Object.assign(plan, { rewrite: false, patch: false, transform: null, reason: 'buffer_cap', degraded: true });
+    }
+    if (!plan.rewrite && !plan.reason) plan.reason = hasHtmlPatch(ov) ? 'not_html' : 'no_override';
+    plan.relaxCsp = plan.rewrite && (typeof d.relaxCsp === 'boolean'
+      ? d.relaxCsp
+      : (full || patch ? ov.relaxCsp !== false : Boolean(plan.transform)));
+    return plan;
+  }
+
+  /**
+   * Response headers for a plan whose body is rewritten (null when nothing changes): CSP dropped
+   * when relaxing, Content-Length dropped, and Content-Type made to say what is actually sent
+   * (the override's type, or UTF-8 for re-encoded text).
+   */
+  function deliveryResponseHeaders(plan, responseHeaders) {
+    if (!plan?.rewrite) return null;
+    const original = responseHeaders || [];
+    let headers = original.filter((h) => {
+      const name = String(h?.name || '');
+      if (/^content-length$/i.test(name)) return false;
+      return !(plan.relaxCsp && CSP_HEADER_RE.test(name));
+    });
+    // A local SRI strip changes nothing else: leave headers alone unless Content-Length is set.
+    if (plan.sriOnly) return headers.length === original.length ? null : headers;
+    if (plan.full && plan.ov.contentType) {
+      setHeader(headers, 'Content-Type', overrideContentType(plan.ov.contentType));
+    } else if (plan.charset && plan.charset !== 'utf-8' && !plan.sriOnly && (plan.full || plan.htmlResponse)) {
+      headers = headers.map((h) => (/^content-type$/i.test(String(h?.name || '')) ? { ...h, value: withUtf8Charset(h.value) } : h));
+    }
+    return headers;
+  }
+
+  // A full override's body; HTML documents lose their SRI (`stripSri`, the daemon's default), since
+  // the assets they reference may be overridden too.
+  function overrideBodyText(plan) {
+    const text = plan.ov.body;
+    return plan.overrideHtml && plan.ov.stripSri !== false ? stripIntegrityAttributes(text) : text;
+  }
+
+  /**
+   * Body for a planned response, as text: `{ kind: 'override' | 'rewrite', text, charset }` or
+   * `{ kind: 'passthrough', reason, degraded }` (send the original bytes). Live HTML is decoded with
+   * its real charset, rewritten by `rewriteHtmlForOverrides` and then by the caller's `transformDocument`.
+   */
+  async function renderDeliveryBody(plan, bytes) {
+    if (!plan?.rewrite) return { kind: 'passthrough', reason: plan?.reason || 'no_override', degraded: Boolean(plan?.degraded) };
+    if (plan.full) {
+      let text = overrideBodyText(plan);
+      if (plan.transform) text = await plan.transform(text, plan);
+      return { kind: 'override', text: String(text), charset: 'utf-8' };
+    }
+    // Decode with the page's real charset (BOM > header > <meta>); undeclared non-UTF-8 -> null.
+    const decoded = decodeHtmlBytes(bytes || new Uint8Array(0), plan.contentType);
+    if (!decoded) return { kind: 'passthrough', reason: 'undeclared_charset', degraded: true };
+    let text = decoded.text;
+    if (plan.patch) text = rewriteHtmlForOverrides(text, plan.ov.stripSriUrls || [], { inlinePatches: plan.ov.inlinePatches || [] });
+    else if (plan.sri) text = rewriteHtmlForOverrides(text, plan.sri, { stripMetaCsp: false });
+    if (plan.transform) text = await plan.transform(text, plan);
+    return { kind: 'rewrite', text: String(text), charset: decoded.charset };
+  }
+
+  function concatBytes(chunks, total) {
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  }
+
+  /**
+   * Outcome bookkeeping shared by every delivery path: `report(details, outcome)` counts
+   * `{ kind, reason, bytes, degraded }` into `stats`, and a degraded outcome (an edit that could not
+   * be applied, so the original response went out) is also logged and kept as `lastDegraded`.
+   */
+  function createDeliveryReporter({ onOutcome = null, logger = typeof console !== 'undefined' ? console : null } = {}) {
+    const stats = { override: 0, rewrite: 0, stream: 0, passthrough: 0, degraded: 0, reasons: {}, lastDegraded: null };
+    function report(details, outcome) {
+      stats[outcome.kind] = (stats[outcome.kind] || 0) + 1;
+      if (outcome.kind === 'passthrough') stats.reasons[outcome.reason] = (stats.reasons[outcome.reason] || 0) + 1;
+      if (outcome.degraded) {
+        stats.degraded++;
+        stats.lastDegraded = { url: details?.url || '', type: details?.type || '', reason: outcome.reason, bytes: outcome.bytes || 0, at: Date.now() };
+        try { logger?.warn?.(`[sliverback] edit not applied, original response delivered (${outcome.reason}): ${details?.url || ''}`); } catch {}
+      }
+      try { onOutcome?.(details, outcome); } catch {}
+    }
+    return { stats, report };
+  }
+
+  /**
+   * Response rewriting over `webRequest.filterResponseData` StreamFilters (Firefox; also any
+   * adapter that offers the same filter interface). The browser-specific policy comes in as hooks:
+   *   - `openFilter(requestId)`: returns the StreamFilter
+   *   - `decide(details, responseHeaders)`: async decision for `planDelivery` (headers are null
+   *     when the response started before `onHeadersReceived` ran)
+   *   - `onOutcome(details, outcome)`: every finished response, `{ kind, reason, bytes, degraded }`;
+   *     kind is override | rewrite | stream | passthrough
+   *   - `count(name, amount)`: optional performance counters (bufferedBytes, streamedDocuments)
+   *   - `maxBufferBytes`: catastrophe line (default `MAX_REWRITE_BUFFER_BYTES`)
+   * Wire `attach` to `onBeforeRequest` (blocking) and `headersReceived` to `onHeadersReceived`
+   * (blocking, responseHeaders), and `forget` to request completion; `release` is for adapters
+   * that emulate StreamFilters and cannot deliver a body. Pass-throughs that drop an
+   * edit (buffer cap, undecodable charset, errors) are logged, counted in `stats` and reported.
+   */
+  function createStreamFilterRewriter({
+    openFilter,
+    decide,
+    onOutcome = null,
+    count = null,
+    maxBufferBytes = MAX_REWRITE_BUFFER_BYTES,
+    logger = typeof console !== 'undefined' ? console : null,
+  } = {}) {
+    const pending = new Map();
+    const { stats, report } = createDeliveryReporter({ onOutcome, logger });
+    const tally = (name, amount) => { try { count?.(name, amount); } catch {} };
+
+    function attach(details) {
+      const id = details.requestId;
+      const filter = openFilter(id);
+      const st = { details, filter, chunks: [], bytes: 0, plan: null, planPromise: null, discard: false, passthrough: false, done: false };
+      pending.set(id, st);
+      const finish = () => { if (pending.get(id) === st) pending.delete(id); };
+      const ensurePlan = (responseHeaders) => {
+        st.planPromise ??= Promise.resolve()
+          .then(() => decide(details, responseHeaders))
+          .then((decision) => planDelivery(details, responseHeaders, decision, { maxBufferBytes }))
+          .catch((err) => ({ rewrite: false, reason: 'decision_error', degraded: true, error: String(err?.message || err) }))
+          .then((plan) => {
+            st.plan = plan;
+            if (!plan.rewrite) passThrough(plan.reason, plan.degraded);
+            else if (plan.full) { st.discard = true; st.chunks = []; st.bytes = 0; }
+            return plan;
+          });
+        return st.planPromise;
+      };
+      // Hand the stream back to the browser: buffered bytes first, then the rest untouched (at the
+      // end of the response the caller closes the filter instead).
+      const passThrough = (reason, degraded = false, { atEnd = false } = {}) => {
+        if (st.done || st.passthrough) return;
+        st.passthrough = true;
+        for (const c of st.chunks) filter.write(c);
+        const bytes = st.bytes;
+        st.chunks = [];
+        if (!atEnd && filter.disconnect) {
+          st.done = true;
+          filter.disconnect();
+          finish();
+        }
+        report(details, { kind: 'passthrough', reason, degraded, bytes });
+      };
+      const writeOutput = (out) => {
+        filter.write(out.kind === 'override' ? new TextEncoder().encode(out.text) : encodeRewrittenHtml(out.text, out.charset));
+        report(details, { kind: out.kind, reason: '', bytes: st.bytes });
+      };
+      // A one-byte decoding keeps byte offsets (also for non-ASCII before <head>); only the
+      // inserted markup needs encoding.
+      // Local SRI strip: every chunk goes out as soon as no start tag is cut in half.
+      const sriWrite = (bytes) => { if (bytes.length) filter.write(bytes); };
+      const startSri = (plan, kind) => {
+        st.sri = createSriStreamStripper(plan.sri);
+        st.sriKind = kind;
+        for (const c of st.chunks) sriWrite(st.sri.push(c));
+        st.chunks = [];
+      };
+      const tryStreamInsert = (plan, chunk) => {
+        if (st.bytes || plan.full || plan.patch || !plan.transform || typeof plan.headInsert !== 'function'
+          || !plan.streamable || (plan.charset && plan.charset !== 'utf-8') || (!filter.disconnect && !plan.sri) || chunk.length > maxBufferBytes) return false;
+        const head = /<head\b(?:[^>"']|"[^"]*"|'[^']*')*>/i.exec(new TextDecoder('windows-1252').decode(chunk.subarray(0, 8192)));
+        if (!head) return false;
+        const insert = plan.headInsert(plan);
+        if (typeof insert !== 'string') return false;
+        const offset = head.index + head[0].length;
+        if (!filter.buffersWholeResponse) tally('streamedDocuments', 1);
+        if (plan.sri) {
+          // The rest of the document still needs the SRI strip: keep filtering instead of handing back.
+          startSri(plan, 'stream');
+          sriWrite(st.sri.push(chunk.subarray(0, offset)));
+          sriWrite(st.sri.flush());
+          filter.write(new TextEncoder().encode(insert));
+          sriWrite(st.sri.push(chunk.subarray(offset)));
+          return true;
+        }
+        filter.write(chunk.subarray(0, offset));
+        filter.write(new TextEncoder().encode(insert));
+        if (offset < chunk.length) filter.write(chunk.subarray(offset));
+        st.done = true;
+        filter.disconnect();
+        finish();
+        report(details, { kind: 'stream', reason: '', bytes: chunk.length });
+        return true;
+      };
+
+      filter.onstart = () => {
+        if (!st.planPromise) { void ensurePlan(null); return; }
+        const plan = st.plan;
+        // The whole replacement is known and needs no document transform: send it now and never
+        // read the original body.
+        if (plan?.full && !plan.transform && !st.done) {
+          st.done = true;
+          writeOutput({ kind: 'override', text: overrideBodyText(plan) });
+          try { filter.close(); } catch {}
+          finish();
+        }
+      };
+
+      filter.ondata = (event) => {
+        const chunk = new Uint8Array(event.data);
+        if (st.passthrough) { filter.write(chunk); return; }
+        if (st.done || st.discard) return;
+        if (st.sri) { sriWrite(st.sri.push(chunk)); st.bytes += chunk.length; return; }
+        if (st.plan && tryStreamInsert(st.plan, chunk)) { st.bytes += chunk.length; return; }
+        if (st.plan?.sriOnly) {
+          if (!st.bytes && chunk.length >= 2 && ((chunk[0] === 0xff && chunk[1] === 0xfe) || (chunk[0] === 0xfe && chunk[1] === 0xff))) {
+            passThrough('utf16_document', false);
+            filter.write(chunk);
+            return;
+          }
+          startSri(st.plan, 'rewrite');
+          sriWrite(st.sri.push(chunk));
+          st.bytes += chunk.length;
+          return;
+        }
+        st.chunks.push(chunk);
+        st.bytes += chunk.length;
+        if (st.bytes > maxBufferBytes) { passThrough('buffer_cap', true); return; }
+        tally('bufferedBytes', chunk.length);
+      };
+
+      filter.onstop = async () => {
+        if (st.passthrough) {
+          if (!st.done) { st.done = true; try { filter.close(); } catch {} finish(); }
+          return;
+        }
+        if (st.done) return;
+        let wrote = false;
+        try {
+          const plan = await ensurePlan(null);
+          if (st.passthrough || st.done) return;
+          if (!st.sri && plan.sriOnly) startSri(plan, 'rewrite'); // planned after the body arrived
+          if (st.sri) {
+            sriWrite(st.sri.flush());
+            wrote = true;
+            // Capped: the SRI strip streamed, but the document transform had to be dropped.
+            if (plan.capped) report(details, { kind: 'passthrough', reason: 'buffer_cap', degraded: true, bytes: st.bytes });
+            else if (st.sriKind === 'stream' || st.sri.changed) report(details, { kind: st.sriKind, reason: '', bytes: st.bytes });
+            else report(details, { kind: 'passthrough', reason: 'no_matching_integrity', degraded: false, bytes: st.bytes });
+            return;
+          }
+          const out = await renderDeliveryBody(plan, concatBytes(st.chunks, st.bytes));
+          if (out.kind === 'passthrough') {
+            passThrough(out.reason, out.degraded, { atEnd: true });
+            return;
+          }
+          writeOutput(out);
+          wrote = true;
+        } catch (err) {
+          if (!wrote && !st.passthrough) {
+            passThrough('rewrite_error', true, { atEnd: true });
+            try { logger?.warn?.('[sliverback] rewrite failed:', err); } catch {}
+          }
+        } finally {
+          if (!st.done) {
+            st.done = true;
+            try { filter.close(); } catch {}
+            finish();
+          }
+        }
+      };
+
+      filter.onerror = () => {
+        st.done = true;
+        finish();
+        try { filter.close(); } catch {}
+      };
+      st.ensurePlan = ensurePlan;
+      st.passThrough = passThrough;
+      return st;
+    }
+
+    /** `onHeadersReceived`: decide, and return the header changes for a rewritten response. */
+    function headersReceived(details) {
+      const st = pending.get(details.requestId);
+      if (!st) return {};
+      return st.ensurePlan(details.responseHeaders || []).then((plan) => {
+        const headers = deliveryResponseHeaders(plan, details.responseHeaders);
+        return headers ? { responseHeaders: headers } : {};
+      });
+    }
+
+    return {
+      attach,
+      headersReceived,
+      forget(requestId) { pending.delete(requestId); },
+      // An adapter could not feed the body (too large to even read, transport error): hand the
+      // response back unmodified and report it.
+      release(requestId, reason, { degraded = true } = {}) { pending.get(requestId)?.passThrough(reason, degraded); },
+      pending,
+      stats,
+    };
   }
 
   // ---- Base64 (CDP bodies) ----
@@ -489,9 +1009,14 @@
     isRewritableStatus,
     isJavaScriptScriptType,
     parseTagAttrs,
+    normalizeBundlerHashPath,
+    normalizeBundlerHashUrl,
+    findInlineScriptSlots,
     spliceInlineScripts,
     stripIntegrityAttributes,
+    rewriteHtmlForOverrides,
     stripSriAttributes,
+    createSriStreamStripper,
     charsetFromContentType,
     normalizeCharsetLabel,
     sniffMetaCharset,
@@ -500,6 +1025,14 @@
     encodeRewrittenHtml,
     withUtf8Charset,
     overrideContentType,
+    MAX_REWRITE_BUFFER_BYTES,
+    hasFullOverride,
+    hasHtmlPatch,
+    planDelivery,
+    deliveryResponseHeaders,
+    renderDeliveryBody,
+    createDeliveryReporter,
+    createStreamFilterRewriter,
     encodeBase64Bytes,
     encodeBase64Utf8,
     decodeBase64Bytes,

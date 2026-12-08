@@ -60,67 +60,39 @@ import { extractOriginsFromAssetMap, getHtmlAssets } from './html_assets.mjs';
 import { healMountedSite, resolveSourceMedicConfig } from './sourcemedic_bridge.mjs';
 import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
 import { runHeadlessAgentSession, validateSessionUrl } from './browser_driver.mjs';
+import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
+
+const ExtCore = globalThis.SliverbackExtCore;
 
 const VALID_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SSE_HEARTBEAT_MS = Number(process.env.SLIVERBACK_SSE_HEARTBEAT_MS || 15_000);
 const MAX_HEAL_JOBS = 50;
 
+// HTML rewriting for overrides (bundler-hash URL stems, inline-script splicing, SRI and meta-CSP
+// stripping) has one implementation, shared with the browser extensions and every Node delivery
+// path: extensions/shared/sliverback_ext_core.js (a classic script publishing
+// `globalThis.SliverbackExtCore`). The exports below keep their historical names.
+
 /**
  * Normalize bundler content hashes out of JS/CSS asset URLs so overrides survive upstream
  * redeploys where only the filename hash changed (e.g. `app.3f9a1c2e.js` -> `app.9b8c7d6e.js`).
  */
-export function normalizeBundlerHashUrl(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    const stripped = u.pathname.replace(
-      /([.-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}(?=\.(?:[cm]?js|css)$)/i,
-      '$1*',
-    );
-    if (stripped === u.pathname) return '';
-    return `${u.origin}${stripped}`;
-  } catch {
-    return '';
-  }
+export const normalizeBundlerHashUrl = ExtCore.normalizeBundlerHashUrl;
+
+// The daemon defines inline ordinals with its HTML parser (`inlineSlotToOrdinal`), so it applies
+// them with the same parser; the extensions' scanner (`findInlineScriptSlots`) numbers alike.
+function parsedInlineScriptSlots(html) {
+  return getHtmlAssets(html).scripts.filter((s) => s.src === undefined && s.code && s.code.trim());
 }
 
 /**
- * Surgically splice edited inline `<script>` bodies into a FRESH live server HTML response,
- * preserving every original tag attribute (including per-request CSP `nonce="..."`, `id`, `type`)
- * and leaving live SSR payloads (`__NEXT_DATA__`, CSRF meta tags, live DOM) 100% untouched!
- */
-/**
- * `inlinePatches[i].index` is the 0-based ordinal among inline (no `src`) JavaScript
- * `<script>` elements with a non-whitespace body — the same contract the browser
- * extensions implement. When `originalBody` is given, the live script with exactly that
- * body wins (robust against SSR pages that add/remove inline scripts per request), with
- * the ordinal as fallback.
+ * Splice edited inline `<script>` bodies into a FRESH live server HTML response, preserving every
+ * original tag attribute (per-request CSP `nonce`, `id`, `type`) and leaving live SSR payloads
+ * untouched. `inlinePatches[i].index` is the 0-based ordinal among inline JavaScript scripts with
+ * a non-blank body; a matching `originalBody` wins over the ordinal.
  */
 export function spliceInlineScriptsIntoLiveHtml(liveHtml, inlinePatches = []) {
-  if (!liveHtml || !Array.isArray(inlinePatches) || !inlinePatches.length) return liveHtml;
-  const patches = inlinePatches.filter((p) => Number.isInteger(p?.index) && typeof p.body === 'string');
-  if (!patches.length) return liveHtml;
-  const html = String(liveHtml);
-  const slots = [];
-  for (const script of getHtmlAssets(html).scripts) {
-    if (script.src !== undefined || !script.code || !script.code.trim()) continue;
-    slots.push(script);
-  }
-  const used = new Set();
-  const edits = [];
-  for (const p of patches) {
-    let slot = -1;
-    if (typeof p.originalBody === 'string') {
-      slot = slots.findIndex((sc, i) => !used.has(i) && sc.code === p.originalBody);
-    }
-    if (slot < 0 && p.index < slots.length && !used.has(p.index)) slot = p.index;
-    if (slot < 0) continue;
-    used.add(slot);
-    // Escape `</script` inside replacement body so HTML parsing never terminates early
-    edits.push({ start: slots[slot].start, end: slots[slot].end, body: p.body.replace(/<\/script/gi, '<\\/script') });
-  }
-  let out = html;
-  for (const e of edits.sort((a, b) => b.start - a.start)) out = out.slice(0, e.start) + e.body + out.slice(e.end);
-  return out;
+  return ExtCore.spliceInlineScripts(liveHtml, inlinePatches, { findInlineScripts: parsedInlineScriptSlots });
 }
 
 /**
@@ -139,38 +111,9 @@ export function inlineSlotToOrdinal(baseHtml, slotIndex) {
   return { ordinal, originalBody: target.code };
 }
 
+/** Meta-CSP removal, inline-script splice and SRI strip for `modifiedUrls` (see `rewriteHtmlForOverrides` in the core). */
 export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true, inlinePatches = [] } = {}) {
-  if (!html) return html;
-  let out = String(html);
-  if (stripMetaCsp) {
-    out = out.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi, '');
-  }
-  if (Array.isArray(inlinePatches) && inlinePatches.length) {
-    out = spliceInlineScriptsIntoLiveHtml(out, inlinePatches);
-  }
-  if (!modifiedUrls || !modifiedUrls.size) return out;
-  const targets = [...modifiedUrls].filter(Boolean);
-  const targetNormalized = targets.map((u) => normalizeBundlerHashUrl(u)).filter(Boolean);
-  return out.replace(/<(script|link)\b([^>]*)>/gi, (full, tag, attrs) => {
-    const urlMatch = attrs.match(/\b(?:src|href)\s*=\s*(["'])([^"']+)\1/i);
-    if (!urlMatch) return full;
-    const ref = urlMatch[2];
-    const matched = targets.some((u) => {
-      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
-      try {
-        const up = new URL(u).pathname;
-        const rp = ref.split('?')[0];
-        if (up === rp) return true;
-        const rn = rp.replace(/([.-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{6,}(?=\.(?:[cm]?js|css)$)/i, '$1*');
-        return targetNormalized.some((tn) => tn.endsWith(rn));
-      } catch {
-        return false;
-      }
-    });
-    if (!matched) return full;
-    const cleaned = attrs.replace(/\s+\bintegrity\s*=\s*(["'])[^"']*\1/gi, '');
-    return `<${tag}${cleaned}>`;
-  });
+  return ExtCore.rewriteHtmlForOverrides(html, modifiedUrls, { stripMetaCsp, inlinePatches, findInlineScripts: parsedInlineScriptSlots });
 }
 
 export const rewriteHtmlForOverrides = rewriteHtmlSriForUrls;
@@ -238,8 +181,6 @@ export function guessContentType(filePath, url = '') {
 const ALLOW_HEADERS = 'Content-Type, Authorization, X-Sliverback-Token, X-Request-Id, X-Sliverback-Trace, X-Sliverback-Profile, X-Sliverback-Container, X-Vitamin-Profile, X-Vitamin-Container, If-Match, Idempotency-Key';
 const EXPOSE_HEADERS = 'X-Request-Id, X-Sliverback-Preview';
 const ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
-const MAX_PREVIEW_FILES = 100;
-const MAX_PREVIEW_FILE_BYTES = 5 * 1024 * 1024;
 const KB = 1024;
 // Files new in a working tree are only previewed when they look like web assets.
 const PREVIEW_NEW_FILE_RE = /\.(?:m?js|cjs|css|html?|json|svg|wasm|txt|xml)$/i;
@@ -293,10 +234,11 @@ function injectWasmShim(html, shim) {
 /**
  * Create the daemon. Options (all optional):
  *   port, host, storeDir, token, requireToken=true, strictCors=true, allowAnyOrigin=false,
- *   sourcemedicUrl, sourcemedicApiKey, sourcemedicHeaders ({} or () => ({})), sourcemedicTimeoutMs,
- *   sourcemedicFetch ((url, init) => Promise<Response>: a custom transport for heal requests, e.g.
- *   a queue/jobs adapter; enables heal even without sourcemedicUrl),
- *   maxBodyBytes (default 16 MiB), instanceId (written to daemon.json as `instance`),
+ *   sourcemedicUrl, sourcemedicApiKey, sourcemedicHeaders ({} or () => ({})), sourcemedicTimeoutMs.
+ *   Heal sends page data only where the embedder configured: when sourcemedicUrl/sourcemedicApiKey
+ *   are passed (even empty) the SOURCEMEDIC_* environment is not consulted, and requests can never
+ *   pick the endpoint or key. Change it at runtime with daemon.setSourceMedicConfig().
+ *   maxBodyBytes (default 256 MiB), instanceId (written to daemon.json as `instance`),
  *   captureDefaults ({ useChrome, exploreLazy }), overridePageScope ('prefer' | 'strict'),
  *   publicationAckTimeoutMs (default 1500), pageDataPolicy(ctx, { siteKey, url, purpose }),
  *   plugins ([...], see ./daemon_plugins.mjs), extraRoutes / onStart / onStop (legacy sugar).
@@ -309,11 +251,10 @@ export function createSliverbackDaemon({
   requireToken = true,
   strictCors = true,
   allowAnyOrigin = false,
-  sourcemedicUrl = '',
-  sourcemedicApiKey = '',
+  sourcemedicUrl = undefined,
+  sourcemedicApiKey = undefined,
   sourcemedicHeaders = null,
   sourcemedicTimeoutMs = undefined,
-  sourcemedicFetch = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   instanceId = process.env.SLIVERBACK_INSTANCE_ID || '',
   captureDefaults = {},
@@ -362,8 +303,11 @@ export function createSliverbackDaemon({
   // Only report a token file when this daemon's token actually lives there.
   const exposedTokenPath = tokenFileBacked ? tokenPath : null;
 
-  let activeSourceMedicUrl = String(sourcemedicUrl || resolveSourceMedicConfig().baseUrl || '').trim().replace(/\/+$/, '');
-  let activeSourceMedicApiKey = String(sourcemedicApiKey || resolveSourceMedicConfig().apiKey || '').trim();
+  // The environment is the configuration only for daemons whose embedder passed none (the CLI).
+  const smExplicit = sourcemedicUrl !== undefined || sourcemedicApiKey !== undefined;
+  const smEnv = smExplicit ? { baseUrl: '', apiKey: '' } : resolveSourceMedicConfig();
+  let activeSourceMedicUrl = String((smExplicit ? sourcemedicUrl : smEnv.baseUrl) || '').trim().replace(/\/+$/, '');
+  let activeSourceMedicApiKey = String((smExplicit ? sourcemedicApiKey : smEnv.apiKey) || '').trim();
   let activeSourceMedicHeaders = sourcemedicHeaders;
 
   const sseClients = new Set();
@@ -985,27 +929,23 @@ export function createSliverbackDaemon({
     return { allowed: true, reason: '' };
   }
 
-  function sourcemedicOptions(body = {}) {
-    const baseUrl = String(body.sourcemedicUrl || activeSourceMedicUrl || '').trim();
-    const apiKey = String(body.sourcemedicApiKey || activeSourceMedicApiKey || '').trim();
+  // Heal endpoint, key and headers come only from the embedder's configuration, never from the
+  // request: a request must not be able to send page data somewhere else.
+  function sourcemedicOptions() {
+    const baseUrl = activeSourceMedicUrl;
+    const apiKey = activeSourceMedicApiKey;
     const extra = typeof activeSourceMedicHeaders === 'function' ? activeSourceMedicHeaders() : activeSourceMedicHeaders;
-    const headers = extra && typeof extra === 'object' ? extra : null;
-    // Extra headers ride on a fetch wrapper (only when an endpoint is configured, so the
-    // "not configured" answer stays intact).
-    const transport = typeof sourcemedicFetch === 'function' ? sourcemedicFetch : null;
-    const send = transport || fetch;
-    const hasHeaders = Boolean(headers && Object.keys(headers).length);
-    // Extra headers and custom transports ride on a fetch wrapper. With neither an endpoint nor a
-    // transport the "not configured" answer stays intact.
-    const wrapped = (baseUrl || transport) && (hasHeaders || transport)
-      ? (url, init = {}) => send(url, { ...init, headers: { ...(hasHeaders ? headers : {}), ...(init.headers || {}) } })
+    const headers = extra && typeof extra === 'object' && Object.keys(extra).length ? extra : null;
+    // Extra headers ride on a fetch wrapper (only with an endpoint, so "not configured" stays intact).
+    const fetchWithHeaders = baseUrl && headers
+      ? (url, init = {}) => fetch(url, { ...init, headers: { ...headers, ...(init.headers || {}) } })
       : undefined;
-    const timeoutMs = Number(body.sourcemedicTimeoutMs || sourcemedicTimeoutMs) > 0 ? Number(body.sourcemedicTimeoutMs || sourcemedicTimeoutMs) : undefined;
     return {
-      baseUrl: baseUrl || (transport ? 'http://sourcemedic.transport.invalid' : ''),
+      baseUrl,
       apiKey,
-      ...(timeoutMs ? { timeoutMs } : {}),
-      ...(wrapped ? { fetch: wrapped } : {}),
+      useEnv: false,
+      ...(Number(sourcemedicTimeoutMs) > 0 ? { timeoutMs: Number(sourcemedicTimeoutMs) } : {}),
+      ...(fetchWithHeaders ? { fetch: fetchWithHeaders } : {}),
     };
   }
 
@@ -1409,13 +1349,13 @@ export function createSliverbackDaemon({
     }
     const warnings = [];
     for (const w of snap.liveMeta?.capture_warnings || []) {
-      warnings.push(`could not capture ${w.url}: ${w.reason}`);
+      warnings.push(w.kind === 'not_normalized' ? `${w.path}: ${w.reason}` : `could not capture ${w.url}: ${w.reason}`);
     }
     driftBySite.delete(parsed.siteKey);
     const cloneUrl = `sliverback://${parsed.targetUrl.replace('://', '/')}`;
     let healResult = null;
     if (body.heal) {
-      const sm = sourcemedicOptions(body);
+      const sm = sourcemedicOptions();
       const policy = await checkPageDataPolicy(ctx, { siteKey: parsed.siteKey, url: parsed.targetUrl, purpose: 'heal' });
       if (!policy.allowed) {
         warnings.push(`--heal skipped: page data may not leave this machine (${policy.reason}).`);
@@ -1465,7 +1405,7 @@ export function createSliverbackDaemon({
     let screenshotBase64;
     if (q.get('include') === 'files' && hasShot) {
       try {
-        if (fs.statSync(screenshotPath).size <= 8 * 1024 * 1024) screenshotBase64 = fs.readFileSync(screenshotPath).toString('base64');
+        screenshotBase64 = fs.readFileSync(screenshotPath).toString('base64');
       } catch {}
     }
     return ctx.json(200, {
@@ -1547,7 +1487,7 @@ export function createSliverbackDaemon({
     const screenshotDataUrl = typeof rawShot === 'string' && rawShot.startsWith('data:image/') ? rawShot : '';
     const healArgs = {
       storeDir: ownerDir,
-      ...sourcemedicOptions(body),
+      ...sourcemedicOptions(),
       mode: body.mode || 'auto',
       clusterMode: String(body.clusterMode || body.cluster_mode || ''),
       screenshotDataUrl,
@@ -1927,18 +1867,14 @@ export function createSliverbackDaemon({
     if (!body.files || typeof body.files !== 'object' || Array.isArray(body.files)) {
       throw makeHttpError(400, 'invalid_files_map', '`files` must be an object of { relativePath: content }.');
     }
+    // A preview takes the whole working tree, any number and size of files: the request body limit is
+    // the only bound.
     const incoming = Object.entries(body.files);
-    if (incoming.length > MAX_PREVIEW_FILES) {
-      throw makeHttpError(400, 'too_many_preview_files', `At most ${MAX_PREVIEW_FILES} files per preview.`, { maxFiles: MAX_PREVIEW_FILES });
-    }
     const cleaned = [];
     for (const [rawRel, content] of incoming) {
       const rel = validatePreviewRelPath(rawRel);
       if (!rel) throw makeHttpError(400, 'invalid_preview_path', `Invalid preview path: ${String(rawRel).slice(0, 200)}`, { path: String(rawRel) });
       if (typeof content !== 'string') throw makeHttpError(400, 'invalid_preview_file_content', `${rel} must be a string.`, { path: rel });
-      if (Buffer.byteLength(content, 'utf8') > MAX_PREVIEW_FILE_BYTES) {
-        throw makeHttpError(413, 'preview_file_too_large', `${rel} exceeds ${MAX_PREVIEW_FILE_BYTES} bytes.`, { path: rel, maxBytes: MAX_PREVIEW_FILE_BYTES });
-      }
       cleaned.push([rel, content]);
     }
 
@@ -1981,9 +1917,6 @@ export function createSliverbackDaemon({
       }
     }
     const fileCount = Object.keys(overrides).length + Object.keys(extraFiles).length;
-    if (fileCount > MAX_PREVIEW_FILES) {
-      throw makeHttpError(400, 'too_many_preview_files', `At most ${MAX_PREVIEW_FILES} files per preview.`, { maxFiles: MAX_PREVIEW_FILES });
-    }
     const updatedAt = new Date().toISOString();
     ephemeralPreviews.set(key, { overrides, extraFiles, updatedAt });
     invalidateOverrides(ownerDir);
@@ -2436,5 +2369,17 @@ if (isDirectRun()) {
   });
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => daemon.stop().then(() => process.exit(0)));
+  }
+  // SLIVERBACK_EXIT_WITH_PID=<pid>: stop when that process is gone (test runners, supervisors and
+  // native hosts that start a detached daemon and may be killed before they can stop it).
+  const ownerPid = Number(process.env.SLIVERBACK_EXIT_WITH_PID || 0);
+  if (Number.isInteger(ownerPid) && ownerPid > 0) {
+    setInterval(() => {
+      try {
+        process.kill(ownerPid, 0);
+      } catch (err) {
+        if (err?.code === 'ESRCH') daemon.stop().finally(() => process.exit(0));
+      }
+    }, 2000).unref();
   }
 }

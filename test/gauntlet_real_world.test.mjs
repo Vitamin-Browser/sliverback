@@ -11,15 +11,14 @@ import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
 import { exportSliverbackPatch, importSliverbackPatchFromUrl } from '../src/patch_share.mjs';
+import { createTempDirTracker } from './teardown_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
 const BIN_DIR = path.join(PKG_ROOT, 'bin');
 
-function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+const makeTempDir = createTempDirTracker();
 
 function startHttpServer(handler) {
   return new Promise((resolve) => {

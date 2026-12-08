@@ -61,17 +61,19 @@ import {
   loadSnapshotFiles,
 } from './sliverback_store.mjs';
 
-export function resolveSourceMedicConfig(overrides = {}) {
+/** `useEnv: false` resolves only the given overrides (embedders that pin where page data may go). */
+export function resolveSourceMedicConfig(overrides = {}, { useEnv = true } = {}) {
+  const env = useEnv ? process.env : {};
   const baseUrl = String(
     overrides.baseUrl ||
-    process.env.SOURCEMEDIC_URL ||
-    process.env.SLIVERBACK_SOURCEMEDIC_URL ||
+    env.SOURCEMEDIC_URL ||
+    env.SLIVERBACK_SOURCEMEDIC_URL ||
     ''
   ).trim().replace(/\/+$/, '');
   const apiKey = String(
     overrides.apiKey ||
-    process.env.SOURCEMEDIC_API_KEY ||
-    process.env.SLIVERBACK_SOURCEMEDIC_API_KEY ||
+    env.SOURCEMEDIC_API_KEY ||
+    env.SLIVERBACK_SOURCEMEDIC_API_KEY ||
     ''
   ).trim();
   const timeoutMs = Number(
@@ -117,6 +119,7 @@ export async function healMountedSite(siteKey, {
   baseUrl,
   apiKey,
   timeoutMs,
+  useEnv = true,
   mode = 'auto',
   clusterMode = '',
   screenshotDataUrl = '',
@@ -126,8 +129,8 @@ export async function healMountedSite(siteKey, {
   fetch: customFetch,
   onProgress,
 } = {}) {
-  const cfg = resolveSourceMedicConfig({ baseUrl, apiKey, timeoutMs });
-  if (!cfg.baseUrl && !customFetch) {
+  const cfg = resolveSourceMedicConfig({ baseUrl, apiKey, timeoutMs }, { useEnv });
+  if (!cfg.baseUrl) {
     return {
       ok: false,
       status: 503,
@@ -258,6 +261,13 @@ export async function healMountedSite(siteKey, {
     };
   }
 
+  // SourceMedic maps a page in one whole-page request; when it had to map the files one request each
+  // (too large for the service, or a service without whole-page support), say so and why.
+  const wholePage = {
+    wholePage: results?.wholePage !== false,
+    ...(results?.fallbackReason ? { fallbackReason: results.fallbackReason, fallbackDetail: results.fallbackDetail } : {}),
+  };
+
   if (!Object.keys(updatedJsFiles).length) {
     return {
       ok: false,
@@ -267,6 +277,7 @@ export async function healMountedSite(siteKey, {
       rev: prevRev,
       healedFiles: [],
       errors: fileErrors,
+      ...wholePage,
     };
   }
 
@@ -292,6 +303,7 @@ export async function healMountedSite(siteKey, {
     prevRev,
     healedFiles: revRes.writtenFiles,
     mappedCount: results.filter((r) => r?.ok).length,
+    ...wholePage,
     ...(fileErrors.length ? { warnings: fileErrors } : {}),
   };
 }

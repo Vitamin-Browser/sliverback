@@ -10,6 +10,7 @@
  */
 
 import { rewriteHtmlForOverrides } from './sliverback_daemon.mjs';
+import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import { BidiConnection } from './browser_protocol.mjs';
 import {
   buildCornerPillScript,
@@ -23,7 +24,11 @@ import {
   withUtf8Charset,
 } from './cdp_interceptor.mjs';
 
-const MAX_REWRITE_HTML_BYTES = 10 * 1024 * 1024;
+// A page is rewritten as one string in memory; past the daemon's memory guard the browser loads it
+// itself, without the overrides' rewrites, and that is reported as a warning.
+const MAX_REWRITE_HTML_BYTES = DEFAULT_MAX_BODY_BYTES;
+const warnRewriteSkipped = (url, bytes) => console.warn(
+  `[sliverback-firefox] ${url}: page of ${bytes} bytes is over ${MAX_REWRITE_HTML_BYTES} bytes; served without its overrides' rewrites (SRI/CSP/inline patches)`);
 // Never forwarded to our own upstream fetch (connection-level, or must be recomputed by the HTTP client).
 const NO_FORWARD_REQUEST_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding',
@@ -398,6 +403,7 @@ export async function attachSliverbackFirefoxBidi({
         const declaredLen = Number(up.headers.get('content-length') || 0);
         if (!/^(?:text\/html|application\/xhtml\+xml)\b/i.test(ct) || declaredLen > MAX_REWRITE_HTML_BYTES) {
           // Not rewritable (non-HTML document, or too big to buffer): drop our copy and let the browser fetch it.
+          if (declaredLen > MAX_REWRITE_HTML_BYTES && /html/i.test(ct)) warnRewriteSkipped(up.url || '', declaredLen);
           await up.body?.cancel().catch(() => {});
           await cont();
           return;
@@ -405,7 +411,8 @@ export async function attachSliverbackFirefoxBidi({
         const rawBuf = Buffer.from(await up.arrayBuffer());
         const decoded = decodeHtmlBody(rawBuf, ct);
         if (!decoded.ok || rawBuf.length > MAX_REWRITE_HTML_BYTES) {
-          // Unknown charset: relay the exact bytes instead of corrupting the page.
+          // Unknown charset (or too big to rewrite): relay the exact bytes instead of corrupting the page.
+          if (rawBuf.length > MAX_REWRITE_HTML_BYTES) warnRewriteSkipped(up.url || '', rawBuf.length);
           await bidi.send('network.provideResponse', {
             request: requestId,
             statusCode: up.status,

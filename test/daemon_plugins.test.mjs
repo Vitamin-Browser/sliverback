@@ -9,6 +9,9 @@ import { loadSiteHistory, loadSnapshotFiles, materializeAndPublishPush, resolveO
 import { recordChange } from '../src/change_history.mjs';
 import { loadSourceMedic } from '../src/sourcemedic_bridge.mjs';
 
+// Detached daemons started by this file's CLI runs stop when the test process dies (even if killed).
+process.env.SLIVERBACK_EXIT_WITH_PID = String(process.pid);
+
 // Heal needs a SourceMedic client with extractSources/mapAssets. CI's registry copy can lag main;
 // the `integration (sourcemedic main)` job sets SLIVERBACK_REQUIRE_SOURCEMEDIC=1 so these never skip there.
 const sourceMedicMissing = await loadSourceMedic().then(() => null, (e) => e.message);
@@ -628,41 +631,99 @@ test('token file is created exclusively (concurrent daemons agree) and explicit 
   }
 });
 
-test('heal can run over a custom sourcemedicFetch transport with extra headers and a per-daemon timeout', { skip: healSkip }, async () => {
-  const { captureSiteSnapshot } = await import('../src/sliverback_store.mjs');
-  const http = await import('node:http');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-heal-transport-'));
+test('heal goes only where the embedder configured: request bodies and the environment cannot redirect page data', { skip: healSkip }, async (t) => {
+  const site = await startSite(t);
+  const hits = { pinned: [], attacker: [] };
+  const fake = async (name) => {
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        hits[name].push({ url: req.url, auth: req.headers.authorization || '', route: req.headers['x-route'] || '' });
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'busy' }));
+      });
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => { server.closeAllConnections?.(); server.close(); });
+    return `http://127.0.0.1:${server.address().port}`;
+  };
+  const pinnedUrl = await fake('pinned');
+  const attackerUrl = await fake('attacker');
+
+  const saved = { url: process.env.SOURCEMEDIC_URL, key: process.env.SOURCEMEDIC_API_KEY };
+  process.env.SOURCEMEDIC_URL = attackerUrl;
+  process.env.SOURCEMEDIC_API_KEY = 'env-key';
+  t.after(() => {
+    if (saved.url === undefined) delete process.env.SOURCEMEDIC_URL; else process.env.SOURCEMEDIC_URL = saved.url;
+    if (saved.key === undefined) delete process.env.SOURCEMEDIC_API_KEY; else process.env.SOURCEMEDIC_API_KEY = saved.key;
+  });
+
+  // Explicit (keyless) config: neither the env URL nor the env key is used.
+  const d = await startDaemon(t, { sourcemedicUrl: pinnedUrl, sourcemedicApiKey: '', sourcemedicHeaders: () => ({ 'X-Route': 'model-server' }), sourcemedicTimeoutMs: 4321 });
+  const cap = await capture(d, `${site}/a`);
+  await d.call('/v1/heal-site', { method: 'POST', body: { siteKey: cap.siteKey, sourcemedicUrl: attackerUrl, sourcemedicApiKey: 'body-key' } });
+  assert.equal(hits.attacker.length, 0, 'neither the request body nor SOURCEMEDIC_URL redirected page data');
+  assert.ok(hits.pinned.length >= 1, 'heal went to the configured endpoint');
+  assert.ok(hits.pinned.every((h) => h.auth === '' && h.route === 'model-server'), JSON.stringify(hits.pinned));
+
+  // No SourceMedic config at all (the CLI daemon): the environment is the configuration.
+  const cli = await startDaemon(t);
+  const cap2 = await capture(cli, `${site}/b`);
+  await cli.call('/v1/heal-site', { method: 'POST', body: { siteKey: cap2.siteKey } });
+  assert.ok(hits.attacker.length >= 1 && hits.attacker.every((h) => h.auth === 'Bearer env-key'), 'an unconfigured daemon uses SOURCEMEDIC_URL/API_KEY');
+});
+
+test('heal maps the whole page in ONE SourceMedic request (all scripts + page), not one request per file', { skip: healSkip }, async (t) => {
+  const scripts = ['/app.js', '/vendor.js', '/chunk-3.js'];
   const site = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': req.url === '/' ? 'text/html' : 'application/javascript' });
-    res.end(req.url === '/' ? '<script src="/a.js"></script><script src="/b.js"></script>' : 'function a(b){return b+1}');
+    const p = req.url.split('?')[0];
+    if (p === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>multi</title></head><body>${scripts.map((s) => `<script src="${s}"></script>`).join('')}</body></html>`);
+    } else if (scripts.includes(p)) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end(`function ${p.replace(/\W/g, '_')}(n){return n+1}`);
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
   });
   await new Promise((r) => site.listen(0, '127.0.0.1', r));
-  const calls = [];
-  const daemon = createSliverbackDaemon({
-    port: 0,
-    storeDir: dir,
-    sourcemedicHeaders: { 'X-Route': 'cloud-jobs' },
-    sourcemedicTimeoutMs: 4321,
-    sourcemedicFetch: async (url, init) => {
-      calls.push({ path: new URL(url).pathname, route: new Headers(init.headers).get('x-route') });
-      return new Response(JSON.stringify({ error: 'busy' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
-    },
-  });
-  const info = await daemon.start();
-  try {
-    const cap = await captureSiteSnapshot(`http://127.0.0.1:${site.address().port}/`, { storeDir: dir, useChrome: false });
-    const res = await fetch(`http://127.0.0.1:${info.port}/v1/heal-site`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Sliverback-Token': info.token },
-      body: JSON.stringify({ siteKey: cap.siteKey }),
+  t.after(() => { site.closeAllConnections?.(); site.close(); });
+
+  const requests = [];
+  const fakeSm = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      requests.push({ url: req.url, body });
+      const assets = Array.isArray(body.assets) ? body.assets : [];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        results: assets.map((a) => ({
+          ok: true,
+          origin: 'recovered',
+          source_map: { version: 3, file: a.filename, sources: [a.filename], sourcesContent: [`// readable ${a.filename}\n`], names: [], mappings: '' },
+        })),
+      }));
     });
-    const body = await res.json();
-    assert.notEqual(body.error, 'sourcemedic_not_configured', 'a transport alone enables heal');
-    assert.ok(calls.length >= 1, 'heal requests went through the transport');
-    assert.ok(calls.every((c) => c.path === '/v1/map' && c.route === 'cloud-jobs'), JSON.stringify(calls));
-  } finally {
-    await daemon.stop();
-    site.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((r) => fakeSm.listen(0, '127.0.0.1', r));
+  t.after(() => { fakeSm.closeAllConnections?.(); fakeSm.close(); });
+
+  const d = await startDaemon(t, { sourcemedicUrl: `http://127.0.0.1:${fakeSm.address().port}` });
+  const cap = await capture(d, `http://127.0.0.1:${site.address().port}/`);
+  const healed = await d.call('/v1/heal-site', { method: 'POST', body: { siteKey: cap.siteKey } });
+
+  assert.equal(healed.json.ok, true, JSON.stringify(healed.json));
+  assert.equal(requests.length, 1, `one whole-page request, got ${requests.map((r) => r.url).join(', ')}`);
+  assert.equal(requests[0].url, '/v1/map');
+  assert.equal(requests[0].body.assets.length, scripts.length, 'every script of the page rides in the same request');
+  assert.ok(requests[0].body.page?.html?.includes('<script src="/app.js">'), 'the page itself is sent for whole-page context');
+  assert.equal(requests[0].body.code, undefined, 'not the single-file form');
+  for (const f of ['src/app.js', 'src/vendor.js', 'src/chunk-3.js']) {
+    assert.ok(healed.json.healedFiles.includes(f), `${f} healed (got ${healed.json.healedFiles})`);
   }
 });

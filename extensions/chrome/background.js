@@ -13,17 +13,17 @@
 // file by extensions/build.mjs).
 importScripts('sliverback_ext_core.js');
 const {
-  DEFAULT_DAEMON, STATUS_PATH, HTML_TYPE_RE, RELOAD_EVENTS, REFRESH_EVENTS,
+  DEFAULT_DAEMON, STATUS_PATH, RELOAD_EVENTS, REFRESH_EVENTS,
   normalizeDaemonBase, buildScopedWhitelistPacScript, buildAuthHeaders, daemonRequest, healthFromError, readStatusResponse,
   tokenStateOf: coreTokenStateOf, readDaemonJson, originOf, enabledOriginsOf, originsForSiteKey, snapshotSites,
-  getHeader, setHeader, isRewritableStatus, stripSriAttributes, decodeHtmlBytes, rewriteMetaCharset,
-  withUtf8Charset, overrideContentType, encodeBase64Utf8, decodeBase64Bytes, decodeBase64Utf8, hotSwapCssLinks, computeActionBadge,
+  setHeader, isRewritableStatus, rewriteMetaCharset, withUtf8Charset, overrideContentType, MAX_REWRITE_BUFFER_BYTES,
+  planDelivery, renderDeliveryBody, createDeliveryReporter, encodeBase64Utf8, decodeBase64Bytes, decodeBase64Utf8,
+  hotSwapCssLinks, computeActionBadge,
 } = SliverbackExtCore;
 
 const DEFAULT_PROXY_PORT = 18777;
 const NATIVE_HOST = 'dev.sliverback.host';
 const LOOKUP_TIMEOUT_MS = 3000;
-const MAX_FILTER_BYTES = 10 * 1024 * 1024;
 const STRIP_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding']);
 const CSP_HEADERS = new Set(['content-security-policy', 'content-security-policy-report-only']);
 const KEEPALIVE_ALARM = 'sliverback-keepalive';
@@ -490,25 +490,32 @@ chrome.debugger.onDetach.addListener(({ tabId }) => {
 
 const OVERRIDE_DROP_HEADERS = new Set([...STRIP_HEADERS, ...CSP_HEADERS, 'location', 'content-range', 'accept-ranges']);
 
+// Rewrite outcomes (shared bookkeeping); `degraded` counts edits that could not be applied.
+const delivery = createDeliveryReporter();
+
 async function handlePausedFetch(source, event) {
-  const { requestId, request, responseStatusCode, responseErrorReason, responseHeaders = [] } = event;
+  const { requestId, request, resourceType, responseStatusCode, responseErrorReason, responseHeaders = [] } = event;
   const reqUrl = request?.url || '';
   const send = (m, p = {}) => chrome.debugger.sendCommand(source, m, p);
   const atResponseStage = responseStatusCode !== undefined || Boolean(responseErrorReason);
   const continueResp = () => (atResponseStage
     ? send('Fetch.continueResponse', { requestId })
     : send('Fetch.continueRequest', { requestId })).catch(() => {});
+  const details = { url: reqUrl, type: resourceType === 'Document' ? 'main_frame' : String(resourceType || '').toLowerCase() };
+  let plan = null;
 
   try {
     await configReady; // token/base URL must be loaded after a service-worker cold start
     if (killSwitch) { await continueResp(); return; }
     const resp = await daemonFetch(`/v1/override?url=${encodeURIComponent(reqUrl)}`, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
     if (!resp.ok) { await continueResp(); return; }
-    const ov = await resp.json();
+    // Which body to send is decided by the shared delivery planner (same as the Firefox filter).
+    plan = planDelivery(details, responseHeaders, { ov: await resp.json() });
 
-    if (ov?.hit && typeof ov.body === 'string') {
+    if (plan.full) {
+      const out = await renderDeliveryBody(plan);
       const headers = responseHeaders.filter((h) => !OVERRIDE_DROP_HEADERS.has(String(h?.name || '').toLowerCase()));
-      if (ov.contentType) setHeader(headers, 'Content-Type', overrideContentType(ov.contentType));
+      if (plan.ov.contentType) setHeader(headers, 'Content-Type', overrideContentType(plan.ov.contentType));
       setHeader(headers, 'Cache-Control', 'no-store');
       headers.push({ name: 'X-Sliverback-Override', value: '1' });
       await send('Fetch.fulfillRequest', {
@@ -516,29 +523,30 @@ async function handlePausedFetch(source, event) {
         // An upstream 304/404 for a URL we override must not leak into the override response.
         responseCode: 200,
         responseHeaders: headers,
-        body: encodeBase64Utf8(ov.body),
+        body: encodeBase64Utf8(out.text),
       });
+      delivery.report(details, { kind: 'override' });
       return;
     }
 
-    const ct = getHeader(responseHeaders, 'content-type');
-    const hasHtmlPatch = (Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length);
-    if (hasHtmlPatch && HTML_TYPE_RE.test(ct) && isRewritableStatus(responseStatusCode)) {
+    if (plan.patch && isRewritableStatus(responseStatusCode)) {
       const bodyRes = await send('Fetch.getResponseBody', { requestId });
       const bytes = bodyRes.base64Encoded
         ? decodeBase64Bytes(bodyRes.body || '')
         : new TextEncoder().encode(String(bodyRes.body || ''));
-      const decoded = bytes.length <= MAX_FILTER_BYTES ? decodeHtmlBytes(bytes, ct) : null;
-      if (decoded) {
-        let cleaned = stripSriAttributes(decoded.text, ov.stripSriUrls || [], ov.inlinePatches || []);
+      const out = bytes.length > MAX_REWRITE_BUFFER_BYTES
+        ? { kind: 'passthrough', reason: 'buffer_cap', degraded: true }
+        : await renderDeliveryBody(plan, bytes);
+      if (out.kind !== 'passthrough') {
+        let cleaned = out.text;
         const headers = responseHeaders.filter((h) => {
           const l = String(h?.name || '').toLowerCase();
           return !STRIP_HEADERS.has(l) && !CSP_HEADERS.has(l);
         });
-        if (decoded.charset !== 'utf-8') {
+        if (out.charset !== 'utf-8') {
           // We always emit UTF-8: tell the browser, and keep in-document declarations consistent.
           cleaned = rewriteMetaCharset(cleaned);
-          setHeader(headers, 'Content-Type', withUtf8Charset(ct));
+          setHeader(headers, 'Content-Type', withUtf8Charset(plan.contentType));
         }
         await send('Fetch.fulfillRequest', {
           requestId,
@@ -546,12 +554,18 @@ async function handlePausedFetch(source, event) {
           responseHeaders: headers,
           body: encodeBase64Utf8(cleaned),
         });
+        delivery.report(details, { kind: 'rewrite', bytes: bytes.length });
         return;
       }
+      delivery.report(details, { ...out, bytes: bytes.length });
+    } else if (plan.degraded) {
+      delivery.report(details, { kind: 'passthrough', reason: plan.reason, degraded: true, bytes: plan.declaredLength });
     }
 
     await continueResp();
-  } catch {
+  } catch (err) {
+    // An edit that was planned but failed must not vanish silently.
+    if (plan?.rewrite) delivery.report(details, { kind: 'passthrough', reason: 'rewrite_error', degraded: true, error: String(err?.message || err) });
     await continueResp();
   }
 }
@@ -642,6 +656,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
         sites: mountedSites,
         attachedTabs: attachedTabs.size,
         eventsConnected: sseState === 'open',
+        // Rewrite outcomes; `degraded`/`lastDegraded` count edits that could not be applied.
+        delivery: delivery.stats,
       };
     }
     if (msg?.type === 'SAVE_CONFIG') {

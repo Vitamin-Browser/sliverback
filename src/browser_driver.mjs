@@ -31,6 +31,7 @@ import {
   COLLECT_OBSERVATION_PAGE_FN_SOURCE,
   formatObservationForPrompt,
 } from './browser_observation_collector.mjs';
+import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import {
   codedError,
   discoverBrowserBinaries,
@@ -548,7 +549,9 @@ async function daemonHasOverridesFor({ daemonUrl, daemonToken, pageUrl, timeoutM
   return false;
 }
 
-const PREVIEW_MAX_BODY_BYTES = 10 * 1024 * 1024;
+// A request body forwarded upstream (a form post, an upload) is buffered; the daemon's memory guard is
+// the only bound, and going over it is a 413 that says so.
+const PREVIEW_MAX_BODY_BYTES = DEFAULT_MAX_BODY_BYTES;
 // Request headers forwarded upstream (cookies/authorization of the 127.0.0.1 preview origin are NOT forwarded)
 const PREVIEW_FORWARD_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language', 'range', 'if-none-match', 'if-modified-since'];
 
@@ -559,8 +562,10 @@ function readRequestBody(req, limit = PREVIEW_MAX_BODY_BYTES) {
     req.on('data', (c) => {
       total += c.length;
       if (total > limit) {
-        reject(codedError('request_body_too_large'));
-        req.destroy();
+        const err = codedError('request_body_too_large', `request body of more than ${limit} bytes is over the preview proxy's limit of ${limit} bytes (SLIVERBACK_MAX_BODY_BYTES)`);
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
         return;
       }
       chunks.push(c);
@@ -708,7 +713,7 @@ async function startLocalOverridePreviewServer({
         if (upstreamFailures.length < 100) upstreamFailures.push({ pathname: failed.pathname, error: String(cause).slice(0, 160) });
       } catch {}
       if (res.headersSent) { try { res.end(); } catch {} return; }
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.writeHead(err?.statusCode === 413 ? 413 : 502, { 'Content-Type': 'text/plain' });
       res.end(String(err?.message || err));
     }
   });
@@ -2511,7 +2516,7 @@ export async function recordSiteTrace({
       document.querySelectorAll('img[src]').forEach((el) => pushUrl(el.getAttribute('src')));
       return {
         html: '<!doctype html>\\n' + (document.documentElement ? document.documentElement.outerHTML : ''),
-        assets: Array.from(new Set(assets)).slice(0, 60),
+        assets: Array.from(new Set(assets)),
         consoleErrors: Array.isArray(window.__vitaminAgentConsoleErrors) ? window.__vitaminAgentConsoleErrors : [],
         pageErrors: Array.isArray(window.__vitaminAgentPageErrors) ? window.__vitaminAgentPageErrors : [],
       };
@@ -2577,9 +2582,7 @@ export async function recordSiteTrace({
     try {
       const resp = await fetch(u.href, { headers: fetchHeaders, signal: AbortSignal.timeout(8000) });
       const ct = resp.headers.get('content-type') || 'application/octet-stream';
-      const ab = await resp.arrayBuffer();
-      if (ab.byteLength > 2 * 1024 * 1024) return null; // cap per-asset size at 2 MB
-      const buf = Buffer.from(ab);
+      const buf = Buffer.from(await resp.arrayBuffer());
       let rec;
       if (isTextContentType(ct)) {
         rec = {

@@ -14,6 +14,7 @@ import { openManagedBrowser } from '../src/managed_session.mjs';
 import { captureSiteSnapshot, loadSnapshotFiles, materializeAndPublishPush, parseSliverbackUrl } from '../src/sliverback_store.mjs';
 import { exportSliverbackPatch, importSliverbackPatch } from '../src/patch_share.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
+import { removeWithRetry, useLifoTeardown } from './teardown_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,7 +53,8 @@ test('pure-Node X.509 v3 Root CA and DNS/IP SAN leaf certificates verify cleanly
 test('content-hash-resilient override matching survives upstream bundler hash rotations', async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-hash-test-'));
   const storeDir = path.join(tmpRoot, 'store');
-  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  useLifoTeardown(t); // browser/daemon stop before tmpRoot is removed
+  t.after(() => removeWithRetry(tmpRoot));
 
   const site = http.createServer((req, res) => {
     if (req.url === '/') {
@@ -103,7 +105,8 @@ test('auth-gated & lazy-loaded chunk live capture, nonce-preserving inline splic
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-delight-test-'));
   const storeDir = path.join(tmpRoot, 'store');
-  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  useLifoTeardown(t); // browser/daemon stop before tmpRoot is removed
+  t.after(() => removeWithRetry(tmpRoot));
 
   // 1. Auth-gated SSR app with HttpOnly cookie, dynamic lazy chunk, fresh per-request nonces, & fresh __NEXT_DATA__
   let reqCounter = 0;

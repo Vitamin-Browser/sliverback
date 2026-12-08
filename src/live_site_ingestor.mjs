@@ -12,7 +12,7 @@ import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 export async function ingestLiveUrl(targetUrl, {
   timeoutMs = 20000,
   waitAfterLoadMs = 600,
-  maxAssets = 120,
+  maxAssets = Infinity,
   browser = 'auto',
   includeHosts = [],
   includeSubdomains = true,
@@ -37,6 +37,8 @@ export async function ingestLiveUrl(targetUrl, {
   const docBase = htmlAssets.baseHref ? new URL(htmlAssets.baseHref, finalUrl).href : finalUrl;
   const stylesheets = [];
   const rawAssets = Object.create(null);
+  // Every asset that could not be captured is reported (the capture lists them as warnings).
+  const warnings = [];
 
   for (const href of htmlAssets.styles || []) {
     if (!href) continue;
@@ -45,11 +47,11 @@ export async function ingestLiveUrl(targetUrl, {
     if (!isAllowedAssetOrigin(absUrl, finalUrl, { includeHosts, includeSubdomains })) continue;
     try {
       const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
-      if (!resp.ok) continue;
+      if (!resp.ok) { warnings.push({ url: absUrl, reason: `HTTP ${resp.status}` }); continue; }
       const css = await resp.text();
       stylesheets.push({ url: absUrl, code: css });
       rawAssets[absUrl] = css;
-    } catch { /* ignore unreachable stylesheet */ }
+    } catch (error) { warnings.push({ url: absUrl, reason: String(error?.message || error) }); }
   }
 
   const modules = [];
@@ -96,7 +98,7 @@ export async function ingestLiveUrl(targetUrl, {
     if (!isAllowedAssetOrigin(absUrl, finalUrl, { includeHosts, includeSubdomains })) continue;
     try {
       const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
-      if (!resp.ok) continue;
+      if (!resp.ok) { warnings.push({ url: absUrl, reason: `HTTP ${resp.status}` }); continue; }
       const code = await resp.text();
       if (!code.trim()) continue;
       seenScriptUrls.add(absUrl);
@@ -112,7 +114,7 @@ export async function ingestLiveUrl(targetUrl, {
         sourcemap: null,
         isVendor: false,
       });
-    } catch { /* ignore unreachable CDN script */ }
+    } catch (error) { warnings.push({ url: absUrl, reason: String(error?.message || error) }); }
   }
 
   let title = '';
@@ -142,6 +144,12 @@ export async function ingestLiveUrl(targetUrl, {
     stats: { capture: collected.capture || 'fetch', assets: modules.length, stylesheets: stylesheets.length },
     live_ui: { title, url: finalUrl },
     skipped: collected.skipped || [],
+    warnings: [
+      ...warnings,
+      // Same-origin skips were fetched above; what is left (inline scripts, failed bodies) is reported.
+      ...(collected.skipped || []).filter((sk) => !(sk?.url && seenScriptUrls.has(sk.url)) && sk?.reason !== 'cross_origin')
+        .map((sk) => ({ url: sk.url || sk.path || '', reason: sk.reason })),
+    ],
     elapsedMs: Date.now() - t0,
   };
 }
