@@ -864,6 +864,8 @@ test('manifests carry the permissions/min-version the code relies on and version
     { required: ['none'] },
     'firefox: AMO requires explicit data_collection_permissions declaration',
   );
+  assert.ok(chromeManifest.description.length <= 132, 'CWS enforces <= 132 chars on manifest description');
+  assert.ok(chromeManifest.name.length <= 75, 'CWS enforces <= 75 chars on manifest name');
   assert.equal(chromeManifest.version, ffManifest.version);
   assert.equal(chromeManifest.version, pkg.version.replace(/[-+].*$/, ''), 'manifests carry the numeric core of the package version (prereleases ride in version_name)');
 });
