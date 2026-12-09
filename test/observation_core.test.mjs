@@ -17,7 +17,7 @@ import { closeAllPersistentSessions, discoverBrowserBinaries, openPersistentBrow
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_FILE = path.join(ROOT, 'extensions', 'shared', 'sliverback_observation_core.js');
 const CORE_API = [
-  'HASHED_CSS_CLASS_PATTERNS', 'SCHEMA_VERSION', 'collectBrowserObservation', 'computeAccessibleName',
+  'HASHED_CSS_CLASS_PATTERNS', 'SCHEMA_VERSION', 'auditPageAccessibility', 'collectBrowserObservation', 'computeAccessibleName',
   'formatObservationForPrompt', 'isHashedCssClass', 'readDiagnostics', 'readPageDiagnostics', 'safeStr',
 ];
 
@@ -106,6 +106,98 @@ test('formatObservationForPrompt renders route, frames, diagnostics and elements
   ].join('\n'));
   assert.ok(formatObservationForPrompt(obs, { maxChars: 260 }).length <= 260);
   assert.equal(formatObservationForPrompt(null), '');
+});
+
+test('formatObservationForPrompt renders compact data-* attrs and deduplicates repeated siblings without starving landmarks', () => {
+  const repeatedButtons = Array.from({ length: 20 }, (_, i) => ({
+    tag: 'button',
+    role: 'button',
+    accessibleName: 'Inspect',
+    visible: true,
+    interactive: true,
+    rect: [10, 40 + i * 30, 80, 24],
+    semanticAttrs: {
+      classes: ['inspect-row-btn'],
+      data: { 'row-id': String(i + 1), col: 'actions', status: 'open' },
+    },
+  }));
+  const repeatedRows = Array.from({ length: 12 }, (_, i) => ({
+    tag: 'tr',
+    role: 'row',
+    accessibleName: `Ledger Entry ${i + 1} $${(i + 1) * 100}`,
+    visible: true,
+    interactive: false,
+    rect: [0, 40 + i * 30, 900, 28],
+    semanticAttrs: {
+      classes: ['ledger-row'],
+      data: { 'thread-id': `th-${i + 1}`, clutter: 'false', 'item-id': `it-${i + 1}` },
+    },
+  }));
+  const obs = {
+    schema_version: 'browser_observation_v1',
+    route: { origin: 'https://ledger.test', pathname: '/inbox', hash: '', title: 'Ledger' },
+    viewport: {
+      width: 1024,
+      height: 768,
+      scrollY: 0,
+      horizontalOverflowPx: 320,
+      overflowingElements: [{ selector: '#ledger-scroll', overflowPx: 320, scrollWidth: 1344, clientWidth: 1024 }],
+    },
+    frames: {
+      iframeCount: 0,
+      shadowHostCount: 1,
+      shadowHosts: [{ tag: 'upsell-card', hostSelector: 'upsell-card#promo-host', parts: ['cta'], innerSelectors: ['button.dismiss'] }],
+    },
+    activeRuleIds: [],
+    visualHealth: null,
+    liveDiagnostics: { zeroMatchSelectors: [], consoleErrors: [], hydrationErrors: 0 },
+    elements: [
+      ...repeatedButtons,
+      ...repeatedRows,
+      {
+        tag: 'div',
+        role: '',
+        accessibleName: 'Ledger Scroll Area',
+        visible: true,
+        interactive: false,
+        rect: [0, 80, 1024, 500],
+        semanticAttrs: { id: 'ledger-scroll', data: { 'thread-id': 'main-thread', clutter: '0', col: 'ledger' } },
+      },
+      {
+        tag: 'aside',
+        role: 'complementary',
+        accessibleName: 'Upgrade Banner',
+        visible: true,
+        interactive: false,
+        rect: [0, 600, 1024, 80],
+        semanticAttrs: { id: 'upsell-banner', data: { clutter: 'upsell' } },
+      },
+      {
+        tag: 'div',
+        role: 'dialog',
+        accessibleName: 'Confirm Action',
+        visible: true,
+        interactive: false,
+        rect: [200, 200, 400, 250],
+        semanticAttrs: { testid: 'confirm-modal' },
+      },
+    ],
+  };
+
+  const out = formatObservationForPrompt(obs, { maxChars: 4200, maxElements: 20 });
+  assert.match(out, /Overflow: #ledger-scroll\(\+320px\)/);
+  assert.match(out, /ShadowHosts: upsell-card#promo-host::part\(cta\)\{button\.dismiss\}/);
+  assert.match(out, /data-row-id="1"/);
+  assert.match(out, /data-thread-id="th-1"/);
+  assert.match(out, /data-clutter="upsell"/);
+  assert.match(out, /\(and 17 more similar button\.inspect-row-btn\)/);
+  assert.match(out, /\(and 9 more similar tr\.ledger-row\)/);
+  // Critical landmarks & containers MUST NOT be starved out!
+  assert.match(out, /div#ledger-scroll\[.*data-thread-id="main-thread"/);
+  assert.match(out, /aside#upsell-banner/);
+  assert.match(out, /div\[role="dialog" data-testid="confirm-modal"\]/);
+  // Only 3 inspect buttons emitted, not 20
+  assert.equal((out.match(/button\.inspect-row-btn/g) || []).length, 4); // 3 lines + 1 summary line
 });
 
 test('readDiagnostics / readPageDiagnostics read the page runtime, then fall back to a postMessage round trip', async () => {

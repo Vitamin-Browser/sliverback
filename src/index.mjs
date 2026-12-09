@@ -24,3 +24,8 @@ export * from './setup_onboarding.mjs';
 export * from './browser_driver.mjs';
 export * from './agent_handoff.mjs';
 export * from './workspace_watcher.mjs';
+export * from './plan_security.mjs';
+export * from './plan_contract.mjs';
+export * from './rule_store.mjs';
+export * from './runtime_bridge.mjs';
+export * from './source_hooks.mjs';

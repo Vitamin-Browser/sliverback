@@ -16,9 +16,11 @@
  * Exports:
  *   - `COLLECT_OBSERVATION_PAGE_FN_SOURCE`: Pure self-contained JS function source runnable inside any
  *     browser page, content script, CDP `Runtime.evaluate`, or WebDriver BiDi `script.evaluate`.
+ *   - `AUDIT_A11Y_PAGE_FN_SOURCE`: Pure self-contained JS function source running `auditPageAccessibility`.
  *   - `formatObservationForPrompt(obs, { maxChars = 4200, maxElements = 60 })`: Compact, high-signal
  *     prompt representation with route, viewport, frames, diagnostics, and semantic interactive elements
- *     (strictly filtering noisy hashed CSS-in-JS class dumps).
+ *     (strictly filtering noisy hashed CSS-in-JS class dumps, rendering compact `data-*` attrs, and
+ *     deduplicating repeated identical siblings).
  *   - `isHashedCssClass(cls)`: Utility to detect Emotion/StyleX/CSS-Modules/styled-components hashed classes.
  *   - `OBSERVATION_CORE_SOURCE`: the classic-script text, for embedders that inject it themselves.
  */
@@ -42,6 +44,7 @@ const core = loadCore(OBSERVATION_CORE_SOURCE);
 export const HASHED_CSS_CLASS_PATTERNS = core.HASHED_CSS_CLASS_PATTERNS;
 export const isHashedCssClass = core.isHashedCssClass;
 export const formatObservationForPrompt = core.formatObservationForPrompt;
+export const auditPageAccessibility = core.auditPageAccessibility;
 
 /**
  * Pure JS function expression source string runnable inside ANY browser page / content script / CDP evaluate.
@@ -54,4 +57,15 @@ export const COLLECT_OBSERVATION_PAGE_FN_SOURCE = `(function collectBrowserObser
 ${OBSERVATION_CORE_SOURCE}
   })(ns);
   return ns.SliverbackObservationCore.collectBrowserObservation(opts);
+})`;
+
+/**
+ * Pure JS function expression source string running `auditPageAccessibility(maxIssues, opts)` inside any browser page.
+ */
+export const AUDIT_A11Y_PAGE_FN_SOURCE = `(function auditPageAccessibility(maxIssues, opts) {
+  var ns = {};
+  (function (globalThis) {
+${OBSERVATION_CORE_SOURCE}
+  })(ns);
+  return ns.SliverbackObservationCore.auditPageAccessibility(maxIssues, opts);
 })`;
