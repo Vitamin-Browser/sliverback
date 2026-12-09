@@ -717,7 +717,7 @@
     function attach(details) {
       const id = details.requestId;
       const filter = openFilter(id);
-      const st = { details, filter, chunks: [], bytes: 0, plan: null, planPromise: null, discard: false, passthrough: false, done: false };
+      const st = { details, filter, chunks: [], bytes: 0, plan: null, planPromise: null, discard: false, passthrough: false, done: false, started: false };
       pending.set(id, st);
       const finish = () => { if (pending.get(id) === st) pending.delete(id); };
       const ensurePlan = (responseHeaders) => {
@@ -734,18 +734,24 @@
         return st.planPromise;
       };
       // Hand the stream back to the browser: buffered bytes first, then the rest untouched (at the
-      // end of the response the caller closes the filter instead).
+      // end of the response the caller closes the filter instead). A StreamFilter accepts write()
+      // and disconnect() only once it has started (Gecko throws before `onstart`), and the decision
+      // usually lands in onHeadersReceived, before that: then `onstart` hands back. If disconnect()
+      // is refused, the filter stays attached: `ondata` forwards every chunk and `onstop` closes, so
+      // the page always gets the end of its response.
+      const handBack = ({ atEnd = false } = {}) => {
+        for (const c of st.chunks) filter.write(c);
+        st.chunks = [];
+        if (atEnd || !filter.disconnect) return;
+        try { filter.disconnect(); } catch { return; }
+        st.done = true;
+        finish();
+      };
       const passThrough = (reason, degraded = false, { atEnd = false } = {}) => {
         if (st.done || st.passthrough) return;
         st.passthrough = true;
-        for (const c of st.chunks) filter.write(c);
         const bytes = st.bytes;
-        st.chunks = [];
-        if (!atEnd && filter.disconnect) {
-          st.done = true;
-          filter.disconnect();
-          finish();
-        }
+        if (st.started) handBack({ atEnd });
         report(details, { kind: 'passthrough', reason, degraded, bytes });
       };
       const writeOutput = (out) => {
@@ -783,14 +789,16 @@
         filter.write(chunk.subarray(0, offset));
         filter.write(new TextEncoder().encode(insert));
         if (offset < chunk.length) filter.write(chunk.subarray(offset));
-        st.done = true;
-        filter.disconnect();
-        finish();
+        // The rest of the body is untouched: hand it back (or forward it, if disconnect is refused).
+        st.passthrough = true;
+        handBack();
         report(details, { kind: 'stream', reason: '', bytes: chunk.length });
         return true;
       };
 
       filter.onstart = () => {
+        st.started = true;
+        if (st.passthrough) { if (!st.done) handBack(); return; }
         if (!st.planPromise) { void ensurePlan(null); return; }
         const plan = st.plan;
         // The whole replacement is known and needs no document transform: send it now and never

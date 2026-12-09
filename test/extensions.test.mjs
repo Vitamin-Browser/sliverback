@@ -49,6 +49,20 @@ const unrefTimeout = (fn, ms, ...args) => {
   return t;
 };
 
+
+// Like Gecko's StreamFilter: write(), close() and disconnect() throw until `onstart` has fired,
+// which Gecko always does before the first `ondata`.
+function geckoFilter() {
+  return {
+    written: [], closed: false, disconnected: false, status: 'uninitialized',
+    check() { if (this.status !== 'transferringdata') throw new Error('Invalid StreamFilter state: ' + this.status); },
+    start() { if (this.status === 'uninitialized') { this.status = 'transferringdata'; this.onstart?.(); } },
+    write(b) { this.check(); this.written.push(new Uint8Array(b)); },
+    close() { this.check(); this.closed = true; this.status = 'closed'; },
+    disconnect() { this.check(); this.disconnected = true; this.status = 'disconnected'; },
+  };
+}
+
 test('builds both standalone Firefox and Chrome MV3 extensions with zero Vitamin mentions', () => {
   const out = execFileSync(process.execPath, [path.join(EXT_ROOT, 'build.mjs')], { encoding: 'utf8' });
   const parsed = JSON.parse(out);
@@ -75,7 +89,7 @@ test('Firefox extension rewrites live responses via webRequest.filterResponseDat
       onBeforeRequest: { addListener: (fn) => { listeners.before = fn; } },
       onHeadersReceived: { addListener: (fn) => { listeners.headers = fn; } },
       filterResponseData: (id) => {
-        const f = { written: [], closed: false, write(b) { this.written.push(new Uint8Array(b)); }, close() { this.closed = true; }, disconnect() {} };
+        const f = geckoFilter();
         filters.set(id, f);
         return f;
       },
@@ -99,6 +113,7 @@ test('Firefox extension rewrites live responses via webRequest.filterResponseDat
   listeners.before({ requestId: 'req-1', url: 'https://app.test/app.js', type: 'script' });
   const filter = filters.get('req-1');
   assert.ok(filter, 'filter attached to mounted origin');
+  filter.start();
   filter.ondata({ data: new TextEncoder().encode('original()').buffer });
   await filter.onstop();
   assert.equal(filter.closed, true);
@@ -260,7 +275,7 @@ function loadFirefox(opts = {}) {
       onBeforeRequest: { addListener: (fn) => { listeners.before = fn; } },
       onHeadersReceived: { addListener: (fn) => { listeners.headers = fn; } },
       filterResponseData: (id) => {
-        const f = { written: [], closed: false, disconnected: false, write(b) { this.written.push(new Uint8Array(b)); }, close() { this.closed = true; }, disconnect() { this.disconnected = true; } };
+        const f = geckoFilter();
         filters.set(id, f);
         return f;
       },
@@ -608,6 +623,7 @@ test('Firefox filters requests from persisted origins before the first status re
   await pending;
   const filter = h.filters.get('early-1');
   assert.ok(filter, 'startup request is filtered although /v1/status has not answered yet');
+  filter.start();
   filter.ondata({ data: new TextEncoder().encode('orig').buffer });
   await filter.onstop();
   assert.equal(new TextDecoder().decode(filter.written[0]), 'early()');
@@ -665,6 +681,7 @@ test('Firefox hands a response over the catastrophe buffer cap back visibly and 
   const filter = h.filters.get('big-1');
   const cap = h.run('SliverbackExtCore.MAX_REWRITE_BUFFER_BYTES');
   assert.ok(cap >= 64 * 1024 * 1024, 'the cap is a catastrophe line, not a page-size limit');
+  filter.start();
   filter.ondata({ data: new Uint8Array(cap + 1).buffer });
   assert.equal(filter.disconnected, true, 'overflow hands the stream back to the browser');
   assert.equal(h.run('pendingRequests.size'), 0);
@@ -692,6 +709,7 @@ async function firefoxRewrite(bytes, contentType) {
   await h.listeners.before({ requestId: 'doc', url: 'https://app.test/', type: 'main_frame' });
   await h.listeners.headers({ requestId: 'doc', responseHeaders: contentType ? [{ name: 'Content-Type', value: contentType }] : [] });
   const filter = h.filters.get('doc');
+  filter.start();
   filter.ondata({ data: new Uint8Array(bytes).buffer });
   await filter.onstop();
   assert.equal(filter.closed, true);

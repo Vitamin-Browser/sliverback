@@ -10,14 +10,22 @@ import { rewriteHtmlForOverrides, spliceInlineScriptsIntoLiveHtml } from '../src
 const Core = globalThis.SliverbackExtCore;
 const silent = { warn() {} };
 
-function mockFilter({ disconnect = true } = {}) {
+// Like Gecko's StreamFilter: write(), close() and disconnect() throw until the filter has started
+// (`onstart`), and `refuseDisconnect` models a filter that will not let go of the stream.
+function mockFilter({ disconnect = true, refuseDisconnect = false } = {}) {
   const f = {
-    written: [], closed: false, disconnected: false,
-    write(b) { this.written.push(Buffer.from(b)); },
-    close() { this.closed = true; },
+    written: [], closed: false, disconnected: false, status: 'uninitialized',
+    started() { if (this.status !== 'transferringdata') throw new Error('Invalid StreamFilter state: ' + this.status); },
+    start() { this.status = 'transferringdata'; this.onstart?.(); },
+    write(b) { this.started(); this.written.push(Buffer.from(b)); },
+    close() { this.started(); this.closed = true; this.status = 'closed'; },
     output() { return Buffer.concat(this.written); },
   };
-  if (disconnect) f.disconnect = function () { this.disconnected = true; };
+  if (disconnect) f.disconnect = function () {
+    this.started();
+    if (refuseDisconnect) throw new Error('disconnect refused');
+    this.disconnected = true; this.status = 'disconnected';
+  };
   return f;
 }
 
@@ -36,7 +44,7 @@ async function deliver({ decision, details = {}, headers = [], body = Buffer.all
   const req = { requestId: 'r1', url: 'https://app.test/', type: 'main_frame', ...details };
   engine.attach(req);
   const headerResult = await engine.headersReceived({ ...req, responseHeaders: headers });
-  filter.onstart?.();
+  filter.start();
   const size = Math.ceil(body.length / chunks) || 1;
   let fed = 0;
   for (; fed < body.length && !filter.closed && !filter.disconnected; fed += size) {
@@ -154,6 +162,34 @@ test('nothing to change: the stream is handed back at header time without buffer
   assert.deepEqual(outcomes, [{ kind: 'passthrough', reason: 'no_override', degraded: false, bytes: 0 }]);
 });
 
+// Gecko refuses write()/disconnect() before a StreamFilter starts, and the decision usually lands in
+// onHeadersReceived, before that. Handing back too early used to throw past the bookkeeping, and the
+// page got its whole body but never the end of its response: it stayed "loading" forever.
+test('a pass-through decided before the stream starts hands back at onstart, and the response ends', async () => {
+  const { out, filter, outcomes, engine } = await deliver({
+    decision: { ov: null }, headers: [{ name: 'Content-Type', value: 'text/html' }], body: Buffer.from(PAGE),
+  });
+  assert.equal(filter.disconnected, true);
+  assert.equal(out.toString('utf8'), PAGE);
+  assert.deepEqual(outcomes.map((o) => [o.kind, o.reason]), [['passthrough', 'no_override']]);
+  assert.equal(engine.pending.size, 0);
+});
+
+test('a filter that refuses disconnect() forwards the body and is closed at the end', async () => {
+  for (const decision of [{ ov: null }, { ov: null, transformDocument: (html) => html, headInsert: () => '<script>boot()</script>' }]) {
+    const { out, filter, outcomes, engine } = await deliver({
+      decision, headers: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }, { name: 'Content-Length', value: String(PAGE.length) }],
+      body: Buffer.from(PAGE), chunks: 3, filterOpts: { refuseDisconnect: true },
+    });
+    assert.equal(filter.disconnected, false);
+    assert.equal(filter.closed, true, 'the page sees the end of its response');
+    const expected = decision.headInsert ? PAGE.replace('<head>', '<head><script>boot()</script>') : PAGE;
+    assert.equal(out.toString('utf8'), expected);
+    assert.equal(outcomes.length, 1);
+    assert.equal(engine.pending.size, 0);
+  }
+});
+
 test('the buffer cap is a reported catastrophe line, by header and while streaming', async () => {
   const byHeader = await deliver({
     decision: { ov: PATCH },
@@ -198,6 +234,7 @@ test('a response that starts before its headers were seen is decided lazily', as
     logger: silent,
   });
   engine.attach({ requestId: 'x', url: 'https://app.test/a.js', type: 'script' });
+  filter.start();
   filter.ondata({ data: new TextEncoder().encode('orig').buffer });
   await filter.onstop();
   assert.deepEqual(seen, [null]);
