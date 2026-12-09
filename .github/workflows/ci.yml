@@ -131,10 +131,14 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: sliverback/package-lock.json
+          cache-dependency-path: |
+            sliverback/package-lock.json
+            sourcemedic/js-ast/package-lock.json
       - working-directory: sliverback
         run: |
           npm ci
+          # The linked js-ast checkout resolves its own dependencies (Babel etc.).
+          npm ci --prefix ../sourcemedic/js-ast
           npm run dev:link
           npm run dev:status
       - working-directory: sliverback
