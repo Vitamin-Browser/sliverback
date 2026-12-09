@@ -134,14 +134,41 @@ export function normalizeRuleScope(plan, defaultScope = 'page') {
   };
 }
 
+// Keys a passive CSS rule may carry (a hide rule is CSS too: `display: none`).
+const PASSIVE_CSS_RULE_KEYS = new Set(['id', 'css', 'route_pattern', 'routePattern', 'url_match', 'urlMatch', 'summary', 'description']);
+// Plan keys that describe a plan rather than change anything.
+const PASSIVE_PLAN_KEYS = new Set(['id', 'action', 'policy', 'policy_mode', 'scope', 'rule_scope', 'summary', 'reply', 'reason', 'page_url', 'title', 'confidence', 'dom_css_rules']);
+
+/**
+ * True for a plan that only adds CSS / hide rules: no DOM code, hooks, network transforms,
+ * mutators, page actions, and no removing, replacing or pausing of existing rules.
+ */
+export function isPassiveStylePlan(plan) {
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return false;
+  if (plan.action && plan.action !== 'apply_plan') return false;
+  const css = plan.dom_css_rules;
+  if (!Array.isArray(css) || css.length === 0) return false;
+  for (const [key, value] of Object.entries(plan)) {
+    if (PASSIVE_PLAN_KEYS.has(key)) continue;
+    // Empty planes and flags that are off change nothing.
+    if (value === undefined || value === null || value === false || value === '') continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0) continue;
+    return false;
+  }
+  return css.every((rule) => rule && typeof rule === 'object' && typeof rule.css === 'string'
+    && Object.keys(rule).every((key) => PASSIVE_CSS_RULE_KEYS.has(key)));
+}
+
 // How far a rule reaches: session < page < domain < global.
 const RULE_SCOPE_BREADTH = Object.freeze({ session: 0, page: 1, domain: 2, global: 3 });
 
 /**
  * The scope a model plan's rules land in, given the scope the user asked for. A plan may narrow it
- * (`rule_scope: "session"` on a page request), but a wider scope than requested (a page request
- * turning into a domain or global rule) is `widened`: the caller must ask the user before applying
- * it, since page content the model read could otherwise spread a change to every site.
+ * (`rule_scope: "session"` on a page request) or widen it (a page request turning into a domain or
+ * global rule: `widened`). A widened plan that only adds CSS / hide rules applies as is; any other
+ * widened plan has `confirm: true`: the caller asks the user first, since page content the model
+ * read could otherwise spread code or rule removals to every site.
  * Unknown or conflicting plan scopes fall back to the requested scope.
  */
 export function resolvePlanRuleScope(plan, requestedScope = 'page') {
@@ -149,10 +176,12 @@ export function resolvePlanRuleScope(plan, requestedScope = 'page') {
   const requested = VALID_RULE_SCOPE_SET.has(asked) ? asked : 'page';
   const norm = plan && typeof plan === 'object' ? normalizeRuleScope(plan, requested) : { ok: false };
   const scope = norm.ok ? norm.scope : requested;
+  const widened = RULE_SCOPE_BREADTH[scope] > RULE_SCOPE_BREADTH[requested];
   return {
     scope,
     requested,
-    widened: RULE_SCOPE_BREADTH[scope] > RULE_SCOPE_BREADTH[requested],
+    widened,
+    confirm: widened && !isPassiveStylePlan(plan),
     invalid: !norm.ok,
   };
 }

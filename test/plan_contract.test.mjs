@@ -6,6 +6,7 @@ import {
   SMEAGOL_RULE_FIELDS,
   VALID_RULE_SCOPES,
   normalizePauseResumeRules,
+  isPassiveStylePlan,
   normalizeRuleScope,
   resolvePlanRuleScope,
   validateSafeSmeagolPlan,
@@ -102,17 +103,39 @@ test('validateSafeSmeagolPlan supports all canonical actions, source_hooks, auto
   }, PAGE), null);
 });
 
-test('a plan may narrow the requested rule scope, but widening it needs the user', () => {
-  assert.deepEqual(resolvePlanRuleScope({ rule_scope: 'session' }, 'page'), { scope: 'session', requested: 'page', widened: false, invalid: false });
-  assert.deepEqual(resolvePlanRuleScope({ scope: 'page' }, 'domain'), { scope: 'page', requested: 'domain', widened: false, invalid: false });
-  assert.equal(resolvePlanRuleScope({}, 'domain').scope, 'domain', 'no plan scope keeps the request');
+test('a plan may narrow the requested rule scope; widening applies CSS/hide rules and asks for anything else', () => {
+  const css = [{ id: 'hide-promo', css: '.promo { display: none !important; }' }];
+  const r = (plan, asked) => resolvePlanRuleScope(plan, asked);
+  assert.deepEqual(r({ rule_scope: 'session' }, 'page'), { scope: 'session', requested: 'page', widened: false, confirm: false, invalid: false });
+  assert.deepEqual(r({ scope: 'page' }, 'domain'), { scope: 'page', requested: 'domain', widened: false, confirm: false, invalid: false });
+  assert.equal(r({}, 'domain').scope, 'domain', 'no plan scope keeps the request');
   for (const wide of ['domain', 'global']) {
-    const r = resolvePlanRuleScope({ rule_scope: wide }, 'page');
-    assert.equal(r.scope, wide);
-    assert.equal(r.widened, true, wide + ' from a page request is a widening');
+    const passive = r({ action: 'apply_plan', rule_scope: wide, summary: 'Hide promos', dom_css_rules: css, source_hooks: [], dom_code: '' }, 'page');
+    assert.deepEqual([passive.scope, passive.widened, passive.confirm], [wide, true, false], 'CSS/hide rules widen without asking');
+    const coded = r({ action: 'apply_plan', rule_scope: wide, dom_css_rules: css, live_mutators: [{ id: 'm', selector: 'a', dom_code: 'el.remove()' }] }, 'page');
+    assert.deepEqual([coded.widened, coded.confirm], [true, true], 'code-bearing rules ask first');
   }
-  assert.equal(resolvePlanRuleScope({ scope: 'global' }, 'global').widened, false);
-  const conflict = resolvePlanRuleScope({ scope: 'global', rule_scope: 'page' }, 'page');
+  assert.equal(r({ rule_scope: 'global', remove_rules: ['x'] }, 'page').confirm, true, 'removing rules elsewhere asks first');
+  assert.equal(r({ scope: 'global' }, 'global').widened, false);
+  const conflict = r({ scope: 'global', rule_scope: 'page' }, 'page');
   assert.deepEqual([conflict.scope, conflict.widened, conflict.invalid], ['page', false, true]);
-  assert.deepEqual([resolvePlanRuleScope({ rule_scope: 'everywhere' }, 'nonsense').scope, resolvePlanRuleScope(null).scope], ['page', 'page']);
+  assert.deepEqual([r({ rule_scope: 'everywhere' }, 'nonsense').scope, r(null).scope], ['page', 'page']);
+});
+
+test('isPassiveStylePlan: only CSS rules with no code, hooks, actions or rule removals', () => {
+  const css = [{ id: 'c', css: 'h1 { color: rebeccapurple; }', route_pattern: '/news/*' }];
+  assert.equal(isPassiveStylePlan({ action: 'apply_plan', dom_css_rules: css, viewport_analyzers: [], replace_rules: false }), true);
+  assert.equal(isPassiveStylePlan({ dom_css_rules: css }), true);
+  for (const extra of [
+    { dom_code: 'document.body.remove()' },
+    { source_hooks: [{ virtual_path: 'a.js', find: 'x', replace: 'y' }] },
+    { network_transforms: [{ id: 'n', url_pattern: '*' }] },
+    { page_actions: [{ type: 'click', selector: 'a' }] },
+    { replace_rules: true },
+    { pause_rules: ['r1'] },
+    { action: 'pause_rules' },
+  ]) assert.equal(isPassiveStylePlan({ dom_css_rules: css, ...extra }), false, JSON.stringify(extra));
+  assert.equal(isPassiveStylePlan({ dom_css_rules: [{ id: 'c', css: 'a{}', dom_code: 'x()' }] }), false, 'code inside a CSS rule');
+  assert.equal(isPassiveStylePlan({ dom_css_rules: [] }), false);
+  assert.equal(isPassiveStylePlan(null), false);
 });
