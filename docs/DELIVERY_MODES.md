@@ -24,6 +24,7 @@ Zero extensions, zero certificates, persistent logins under `~/.sliverback/profi
 
 ```bash
 sliverback open                      # auto-selects Chromium or Firefox
+sliverback open --with-extension     # managed Chromium with the bundled MV3 extension preloaded
 sliverback open --engine firefox     # Firefox 145+ WebDriver BiDi
 sliverback open --no-pill            # disable the closed Shadow DOM corner pill
 ```
@@ -55,20 +56,17 @@ sliverback proxy start       # starts proxy on 127.0.0.1:18777 + serves /pac.js
 - **Zero-buffering passthrough:** Non-HTML responses stream directly (`pipe`) so `text/event-stream` (SSE) and large media never hang.
 
 ### 4. Standalone MV3 Browser Extensions (`extensions/`)
-Build, syntax-check, generate PNG icons (`16/32/48/128px`), and package store-ready archives:
+Pre-built extensions ship both in the npm package (`extensions/dist/{chrome,firefox}`) and on [GitHub Releases](https://github.com/Vitamin-Browser/sliverback/releases/latest) (`sliverback-chrome.zip`, `sliverback-firefox.xpi`, plus AMO-signed `.xpi` packages when published):
 
 ```bash
-npm run build:extensions
-# -> extensions/dist/sliverback-firefox.xpi  (and unpacked extensions/dist/firefox/)
-# -> extensions/dist/sliverback-chrome.zip   (and unpacked extensions/dist/chrome/)
+sliverback extensions paths          # print bundled unpacked Chrome & Firefox extension paths
+sliverback extensions install        # pure-Node native host setup + Chrome/Firefox load instructions (no Python needed)
+sliverback extensions install --extension-id <32-char-id>   # register zero-copy-paste auto-connect
 ```
 
-- **Daemon auth token:** Run `sliverback token` and paste it into the extension popup settings, **or** register the Chrome Native Messaging host for zero-copy-paste auto-connect across Chrome, Chromium, Brave, and Edge (Linux, macOS, and Windows):
-  ```bash
-  python3 extensions/chrome/native-host/install_native_host.py <32-char-extension-id>
-  # Optional flags: --browser chrome|chromium|brave|edge|all  --node /abs/path/to/node
-  ```
-  Apps that embed Sliverback register this same host under their own identity rather than copying it: `--host-name`, `--description`, `--home`, `--daemon` (their daemon entry), `--port`, `--own-daemon` (restart the daemon if it dies, stop it with the browser) and `--launcher NAME=COMMAND` (CLI launchers for the host's `developer-tools` operation). See `install_native_host.py --help`.
+- **Daemon auth token (pure Node native host or manual paste):** `sliverback extensions install --extension-id <32-char-id>` registers a pure-Node Native Messaging host (`~/.sliverback/native-host/dev.sliverback.host.{sh,bat}` -> `extensions/chrome/native-host/host.mjs`) across Chrome, Chromium, Brave, and Edge on Linux, macOS, and Windows with zero Python requirement. Or run `sliverback token` and paste it into the extension popup.
+  - From a git checkout, you can rebuild the bundles anytime with `sliverback extensions build` (`npm run build:extensions`).
+  - Apps that embed Sliverback can also register the shared Python host under their own identity via `extensions/chrome/native-host/install_native_host.py --help` (`--host-name`, `--description`, `--home`, `--daemon`, `--port`, `--own-daemon`, `--launcher`).
 - **CSS HMR-lite in both extensions:** Both Firefox (`browser.scripting.executeScript`) and Chrome (`chrome.scripting.executeScript`) hot-swap edited `<link rel="stylesheet">` tags (including bundler-hash-stem matches) without reloading the tab.
 - **Extension popup badges:** Both popups display per-site override counts, `redeployed` amber drift badges, and crimson `<N> err` error counts from `/v1/status`.
 - **Privacy policy:** See [`extensions/PRIVACY.md`](../extensions/PRIVACY.md).

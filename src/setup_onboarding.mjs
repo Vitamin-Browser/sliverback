@@ -17,7 +17,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectInstalledAgents, findBinaryInPath } from './agent_handoff.mjs';
+import { configureBrain, getBrainStatus, testBrainConnection } from './brain_config.mjs';
 import { discoverBrowserBinaries } from './browser_driver.mjs';
+import { resolveExtensionPaths } from './extensions_installer.mjs';
 import { getSliverbackHome, resolveSliverbackAuthToken } from './sliverback_store.mjs';
 import { loadSourceMedic, resolveSourceMedicConfig } from './sourcemedic_bridge.mjs';
 
@@ -48,10 +50,20 @@ export async function runSliverbackSetup({
   skillDir = '',
   sourcemedicUrl = '',
   sourcemedicApiKey = '',
+  tinker = false,
+  modelUrl = '',
+  model = '',
+  smeagolCheckpoint = '',
+  athelasCheckpoint = '',
+  apiKeyEnv = '',
   env = process.env,
   homeDir = os.homedir(),
   storeDir = null,
 } = {}) {
+  const resolvedHomeDir = path.resolve(homeDir || env.HOME || env.USERPROFILE || os.homedir());
+  const home = storeDir
+    ? path.resolve(storeDir)
+    : (env.SLIVERBACK_HOME ? path.resolve(env.SLIVERBACK_HOME) : path.join(resolvedHomeDir, '.sliverback'));
   const gitHelperPath = findBinaryInPath(['git-remote-sliverback'], { env }) || '';
   const gitHelperOk = Boolean(gitHelperPath);
 
@@ -84,8 +96,54 @@ export async function runSliverbackSetup({
   }
 
   const { chromium: chromeBin, firefox: firefoxBin } = discoverBrowserBinaries(env);
-  const agents = detectInstalledAgents({ env, homeDir });
+  const agents = detectInstalledAgents({ env, homeDir: resolvedHomeDir });
   const detectedIds = (agents.installed || []).map((a) => a.id);
+
+  let brainConfiguredNow = false;
+  if (tinker || modelUrl) {
+    configureBrain({
+      provider: tinker && !modelUrl ? 'tinker' : 'openai_compat',
+      url: modelUrl || '',
+      model,
+      smeagolCheckpoint,
+      athelasCheckpoint,
+      apiKeyEnv,
+      storeDir: home,
+      homeDir: resolvedHomeDir,
+      env,
+    });
+    brainConfiguredNow = true;
+  }
+  const brainStatus = getBrainStatus({ storeDir: home, homeDir: resolvedHomeDir, env });
+  const brainTest = (brainConfiguredNow || brainStatus.configured)
+    ? await testBrainConnection({ storeDir: home, homeDir: resolvedHomeDir, env, timeoutMs: 3000 })
+    : null;
+  const brain = {
+    configured: brainStatus.configured,
+    configuredNow: brainConfiguredNow,
+    configPath: brainStatus.configPath,
+    provider: brainStatus.config.provider,
+    model: brainStatus.config.model,
+    baseUrl: brainStatus.config.base_url,
+    smeagolCheckpoint: brainStatus.config.smeagol_checkpoint,
+    athelasCheckpoint: brainStatus.config.athelas_checkpoint,
+    apiKeyEnv: brainStatus.env.apiKeyEnv,
+    apiKeySet: brainStatus.env.apiKeySet,
+    healthy: brainTest ? Boolean(brainTest.ok) : null,
+    detail: brainTest ? brainTest.detail : 'Not configured yet (run `sliverback setup --tinker` or `sliverback setup --model-url <url>`).',
+    startCommand: brainTest?.startCommand || brainStatus.startCommand,
+  };
+
+  const extPaths = resolveExtensionPaths({ buildIfMissing: false });
+  const extensions = {
+    built: extPaths.built,
+    chrome: extPaths.chrome,
+    firefox: extPaths.firefox,
+    firefoxManifest: extPaths.firefoxManifest,
+    chromeZip: extPaths.chromeZip,
+    firefoxXpi: extPaths.firefoxXpi,
+    releasesUrl: extPaths.releasesUrl,
+  };
 
   const installedSkills = [];
   if (installSkill || skillDir) {
@@ -95,7 +153,7 @@ export async function runSliverbackSetup({
     const content = fs.readFileSync(SKILL_SRC, 'utf8');
     const targets = skillDir
       ? [{ agent: 'custom', path: path.join(path.resolve(skillDir), 'sliverback', 'SKILL.md') }]
-      : defaultSkillTargetsForAgents(detectedIds, homeDir);
+      : defaultSkillTargetsForAgents(detectedIds, resolvedHomeDir);
     for (const t of targets) {
       fs.mkdirSync(path.dirname(t.path), { recursive: true });
       fs.writeFileSync(t.path, content, 'utf8');
@@ -103,11 +161,15 @@ export async function runSliverbackSetup({
     }
   }
 
-  const home = getSliverbackHome(storeDir);
   const caCertPath = path.join(home, 'ca', 'ca.crt');
   const recommendations = [];
   if (!gitHelperOk) {
     recommendations.push(`Add git-remote-sliverback to PATH: export PATH="${BIN_DIR}:$PATH" (or run \`npm link\` in ${PKG_ROOT})`);
+  }
+  if (!brain.configured) {
+    recommendations.push('Optional: run `sliverback setup --tinker` or `sliverback setup --model-url <http://...>` to configure Smeagol-26B / Athelas-26B.');
+  } else if (brain.healthy === false) {
+    recommendations.push(`Brain config (${brain.provider}): ${brain.detail} — ${brain.startCommand}`);
   }
   if (!sourcemedic.configured) {
     recommendations.push('Optional: set SOURCEMEDIC_URL=https://... to enable SourceMedic AI identifier recovery.');
@@ -121,6 +183,14 @@ export async function runSliverbackSetup({
     recommendations.push('Run `sliverback setup --install-skill` to install Sliverback instructions into your coding agent skills folder.');
   }
 
+  const healthChecks = [
+    { id: 'git_helper', ok: gitHelperOk, detail: gitHelperOk ? gitHelperPath : 'not on PATH' },
+    { id: 'browsers', ok: Boolean(chromeBin || firefoxBin), detail: [chromeBin ? 'chromium' : null, firefoxBin ? 'firefox' : null].filter(Boolean).join(', ') || 'none' },
+    { id: 'extensions', ok: extensions.built, detail: extensions.built ? 'bundled dist ready' : 'not built' },
+    { id: 'brain', ok: brain.configured ? Boolean(brain.healthy) : true, detail: brain.configured ? `${brain.provider} (${brain.healthy ? 'ready' : brain.detail})` : 'default (unconfigured)' },
+  ];
+  const passCount = healthChecks.filter((c) => c.ok).length;
+
   return {
     ok: gitHelperOk || Boolean(chromeBin || firefoxBin),
     gitHelper: {
@@ -129,6 +199,8 @@ export async function runSliverbackSetup({
       bundledBinDir: BIN_DIR,
     },
     sourcemedic,
+    brain,
+    extensions,
     browsers: {
       chromium: chromeBin || null,
       firefox: firefoxBin || null,
@@ -137,6 +209,13 @@ export async function runSliverbackSetup({
     installedSkills,
     storeDir: home,
     localCaExists: fs.existsSync(caCertPath),
+    health: {
+      ok: passCount === healthChecks.length,
+      passed: passCount,
+      total: healthChecks.length,
+      checks: healthChecks,
+      summary: `${passCount}/${healthChecks.length} checks ready`,
+    },
     recommendations,
   };
 }

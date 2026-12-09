@@ -52,6 +52,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    env:
+      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -76,6 +79,20 @@ jobs:
       - run: npm ci
       - name: Build extension zips
         run: npm run build:extensions
+      - name: Sign Firefox extension via AMO (optional)
+        if: env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != ''
+        run: |
+          mkdir -p extensions/dist/signed
+          npx --yes web-ext sign \
+            --channel=unlisted \
+            --api-key="$AMO_JWT_ISSUER" \
+            --api-secret="$AMO_JWT_SECRET" \
+            --source-dir=extensions/dist/firefox \
+            --artifacts-dir=extensions/dist/signed
+      - name: Notice when AMO signing secrets are not configured
+        if: env.AMO_JWT_ISSUER == '' || env.AMO_JWT_SECRET == ''
+        run: |
+          echo "::notice::Skipping optional AMO signing for Firefox .xpi (AMO_JWT_ISSUER / AMO_JWT_SECRET secrets not configured)."
       - name: Publish with npm Trusted Publishing
         run: npm publish --access public --tag "$NPM_DIST_TAG"
       - name: Attach extension packages to the GitHub release
@@ -83,7 +100,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          assets=(extensions/dist/*.zip extensions/dist/*.xpi)
+          assets=(extensions/dist/*.zip extensions/dist/*.xpi extensions/dist/signed/*.xpi)
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             $([[ "$NPM_DIST_TAG" == next ]] && echo --prerelease) "${assets[@]}"
 

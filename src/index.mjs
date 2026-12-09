@@ -21,6 +21,8 @@ export * from './scoped_mitm_proxy.mjs';
 export * from './x509_certs.mjs';
 export * from './patch_share.mjs';
 export * from './setup_onboarding.mjs';
+export * from './brain_config.mjs';
+export * from './extensions_installer.mjs';
 export * from './browser_driver.mjs';
 export * from './agent_handoff.mjs';
 export * from './workspace_watcher.mjs';

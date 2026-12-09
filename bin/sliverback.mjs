@@ -44,6 +44,8 @@ import {
   isRemotePatchUrl,
 } from '../src/patch_share.mjs';
 import { runSliverbackSetup } from '../src/setup_onboarding.mjs';
+import { configureBrain, getBrainStatus, testBrainConnection } from '../src/brain_config.mjs';
+import { installExtensions, resolveExtensionPaths } from '../src/extensions_installer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -250,6 +252,8 @@ function positionalArgs(args, extraValueFlags = []) {
     '--width', '--height', '--steps-json', '--agent', '--task', '--dir', '--site',
     '--daemon', '--allow', '--ca-dir', '--mode', '--cluster-mode', '--change',
     '--url-filter', '--limit', '--range', '--include-hosts', '--skill-dir', '-m', '--message',
+    '--browser', '--extension-id', '--manifest-dir', '--provider', '--url', '--model',
+    '--model-url', '--smeagol-checkpoint', '--athelas-checkpoint', '--api-key-env',
   ]);
   const out = [];
   for (let i = 0; i < args.length; i++) {
@@ -493,7 +497,7 @@ Capture, clone & heal (auto-starts daemon if needed):
   sliverback heal [siteKey] [--sourcemedic-url <url>] [--mode auto|recovered|normalized]
 
 Browser delivery modes:
-  sliverback open [url] [--engine auto|chromium|firefox] [--headless] [--no-pill] [--profile <dir>]
+  sliverback open [url] [--engine auto|chromium|firefox] [--headless] [--no-pill] [--with-extension] [--profile <dir>]
   sliverback attach [list] [--port <n>] [--ws-url <ws://...>] [--user-data-dir <dir>]
   sliverback proxy [start|trust-ca|pac] [--port 18777] [--allow host1,host2]
 
@@ -521,9 +525,10 @@ Site lifecycle & coding-agent handoff:
   sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
   sliverback agents [--json]
   sliverback token                 (print the daemon token for the browser extensions)
-  sliverback setup [--install-skill] [--skill-dir <dir>] [--sourcemedic-url <url>] [--json]
+  sliverback brain [status|configure|test] [--provider tinker|openai|local] [--url <http://...>] [--model <name>] [--smeagol-checkpoint <uri>] [--athelas-checkpoint <uri>] [--json]
+  sliverback setup [--install-skill] [--skill-dir <dir>] [--tinker] [--model-url <url>] [--sourcemedic-url <url>] [--json]
   sliverback doctor [--json]
-  sliverback extensions [paths|build]
+  sliverback extensions [paths|install|build] [--browser chrome|firefox|all] [--extension-id <32-char-id>] [--json]
 `;
 }
 
@@ -986,11 +991,12 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
       engine,
       headless,
       showPill: !hasFlag(rest, '--no-pill'),
+      withExtension: hasFlag(rest, '--with-extension'),
       profileDir,
       daemonUrl: ensured.daemonUrl,
       daemonToken,
       onLog: (ev) => {
-        if (!asJson) process.stderr.write(`[sliverback:${ev.event}] ${ev.url || ev.siteKey || ''}\n`);
+        if (!asJson) process.stderr.write(`[sliverback:${ev.event}] ${ev.url || ev.siteKey || ev.detail || ''}\n`);
       },
     });
     if (asJson) {
@@ -999,12 +1005,14 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
         engine: session.engine,
         pid: session.pid,
         profileDir: session.profileDir,
+        extensionPath: session.extensionPath || null,
         wsUrl: session.wsUrl || null,
         url,
       }, null, 2));
     } else {
       console.log(`Opened managed ${session.engine} session (pid ${session.pid}) -> ${url}`);
       console.log(`  Profile: ${session.profileDir}`);
+      if (session.extensionPath) console.log(`  Extension: ${session.extensionPath}`);
       if (session.wsUrl) console.log(`  Endpoint: ${session.wsUrl}`);
       console.log('Live overrides and SSE auto-reload active. Press Ctrl+C to close.');
     }
@@ -1476,22 +1484,105 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     return 0;
   }
 
-  if (cmd === 'setup') {
-    const report = await runSliverbackSetup({
-      installSkill: hasFlag(rest, '--install-skill'),
-      skillDir: getFlag(rest, '--skill-dir', ''),
-      sourcemedicUrl: getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || ''),
-      sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || ''),
+  if (cmd === 'brain') {
+    const sub = pos[0] || 'status';
+    if (sub === 'status') {
+      const status = getBrainStatus();
+      emitResult(status, {
+        json,
+        summary: (d) => [
+          `Sliverback Brain Config (${d.configured ? d.configPath : 'not configured yet — showing defaults'}):`,
+          `  Provider:            ${d.config.provider}`,
+          `  Model:               ${d.config.model} (base: ${d.config.base_model})`,
+          d.config.base_url ? `  Base URL:            ${d.config.base_url}` : null,
+          `  API key env:         ${d.env.apiKeyEnv} (${d.env.apiKeySet ? 'set' : 'not set'})`,
+          `  Smeagol-26B Tinker:  ${d.config.smeagol_checkpoint}`,
+          `  Athelas-26B Tinker:  ${d.config.athelas_checkpoint}`,
+          `  HuggingFace LoRAs:   ${d.config.smeagol_hf_repo}, ${d.config.athelas_hf_repo}`,
+          `  Quick test/start:    ${d.startCommand}`,
+        ],
+      });
+      return 0;
+    }
+    if (sub === 'configure') {
+      let configured;
+      try {
+        configured = configureBrain({
+          provider: getFlag(rest, '--provider', ''),
+          url: getFlag(rest, '--url', '') || getFlag(rest, '--model-url', ''),
+          model: getFlag(rest, '--model', ''),
+          smeagolCheckpoint: getFlag(rest, '--smeagol-checkpoint', ''),
+          athelasCheckpoint: getFlag(rest, '--athelas-checkpoint', ''),
+          apiKeyEnv: getFlag(rest, '--api-key-env', ''),
+        });
+      } catch (err) {
+        throw new CliError(String(err?.message || err), {
+          exitCode: 2,
+          hint: 'Example: sliverback brain configure --provider tinker  |  sliverback brain configure --provider openai --url http://127.0.0.1:8000/v1',
+        });
+      }
+      emitResult(configured, {
+        json,
+        summary: (d) => [
+          `Saved brain config to ${d.configPath} (0600, no raw API keys stored):`,
+          `  Provider:    ${d.config.provider}`,
+          `  Model:       ${d.config.model}`,
+          d.config.base_url ? `  Base URL:    ${d.config.base_url}` : null,
+          `  API key env: ${d.env.apiKeyEnv} (${d.env.apiKeySet ? 'set' : 'not set'})`,
+          `  Next:        sliverback brain test`,
+        ],
+      });
+      return 0;
+    }
+    if (sub === 'test') {
+      const tested = await testBrainConnection();
+      emitResult(tested, {
+        json,
+        summary: (d) => [
+          `${d.ok ? 'OK' : 'NOT READY'} (${d.provider}): ${d.detail}`,
+          d.endpoint ? `  Endpoint: ${d.endpoint}` : null,
+          Array.isArray(d.models) && d.models.length ? `  Models:   ${d.models.slice(0, 8).join(', ')}` : null,
+          d.startCommand ? `  Command:  ${d.startCommand}` : null,
+        ],
+      });
+      return tested.ok ? 0 : 1;
+    }
+    throw new CliError(`Unknown brain subcommand: ${sub}`, {
+      exitCode: 2,
+      hint: 'Use: sliverback brain status | sliverback brain configure | sliverback brain test',
     });
+  }
+
+  if (cmd === 'setup') {
+    let report;
+    try {
+      report = await runSliverbackSetup({
+        installSkill: hasFlag(rest, '--install-skill'),
+        skillDir: getFlag(rest, '--skill-dir', ''),
+        sourcemedicUrl: getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || ''),
+        sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || ''),
+        tinker: hasFlag(rest, '--tinker'),
+        modelUrl: getFlag(rest, '--model-url', ''),
+        model: getFlag(rest, '--model', ''),
+        smeagolCheckpoint: getFlag(rest, '--smeagol-checkpoint', ''),
+        athelasCheckpoint: getFlag(rest, '--athelas-checkpoint', ''),
+        apiKeyEnv: getFlag(rest, '--api-key-env', ''),
+      });
+    } catch (err) {
+      throw new CliError(String(err?.message || err), { exitCode: 2 });
+    }
     if (asJson) {
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log('Sliverback Setup Check:');
       console.log(`  git-remote-sliverback: ${report.gitHelper.ok ? `OK (${report.gitHelper.path})` : 'NOT ON PATH'}`);
       console.log(`  SourceMedic backend:   ${report.sourcemedic.configured ? (report.sourcemedic.healthy ? `OK (${report.sourcemedic.baseUrl})` : `UNREACHABLE (${report.sourcemedic.detail})`) : 'not configured (built-in AST normalizer active)'}`);
+      console.log(`  Brain / models:        ${report.brain.configured ? `${report.brain.provider} (${report.brain.healthy ? 'ready' : report.brain.detail}) [${report.brain.configPath}]` : 'not configured (run `sliverback setup --tinker` or `--model-url <url>`)'}`);
       console.log(`  Chromium:              ${report.browsers.chromium || 'not found'}`);
       console.log(`  Firefox:               ${report.browsers.firefox || 'not found'}`);
       console.log(`  Detected agents:       ${report.agents.length ? report.agents.map((a) => a.id).join(', ') : 'none'}`);
+      console.log(`  Extensions (unpacked): Chrome=${report.extensions.chrome} | Firefox=${report.extensions.firefoxManifest}`);
+      console.log(`  Health summary:        ${report.health.summary}`);
       if (report.installedSkills.length) {
         console.log('  Installed SKILL.md:');
         for (const s of report.installedSkills) console.log(`    - [${s.agent}] ${s.path}`);
@@ -1567,27 +1658,66 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     if (sub === 'build') {
       return await runPassthrough(process.execPath, [path.join(PKG_ROOT, 'extensions', 'build.mjs')]);
     }
-    // The source folders need the shared core copied in, so only the built dist folders load unpacked.
-    const dist = path.join(PKG_ROOT, 'extensions', 'dist');
-    const built = fs.existsSync(path.join(dist, 'chrome', 'manifest.json')) && fs.existsSync(path.join(dist, 'firefox', 'manifest.json'));
+    if (sub === 'install') {
+      let res;
+      try {
+        res = installExtensions({
+          browser: getFlag(rest, '--browser', 'all'),
+          extensionId: getFlag(rest, '--extension-id', ''),
+          manifestDir: getFlag(rest, '--manifest-dir', ''),
+          buildIfMissing: true,
+        });
+      } catch (err) {
+        throw new CliError(String(err?.message || err), {
+          exitCode: 2,
+          hint: 'Usage: sliverback extensions install [--browser chrome|firefox|all] [--extension-id <32-char-id>] [--json]',
+        });
+      }
+      emitResult(res, {
+        json,
+        summary: (d) => {
+          const lines = [];
+          if (d.chrome) {
+            lines.push('Chrome / Chromium / Brave / Edge (pure Node.js native host — no Python required):');
+            lines.push(`  Unpacked path:       ${d.chrome.unpackedDir}`);
+            lines.push(`  Native host wrapper: ${d.chrome.wrapperPath}`);
+            if (d.chrome.manifestRegistered) {
+              for (const m of d.chrome.installedManifests) {
+                lines.push(`  Registered [${m.browser}]: ${m.manifestPath}`);
+              }
+            }
+            for (const step of d.chrome.steps) lines.push(`  ${step}`);
+          }
+          if (d.firefox) {
+            if (lines.length) lines.push('');
+            lines.push('Firefox:');
+            lines.push(`  Manifest path:       ${d.firefox.manifestPath}`);
+            for (const step of d.firefox.steps) lines.push(`  ${step}`);
+          }
+          return lines;
+        },
+      });
+      return 0;
+    }
+    if (sub !== 'paths') {
+      throw new CliError(`Unknown extensions subcommand: ${sub}`, {
+        exitCode: 2,
+        hint: 'Use: sliverback extensions paths | sliverback extensions install | sliverback extensions build',
+      });
+    }
     const info = {
-      built,
-      chrome: path.join(dist, 'chrome'),
-      firefox: path.join(dist, 'firefox'),
-      chromeZip: path.join(dist, 'sliverback-chrome.zip'),
-      firefoxXpi: path.join(dist, 'sliverback-firefox.xpi'),
-      privacyPolicy: path.join(PKG_ROOT, 'extensions', 'PRIVACY.md'),
-      chromeNativeHostInstaller: path.join(PKG_ROOT, 'extensions', 'chrome', 'native-host', 'install_native_host.py'),
-      ...(built ? {} : { hint: 'Run `sliverback extensions build` first.' }),
+      ...resolveExtensionPaths({ buildIfMissing: false }),
     };
+    if (!info.built) info.hint = 'Run `sliverback extensions build` first.';
     emitResult({ ok: true, data: info }, {
       json,
       summary: (d) => [
         d.built ? 'Load unpacked:' : 'Extensions are not built yet. Run: sliverback extensions build',
         `  Chrome/Edge/Brave:  ${d.chrome}   (chrome://extensions -> Developer mode -> Load unpacked)`,
-        `  Firefox:            ${d.firefox}/manifest.json   (about:debugging -> Load Temporary Add-on)`,
+        `  Firefox:            ${d.firefoxManifest}   (about:debugging -> Load Temporary Add-on)`,
         `Packages: ${d.chromeZip}, ${d.firefoxXpi}`,
-        `Then paste the daemon token (sliverback token) into the extension popup.`,
+        `Zero-copy-paste pairing (pure Node, no Python): sliverback extensions install`,
+        `Or run managed Chromium with the extension preloaded: sliverback open --with-extension`,
       ],
     });
     return 0;

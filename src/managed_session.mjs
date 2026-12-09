@@ -19,6 +19,7 @@ import {
 } from './browser_protocol.mjs';
 import { attachSliverbackCdp } from './cdp_interceptor.mjs';
 import { attachSliverbackFirefoxBidi } from './firefox_bidi_interceptor.mjs';
+import { resolveExtensionPaths } from './extensions_installer.mjs';
 import { ensurePrivateDirectory, getSliverbackHome } from './sliverback_store.mjs';
 
 const PROFILE_IN_USE_HINT = 'The browser profile may be in use by another browser window; close it or pass --profile <dir>.';
@@ -71,6 +72,7 @@ export async function openManagedBrowser({
   lookupOverride = null,
   autoReload = true,
   showPill = true,
+  withExtension = false,
   onLog = () => {},
 } = {}) {
   const requestedEngine = resolveRequestedEngine(engine);
@@ -100,6 +102,24 @@ export async function openManagedBrowser({
     }
   }
 
+  let extensionPath = null;
+  const chromiumArgs = ['--disable-background-networking'];
+  if (withExtension) {
+    if (chosenEngine === 'chromium') {
+      const extPaths = resolveExtensionPaths({ buildIfMissing: true });
+      if (!extPaths.built || !fs.existsSync(extPaths.chromeManifest)) {
+        throw new Error(`Bundled Chrome extension not found at ${extPaths.chrome}. Run \`sliverback extensions build\` first.`);
+      }
+      extensionPath = extPaths.chrome;
+      chromiumArgs.push(`--load-extension=${extensionPath}`);
+    } else {
+      onLog({
+        event: 'warning',
+        detail: '--with-extension loads unpacked extensions in Chromium only; for Firefox load extensions/dist/firefox/manifest.json in about:debugging.',
+      });
+    }
+  }
+
   let browser;
   try {
     browser = await launchBrowser({
@@ -109,7 +129,7 @@ export async function openManagedBrowser({
       profileDir: resolvedProfile,
       // Headless managed sessions (CI / containers) have always run Chromium with --no-sandbox.
       noSandbox: chosenEngine === 'chromium' && headless ? true : undefined,
-      args: chosenEngine === 'chromium' ? ['--disable-background-networking'] : [],
+      args: chosenEngine === 'chromium' ? chromiumArgs : [],
       startupTimeoutMs: 15_000,
       commandTimeoutMs: 15_000,
     });
@@ -160,6 +180,7 @@ export async function openManagedBrowser({
       pid: browser.pid,
       wsUrl: browser.wsUrl,
       profileDir: resolvedProfile,
+      ...(extensionPath ? { extensionPath } : {}),
       controller,
       browser,
       child: browser.child,

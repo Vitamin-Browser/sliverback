@@ -148,6 +148,7 @@ Choose the mode that matches how you browse. See [`docs/DELIVERY_MODES.md`](docs
 - **Managed persistent browser (default):**
   ```bash
   sliverback open                    # Chromium CDP (or --engine firefox for WebDriver BiDi)
+  sliverback open --with-extension   # managed Chromium with the bundled MV3 extension preloaded
   ```
 - **Attach to your running Chrome 144+ (`chrome://inspect/#remote-debugging`):**
   ```bash
@@ -158,15 +159,16 @@ Choose the mode that matches how you browse. See [`docs/DELIVERY_MODES.md`](docs
   sliverback proxy trust-ca          # generates ~/.sliverback/ca/ca.crt + prints trust command
   sliverback proxy start             # serves scoped PAC at http://127.0.0.1:18777/pac.js
   ```
-- **Standalone Firefox & Chrome MV3 extensions:**
-  ```bash
-  npm run build:extensions           # validates JS, generates icons, builds .xpi & .zip in extensions/dist/
-  sliverback token                   # prints daemon bearer token to paste in popup (or use native host)
-  ```
-  For zero-copy-paste auto-connect in Chrome/Chromium/Brave/Edge, register the optional Native Messaging host:
-  ```bash
-  python3 extensions/chrome/native-host/install_native_host.py <32-char-extension-id>
-  ```
+- **Standalone Firefox & Chrome MV3 extensions (zero git clone, zero Python required):**
+  - **Direct download from GitHub Releases:** grab [`sliverback-chrome.zip`](https://github.com/Vitamin-Browser/sliverback/releases/download/v0.1.0-alpha.5/sliverback-chrome.zip) or [`sliverback-firefox.xpi`](https://github.com/Vitamin-Browser/sliverback/releases/download/v0.1.0-alpha.5/sliverback-firefox.xpi) from the [latest release](https://github.com/Vitamin-Browser/sliverback/releases/latest) (including AMO-signed `.xpi` packages when published).
+  - **From the npm package (pure Node.js pairing):**
+    ```bash
+    sliverback extensions paths        # prints bundled unpacked Chrome & Firefox extension paths
+    sliverback extensions install      # creates pure-Node native host + prints 2-step Chrome & Firefox instructions
+    sliverback extensions install --extension-id <32-char-id>   # registers zero-copy-paste auto-connect for Chrome/Chromium/Brave/Edge
+    sliverback open --with-extension   # or launch managed Chromium with the bundled extension already loaded
+    ```
+    Manual token fallback anytime: `sliverback token` (paste into the extension popup).
 
 ---
 
@@ -187,6 +189,25 @@ Sliverback works with any coding agent (Claude Code, Codex, Antigravity, Cursor,
 
 - **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.
 - **Without a SourceMedic server**: Sliverback works out of the box using built-in Babel AST normalization and deterministic pre-naming.
+
+### Quick-Start: Configure Your Model Brain (`~/.sliverback/brain.json`)
+
+Connect Smeagol-26B and Athelas-26B in one command (saved to `0600` `~/.sliverback/brain.json` with env-var references only — never raw API keys):
+
+```bash
+# Option A: Public Tinker checkpoints (zero local GPU)
+sliverback setup --tinker
+export TINKER_API_KEY=<your-tinker-key>
+sliverback brain test
+
+# Option B: Local / vLLM / any OpenAI-compatible endpoint serving HuggingFace LoRAs
+sliverback setup --model-url http://127.0.0.1:8000/v1
+sliverback brain test
+
+# Inspect or customize checkpoints/provider anytime
+sliverback brain status
+sliverback brain configure --provider tinker --smeagol-checkpoint <uri> --athelas-checkpoint <uri>
+```
 
 ---
 

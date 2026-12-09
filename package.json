@@ -62,6 +62,8 @@
     "./certs": "./src/x509_certs.mjs",
     "./patch": "./src/patch_share.mjs",
     "./setup": "./src/setup_onboarding.mjs",
+    "./brain": "./src/brain_config.mjs",
+    "./extensions-installer": "./src/extensions_installer.mjs",
     "./handoff": "./src/agent_handoff.mjs",
     "./watcher": "./src/workspace_watcher.mjs",
     "./cli": "./bin/sliverback.mjs",
