@@ -170,9 +170,20 @@ Choose the mode that matches how you browse. See [`docs/DELIVERY_MODES.md`](docs
 
 ---
 
-## SourceMedic Integration
+## SourceMedic & Purpose-Built Models (Smeagol-26B + Athelas-26B)
 
-Sliverback uses [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable identifiers and Source Map v3 files across deploys (reusing prior recoveries so names stay stable when upstream redeploys).
+Sliverback works with any coding agent (Claude Code, Codex, Antigravity, Cursor, Aider) — and also ships with two open-weight LoRA models built specifically for the Sliverback harness on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B total / 3.4B active looped multimodal MoE, Apache 2.0):
+
+- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** — *"It'll jump in a lake of fire so you don't have to ~ thinks you're precious...."*
+  Focused on **frontend development, live web-assistant customization, and browser computer-use (CUA)** directly inside Sliverback: live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and high-resolution GUI grounding under hard-zero AST security guardrails (`90.0%` dual-engine OSS held-out pass, `100%` security pass on `eval_v3_clean`, `28.5%` single-shot `effort=0.0` on `ScreenSpot-Pro-200`). Continually updated as new champions clear the eval + security gate.
+- **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — Powers [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable variable/function/property names and byte-exact Source Map v3 files from minified and obfuscated production JS across deploys (`100%` valid maps across 42 Wide Bench profiles).
+
+### Two Ways to Get the Models
+
+| Model | Role in Sliverback | Option 1: HuggingFace (PEFT LoRA, local / vLLM / transformers) | Option 2: Public Tinker Checkpoint (zero local GPU) |
+| --- | --- | --- | --- |
+| **Smeagol-26B** | Frontend dev, web assistant & browser CUA | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | `tinker://983d67b8-3248-5256-b874-c9d10e18b9a2:train:0/sampler_weights/smeagol-26b-rl-v28-sampler` |
+| **Athelas-26B** | SourceMedic JS deobfuscation & Source Maps | [`Vitamin-Browser/athelas-26b`](https://huggingface.co/Vitamin-Browser/athelas-26b) | `tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b` |
 
 - **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.
 - **Without a SourceMedic server**: Sliverback works out of the box using built-in Babel AST normalization and deterministic pre-naming.
