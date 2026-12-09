@@ -3,6 +3,9 @@
  * Verify the package as users get it: `npm pack`, install the tarball into an empty project, then
  * run both bins and import every `exports` entry from the installed copy. Catches files missing
  * from package.json `files`, imports of devDependencies or sibling checkouts, and broken bins.
+ *
+ * Dependencies that are dev-linked (`npm run dev:link`) are packed from their checkouts and
+ * installed beside the tarball, so the smoke test also runs before a sibling release is published.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -23,10 +26,23 @@ try {
   const banned = packed[0].files.map((f) => f.path).filter((p) => /^(test|scripts|\.github)\/|\.dev-links\.json$|(^|\/)node_modules\//.test(p));
   if (banned.length) throw new Error(`tarball contains files that should not ship: ${banned.slice(0, 10).join(', ')}`);
 
+  // Dev-linked siblings, packed from their checkouts (possibly not on the registry yet).
+  const siblings = Object.keys(pkg.devLinks || {}).flatMap((name) => {
+    const linked = path.join(root, 'node_modules', ...name.split('/'));
+    let isLink = false;
+    try {
+      isLink = fs.lstatSync(linked).isSymbolicLink();
+    } catch {}
+    if (!isLink) return [];
+    const sib = JSON.parse(execFileSync(npm, ['pack', '--json', '--pack-destination', work], { cwd: fs.realpathSync(linked), encoding: 'utf8' }));
+    console.log(`dev-linked ${name}: installing ${sib[0].filename} from ${fs.realpathSync(linked)}`);
+    return [path.join(work, sib[0].filename)];
+  });
+
   const app = path.join(work, 'app');
   fs.mkdirSync(app);
   fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'pack-smoke', private: true, type: 'module' }));
-  execFileSync(npm, ['install', '--no-audit', '--no-fund', '--loglevel=error', tarball], { cwd: app, stdio: 'inherit' });
+  execFileSync(npm, ['install', '--no-audit', '--no-fund', '--loglevel=error', tarball, ...siblings], { cwd: app, stdio: 'inherit' });
 
   const installed = path.join(app, 'node_modules', ...pkg.name.split('/'));
   const failures = [];

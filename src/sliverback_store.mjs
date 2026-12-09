@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
 import { ingestLiveUrl } from './live_site_ingestor.mjs';
 import { threeWayAstMerge } from './ast_three_way_merge.mjs';
-import { normalizeJs, applyJsManifest, buildShippedMap } from './ast_transform.mjs';
+import { normalizeJs, applyJsManifest, buildShippedMap } from '@vitamin-browser/js-ast';
 import { normalizeCapturedScript, normalizeWarning } from './capture_normalizer.mjs';
 import { buildSymbolTableAndAgentsMd, integrateAgentPush, runPrePushVerificationGate } from './reverse_splice_engine.mjs';
 

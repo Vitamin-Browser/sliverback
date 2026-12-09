@@ -1,6 +1,6 @@
 /** Worker thread of `capture_normalizer.mjs`: normalizes one script per message. */
 import { parentPort } from 'node:worker_threads';
-import { normalizeJs, applyJsManifest } from './ast_transform.mjs';
+import { normalizeJs, applyJsManifest } from '@vitamin-browser/js-ast';
 import { deterministicPreName } from './deterministic_prenamer.mjs';
 
 parentPort.on('message', ({ id, job }) => {

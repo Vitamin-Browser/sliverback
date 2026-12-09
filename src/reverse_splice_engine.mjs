@@ -24,16 +24,14 @@
  */
 
 import * as parser from '@babel/parser';
-import traverseMod from '@babel/traverse';
 import MagicString from 'magic-string';
 import fs from 'node:fs';
 import path from 'node:path';
 import { scanPatchSecurity } from './ast_three_way_merge.mjs';
 import { rebuildWorkspaceOnce, bundleEntrySource } from './live_watch_loop.mjs';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
-import { BROWSER_GLOBALS, indexScopes } from './ast_transform.mjs';
-
-const traverse = traverseMod.default || traverseMod;
+// The engine's traverse: `numberScopes` matches its scopes against `indexScopes`' (one Babel copy).
+import { BROWSER_GLOBALS, indexScopes, traverse } from '@vitamin-browser/js-ast';
 
 /**
  * Parser options for a workspace file, by extension. `.js`/`.mjs`/`.cjs` are parsed exactly as a

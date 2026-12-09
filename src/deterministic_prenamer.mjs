@@ -22,7 +22,7 @@
 import * as parser from '@babel/parser';
 import traverseMod from '@babel/traverse';
 import * as t from '@babel/types';
-import { BROWSER_GLOBALS, RESERVED_AND_BUILTINS } from './ast_transform.mjs';
+import { BROWSER_GLOBALS, RESERVED_AND_BUILTINS } from '@vitamin-browser/js-ast';
 
 const traverse = traverseMod.default || traverseMod;
 

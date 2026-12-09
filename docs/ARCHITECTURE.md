@@ -16,7 +16,7 @@ flowchart TB
   subgraph Core["Core Engine (src/)"]
     S1["sliverback_store.mjs\nSnapshots · Publications · History"]
     S2["reverse_splice_engine.mjs\nMode C Gate · Mode A Splice · Mode B ESM"]
-    S3["ast_transform.mjs & ast_three_way_merge.mjs\nBabel Normalize · Scoped Maps · 3-Way AST Merge"]
+    S3["@vitamin-browser/js-ast & ast_three_way_merge.mjs\nBabel Normalize · Scoped Maps · 3-Way AST Merge"]
     S4["sourcemedic_bridge.mjs\n@vitamin-browser/sourcemedic Client"]
   end
 
@@ -177,4 +177,4 @@ Sliverback can also be imported directly in Node.js 22+ ESM projects:
 - `@vitamin-browser/sliverback/session`, `@vitamin-browser/sliverback/attach`, `@vitamin-browser/sliverback/firefox-bidi`, `@vitamin-browser/sliverback/proxy`, `@vitamin-browser/sliverback/certs`
 - `@vitamin-browser/sliverback/browser`, `@vitamin-browser/sliverback/watcher`, `@vitamin-browser/sliverback/patch`, `@vitamin-browser/sliverback/setup`, `@vitamin-browser/sliverback/handoff`
 
-`@vitamin-browser/sliverback/ast` is the single AST engine that downstream apps build on instead of keeping a copy: `normalizeJs`, `applyJsManifest` (scope-safe span edits that keep exported names and leave `eval`/`with` scopes alone), the scope primitives (`indexScopes`, `findEvalScopes`, `collectFreeGlobalsByScope`) and `buildShippedMap`. Analyses that do not belong in this package plug in through `hazards(ast)` (bindings that must keep their names, e.g. SourceMedic's `protectedRenameBindings`) and `extend(ctx)` (extra edits on the same pass, e.g. closure-shape property renames).
+The AST engine is its own package, [`@vitamin-browser/js-ast`](https://github.com/Vitamin-Browser/sourcemedic/tree/main/js-ast), shared by SourceMedic, Sliverback and Vitamin so none of them keeps a copy (`@vitamin-browser/sliverback/ast` re-exports it): `normalizeJs`, `applyJsManifest` (scope-safe span edits that keep exported names and leave `eval`/`with` scopes alone), the scope primitives (`indexScopes`, `findEvalScopes`, `collectFreeGlobalsByScope`) and `buildShippedMap`. Analyses that do not belong in this package plug in through `hazards(ast)` (bindings that must keep their names, e.g. SourceMedic's `protectedRenameBindings`) and `extend(ctx)` (extra edits on the same pass, e.g. closure-shape property renames).

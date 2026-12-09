@@ -8,7 +8,7 @@
 
 export * from './sliverback_store.mjs';
 export * from './reverse_splice_engine.mjs';
-export * from './ast_transform.mjs';
+export * from '@vitamin-browser/js-ast';
 export * from './ast_three_way_merge.mjs';
 export * from './sourcemedic_bridge.mjs';
 export * from './sliverback_daemon.mjs';
