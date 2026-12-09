@@ -1,6 +1,6 @@
 {
   "name": "@vitamin-browser/sliverback",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "A modern, agentic Greasemonkey: make the web your own. Treat any live website as a Git remote, recover readable source with SourceMedic, edit it with any coding agent, and git push live overrides straight into your browser.",
   "type": "module",
   "license": "MIT",
