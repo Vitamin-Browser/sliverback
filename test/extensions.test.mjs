@@ -858,7 +858,12 @@ test('manifests carry the permissions/min-version the code relies on and version
   assert.ok(chromeManifest.permissions.includes('alarms'), 'chrome: keep-alive alarm');
   assert.ok(ffManifest.permissions.includes('scripting'), 'firefox: CSS hot swap via scripting.executeScript');
   assert.ok(ffManifest.permissions.includes('alarms'), 'firefox: SSE watchdog');
-  assert.ok(parseFloat(ffManifest.browser_specific_settings.gecko.strict_min_version) >= 127, 'MV3 host permissions are granted at install from Firefox 127');
+  assert.ok(parseFloat(ffManifest.browser_specific_settings.gecko.strict_min_version) >= 140, 'AMO data_collection_permissions requires Firefox 140+');
+  assert.deepEqual(
+    ffManifest.browser_specific_settings.gecko.data_collection_permissions,
+    { required: ['none'] },
+    'firefox: AMO requires explicit data_collection_permissions declaration',
+  );
   assert.equal(chromeManifest.version, ffManifest.version);
   assert.equal(chromeManifest.version, pkg.version.replace(/[-+].*$/, ''), 'manifests carry the numeric core of the package version (prereleases ride in version_name)');
 });
