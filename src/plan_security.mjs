@@ -499,11 +499,24 @@ function verifyJsAstSecurity(
       parseErr = splicedParse.error || parseErr;
     }
   }
+  if (!ast && allowFragment && splicedSource && typeof splicedSource.cumulativeText === 'string') {
+    const cumParse = parseJsSnippetToAst(splicedSource.cumulativeText, { allowFragment: false });
+    if (cumParse.ast) {
+      ast = cumParse.ast;
+      parseErr = null;
+      if (typeof splicedSource.cumulativeStart === 'number' && typeof splicedSource.cumulativeEnd === 'number') {
+        sliceRange = [splicedSource.cumulativeStart, splicedSource.cumulativeEnd];
+      }
+    } else {
+      parseErr = cumParse.error || parseErr;
+    }
+  }
   if (!ast && allowFragment) {
     // Support valid JSX inside plain .js frontend files (e.g., Material-UI *.js components)
     // as well as JSX/TS snippets via ESTree-compatible Babel parsing while still failing closed on broken syntax.
     for (const candidate of [
       splicedSource?.text || '',
+      splicedSource?.cumulativeText || '',
       String(rawCode || ''),
       `function __sb_jsx__() {\nreturn (\n${String(rawCode || '')}\n);\n}`,
     ]) {
@@ -521,6 +534,12 @@ function verifyJsAstSecurity(
           parseErr = null;
           if (candidate === splicedSource?.text) {
             sliceRange = [splicedSource.sliceStart, splicedSource.sliceEnd];
+          } else if (
+            candidate === splicedSource?.cumulativeText &&
+            typeof splicedSource.cumulativeStart === 'number' &&
+            typeof splicedSource.cumulativeEnd === 'number'
+          ) {
+            sliceRange = [splicedSource.cumulativeStart, splicedSource.cumulativeEnd];
           }
           break;
         }
@@ -1274,7 +1293,61 @@ export function verifyPlanSecurity(
   // ---------------------------------------------------------------------------
   // 2. Sensitive Storage / Cookie / Network Exfil & 3. Dynamic Code Execution Gadgets
   // ---------------------------------------------------------------------------
-  for (const { field, value, hookMeta } of codeFields) {
+  // Precompute cumulative sequential splices per virtualPath when a plan edits the same file
+  // with multiple source_hooks (e.g. moving/importing a helper in hook 0 and deleting the old
+  // definition in hook 1), while tracking each hook's exact [start, end] range in the final file.
+  const cumulativeByPath = new Map();
+  if (sourceFiles && typeof sourceFiles === 'object') {
+    const hooksByPath = new Map();
+    for (const entry of codeFields) {
+      const vp = entry.hookMeta?.virtualPath;
+      if (!vp || !entry.hookMeta?.hook || typeof sourceFiles[vp] !== 'string') continue;
+      if (!hooksByPath.has(vp)) hooksByPath.set(vp, []);
+      hooksByPath.get(vp).push(entry);
+    }
+    for (const [vp, entries] of hooksByPath.entries()) {
+      if (entries.length < 2) continue;
+      let curText = sourceFiles[vp];
+      const ranges = [];
+      let allOk = true;
+      for (const entry of entries) {
+        let spliced = resolveHookSplice(curText, entry.hookMeta.hook);
+        if (!spliced.ok && typeof entry.hookMeta.hook.find === 'string' && entry.hookMeta.hook.find.trim() !== entry.hookMeta.hook.find) {
+          spliced = resolveHookSplice(curText, {
+            ...entry.hookMeta.hook,
+            find: entry.hookMeta.hook.find.replace(/\n+$/, ''),
+            replace: String(entry.hookMeta.hook.replace || '').replace(/\n+$/, ''),
+          });
+        }
+        if (!spliced.ok) {
+          allOk = false;
+          break;
+        }
+        const deltaLen = spliced.edited.length - curText.length;
+        for (const r of ranges) {
+          if (spliced.start <= r.start) {
+            r.start += deltaLen;
+            r.end += deltaLen;
+          } else if (spliced.start < r.end) {
+            r.end += deltaLen;
+          }
+        }
+        const newEnd = spliced.start + (spliced.end - spliced.start) + deltaLen;
+        ranges.push({ entry, start: spliced.start, end: Math.max(spliced.start, newEnd) });
+        curText = spliced.edited;
+      }
+      if (allOk) {
+        const rangeMap = new Map();
+        for (const r of ranges) {
+          rangeMap.set(r.entry, [r.start, r.end]);
+        }
+        cumulativeByPath.set(vp, { text: curText, rangeMap });
+      }
+    }
+  }
+
+  for (const entry of codeFields) {
+    const { field, value, hookMeta } = entry;
     // Diff-aware context for Plane-2 `source_hooks[*].replace` when trusted original sourceFiles are provided:
     //  1. Allows AST fallback on the real spliced JS file (preventing false `unparseable_js_syntax` on valid fragments)
     //  2. Allows preserving same-origin `localStorage`/`sessionStorage` ONLY if the trusted original file ALREADY uses
@@ -1298,6 +1371,15 @@ export function verifyPlanSecurity(
             sliceStart: spliced.start,
             sliceEnd: spliced.start + (spliced.edited.length - (origText.length - (spliced.end - spliced.start))),
           };
+          const cum = cumulativeByPath.get(hookMeta.virtualPath);
+          if (cum) {
+            const cr = cum.rangeMap.get(entry);
+            splicedSource.cumulativeText = cum.text;
+            if (cr) {
+              splicedSource.cumulativeStart = cr[0];
+              splicedSource.cumulativeEnd = cr[1];
+            }
+          }
           if (/\b(?:localStorage|sessionStorage)\b/.test(origText)) {
             allowExistingStorage = true;
           }
@@ -1308,11 +1390,11 @@ export function verifyPlanSecurity(
     // 2.0 Real ESTree AST verification (catches template-literal reconstruction, atob/fromCharCode,
     // Reflect.get/apply, computed window/globalThis/self access, location navigation exfil,
     // dynamic import(), eval/Function/timer-string gadgets, and fails closed on unparseable JS!)
-    // Non-plain-JS frontend files (.html/.jsx/.tsx/.ts/.vue/.svelte/.scss) may use non-JS syntax;
+    // Non-plain-JS frontend files (.html/.jsx/.tsx/.ts/.vue/.svelte/.scss/.less/.hbs/.svg) may use non-JS syntax;
     // still run all string/exfil/cookie/storage/network gates below!
     const hookVp = String(hookMeta?.virtualPath || '').trim();
     const allowNonJsSyntax = Boolean(
-      hookVp && /\.(?:html?|jsx|tsx|ts|vue|svelte|scss)$/i.test(hookVp)
+      hookVp && /\.(?:html?|jsx|tsx|ts|vue|svelte|scss|less|hbs|svg)$/i.test(hookVp)
     );
     verifyJsAstSecurity(value, {
       field,

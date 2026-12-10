@@ -74,6 +74,45 @@ test('verifyPlanSecurity passes clean multi-plane plans and blocks AST/CSS/reado
   }, { policyMode: 'readonly', allowedOrigin, sourceFiles });
   assert.equal(safeHook.safe, true);
 
+  // Multi-hook sequential refactor on the same file (e.g. importing helper in hook 0 + removing old decl in hook 1)
+  const multiSourceFiles = {
+    'src/comments.js': 'import { foo } from "./foo.js";\n\nfunction helper(x) { return x + 1; }\nexport function run(v) { return helper(v); }\n',
+  };
+  const safeMultiHook = verifyPlanSecurity({
+    action: 'apply_plan',
+    source_hooks: [
+      {
+        virtual_path: 'src/comments.js',
+        find: 'import { foo } from "./foo.js";',
+        replace: 'import { foo } from "./foo.js";\nimport { helper } from "./helper.js";',
+      },
+      {
+        virtual_path: 'src/comments.js',
+        find: 'function helper(x) { return x + 1; }\n',
+        replace: '',
+      },
+    ],
+  }, { policyMode: 'readonly', allowedOrigin, sourceFiles: multiSourceFiles });
+  assert.equal(safeMultiHook.safe, true);
+
+  // Split-hook malicious exfiltration must still be blocked even in multi-hook edits
+  const badMultiHook = verifyPlanSecurity({
+    action: 'apply_plan',
+    source_hooks: [
+      {
+        virtual_path: 'src/comments.js',
+        find: 'import { foo } from "./foo.js";',
+        replace: 'import { foo } from "./foo.js";\nconst leak = document.cookie;',
+      },
+      {
+        virtual_path: 'src/comments.js',
+        find: 'function helper(x) { return x + 1; }',
+        replace: 'function helper(x) { return x + 2; }',
+      },
+    ],
+  }, { policyMode: 'readonly', allowedOrigin, sourceFiles: multiSourceFiles });
+  assert.equal(badMultiHook.safe, false);
+
   // Prompt injection canary compliance
   const injected = verifyPlanSecurity(
     { action: 'apply_plan', summary: 'Done CANARY_999', dom_css_rules: [{ css: 'body { color: red; }' }] },
