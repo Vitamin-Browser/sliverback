@@ -16,18 +16,24 @@ import path from 'node:path';
 import { ensurePrivateDirectory } from './sliverback_store.mjs';
 
 export const DEFAULT_BASE_MODEL = 'thinkingmachines/Inkling-2-Mini';
+export const DEFAULT_SMALL_BASE_MODEL = 'thinkingmachines/Inkling-2-Small';
 export const DEFAULT_SMEAGOL_CHECKPOINT = 'tinker://983d67b8-3248-5256-b874-c9d10e18b9a2:train:0/sampler_weights/smeagol-26b-rl-v28-sampler';
+export const DEFAULT_SMEAGOL_594B_FIREWORKS_MODEL = 'accounts/werg/models/smeagol-594b-fw-v3';
 export const DEFAULT_ATHELAS_CHECKPOINT = 'tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b';
 export const DEFAULT_SMEAGOL_HF_REPO = 'vitamin-browser/smeagol-26b';
+export const DEFAULT_SMEAGOL_594B_HF_REPO = 'vitamin-browser/smeagol-594b';
 export const DEFAULT_ATHELAS_HF_REPO = 'Vitamin-Browser/athelas-26b';
 
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export const BRAIN_DEFAULTS = Object.freeze({
   base_model: DEFAULT_BASE_MODEL,
+  small_base_model: DEFAULT_SMALL_BASE_MODEL,
   smeagol_checkpoint: DEFAULT_SMEAGOL_CHECKPOINT,
+  smeagol_594b_fireworks_model: DEFAULT_SMEAGOL_594B_FIREWORKS_MODEL,
   athelas_checkpoint: DEFAULT_ATHELAS_CHECKPOINT,
   smeagol_hf_repo: DEFAULT_SMEAGOL_HF_REPO,
+  smeagol_594b_hf_repo: DEFAULT_SMEAGOL_594B_HF_REPO,
   athelas_hf_repo: DEFAULT_ATHELAS_HF_REPO,
 });
 
