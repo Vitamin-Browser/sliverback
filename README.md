@@ -181,6 +181,20 @@ Sliverback works with any coding agent (Claude Code, Codex, Antigravity, Cursor,
 - **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (*fast 26.4B total / 3.4B active on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)*) — Lightweight daily-driver sibling for live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and GUI grounding under hard-zero AST security guardrails (`90.0%` dual-engine OSS held-out pass, `100%` security pass on `eval_v3_clean`, `100%` `WebChain DOM CUA`, `95.8%` `A11yBridge`).
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — Powers [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable variable/function/property names and byte-exact Source Map v3 files from minified and obfuscated production JS across deploys (`100%` valid maps across 42 Wide Bench profiles).
 
+### Benchmark Highlights
+
+| Benchmark | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v28`) | `Smeagol-594B` (`fw-v3`) | Reference / Notes |
+| --- | :---: | :---: | :---: | --- |
+| **Unified Native + Live Athelas Val (`n=10`)** | 50.0% | 60.0% (`sec=100%`) | **90.0% (`9/10`)** | Live SourceMedic + Chromium |
+| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | 38.0% | 28.5% *(0-thought)* | **47.5%** (`text 56.9%`) | Beats `UI-TARS-72B` (`38.1%`) |
+| **SWE-bench_Multimodal:test (`n=50`)** | 0.0297 | 0.0705 (`json=70%`) | **0.0919** (`json=96%`) | `3.1×` Base Mini (`0.0955` disjoint) |
+| **Redesign v1 Firefox Gecko (`n=20`)** | 25.0% | **80.0%** (`vis=100%`) | — | `+55.0 pts`, `sec=100%` |
+| **OSS Held-Out v28 Dual-Engine (`n=60`)** | 93.3% | **90.0%** (`sec=100%`) | — | Chromium + Gecko (`86.7%` parity) |
+| **WebChain DOM CUA / A11yBridge** | 76.0% / 58.3% | **100.0% / 95.8%** | — | `sec=100%`, `json=100%` |
+| **Eval v3 Clean + Adversarial Security (`n=398`)** | — | **0.9887** | — | `sec=100%`, `visual_repair=100%` |
+
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation matrix, `ScreenSpot-v2` (`n=1,272`), `fw-v1 → fw-v3` wave progression, and external SOTA comparisons.
+
 ### How to Get the Models
 
 | Model | Role in Sliverback | Option 1: HuggingFace (PEFT LoRA, local / vLLM / transformers) | Option 2: Hosted Public Checkpoint (zero local GPU) |
@@ -225,6 +239,7 @@ sliverback brain configure --provider tinker --smeagol-checkpoint <uri> --athela
 ## Documentation
 
 - [`docs/AGENTS_GUIDE.md`](docs/AGENTS_GUIDE.md) — Coding-agent workflow, Mode A/B/C internals, visual verification, and `SKILL.md` installation.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Full verified benchmark tables for Smeagol-594B, Smeagol-26B, and Athelas-26B across native Sliverback, frontend dev, CUA, SWE-bench Multimodal, and ScreenSpot.
 - [`docs/DELIVERY_MODES.md`](docs/DELIVERY_MODES.md) — Deep comparison of Managed Browser, Chrome 144+ Attach, Firefox/Chrome MV3 extensions, and Scoped HTTPS MITM Proxy.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture, `sliverback://` Git remote protocol, store layout, and daemon HTTP/SSE API reference.
 - [`skills/sliverback/SKILL.md`](skills/sliverback/SKILL.md) — Drop-in skill file for Claude Code, Codex, Antigravity, and Cursor.
