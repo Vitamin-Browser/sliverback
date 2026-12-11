@@ -165,10 +165,13 @@ export function deterministicPreName(normalizedCode, { filename = '' } = {}) {
       programGlobals ??= new Set(Object.keys(p.scope?.getProgramParent()?.globals || {}));
     },
     VariableDeclarator(p) {
-      const sid = scopeToId.get(p.scope);
-      if (!sid) return;
       const { id, init } = p.node;
       if (!init) return;
+      // Key the rename by the scope that owns the binding: a `var` inside an if/for/catch block lives in the
+      // enclosing function scope, which is where applyJsManifest looks it up.
+      const firstName = t.isIdentifier(id) ? id.name : (t.isArrayPattern(id) && t.isIdentifier(id.elements[0]) ? id.elements[0].name : null);
+      const sid = scopeToId.get((firstName && p.scope.getBinding(firstName)?.scope) || p.scope);
+      if (!sid) return;
 
       // 1. esbuild runtime preamble aliases (`var r = Object.create`, `var o = Object.defineProperty`, etc.)
       if (t.isIdentifier(id)) {

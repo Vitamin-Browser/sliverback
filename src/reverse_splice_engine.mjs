@@ -805,15 +805,27 @@ export function spliceIntoProductionBundle(rawProductionCode, reverseMappedCode,
     const k = getStmtKey(st);
     const snippet = reverseMappedCode.slice(st.start, st.end);
     const changedVsBase = !baseByKey.has(k) || baseByKey.get(k) !== snippet;
-    if (k && changedVsBase && prodMultiVarKeys.has(k)) {
-      touchesMultiVar = true;
-      break;
+    if (k && prodMultiVarKeys.has(k)) {
+      // `var a=1,b=2` in production is `var a = 1; var b = 2;` once normalized. Unchanged halves are already in
+      // the bundle (re-appending them would re-run initializers); a changed half can't be spliced by key.
+      if (changedVsBase) {
+        touchesMultiVar = true;
+        break;
+      }
+      continue;
     }
     if (k && prodKeys.has(k)) {
       if (changedVsBase) {
         revByKey.set(k, snippet);
       }
     } else if (k && !prodKeys.has(k)) {
+      if (baseByKey.has(k)) {
+        // Present at capture time but not addressable in the production bundle: unchanged means it is still
+        // there in another shape; changed means it can only be delivered by the whole-file fallback.
+        if (!changedVsBase) continue;
+        touchesMultiVar = true;
+        break;
+      }
       // Brand-new helper added by coding agent!
       newExtraStmts.push(snippet);
     }
@@ -1291,7 +1303,7 @@ export async function integrateAgentPush({
       const pageEntry = Object.entries(assetMap || {}).find(([, vp]) => vp === 'index.html');
       if (pageEntry && typeof indexHtml === 'string') {
         const tag = `<script>${bundled.code.replace(/<\/script/gi, '<\\/script')}</script>`;
-        const body = /<\/body>/i.test(indexHtml) ? indexHtml.replace(/<\/body>(?![\s\S]*<\/body>)/i, `${tag}</body>`) : indexHtml + tag;
+        const body = /<\/body>/i.test(indexHtml) ? indexHtml.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${tag}</body>`) : indexHtml + tag;
         urlOverrides[pageEntry[0]] = { virtualPath: 'index.html', body, contentType: contentTypeFor('index.html'), changed: true, integrationMode: 'mode_b_esm_rebundle' };
       }
     }

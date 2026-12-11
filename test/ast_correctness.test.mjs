@@ -14,7 +14,7 @@ import {
   runPrePushVerificationGate,
   integrateAgentPush,
 } from '../src/reverse_splice_engine.mjs';
-import { scanPatchSecurity } from '../src/ast_three_way_merge.mjs';
+import { scanPatchSecurity, threeWayAstMerge } from '../src/ast_three_way_merge.mjs';
 import { buildWasmHotSwapShim } from '../src/wasm_hotswap.mjs';
 import { rebuildWorkspaceOnce } from '../src/live_watch_loop.mjs';
 
@@ -403,4 +403,73 @@ test('M: shipped map aligns tokens even when normalization changes the token cou
   // Without a readable map, token streams that do not align yield no map rather than a wrong one.
   const none = buildShippedMap({ shipped, file: 'x.js', modules: [{ path: 'src/x.js', code: applied.code }] });
   assert.equal(none.map, null);
+});
+
+// ---------------------------------------------------------------- regressions
+
+test('Mode A splice keeps comma-joined declarations in place instead of re-appending them', () => {
+  for (const raw of [
+    'var e=document.getElementById("checkout-form"),n=0;function g(){return e}',
+    'const a=1,b=2;function f(){return a}',
+  ]) {
+    const base = normalizeJs(raw).code;
+    const edited = base.replace(/return (\w+);/, 'return [$1];');
+    assert.notEqual(edited, base);
+    const rev = reverseMapEditedJs(edited, {}, {}, { baseCode: base, file: 'a.js' }).code;
+    const baseRev = reverseMapEditedJs(base, {}, {}, { baseCode: base, file: 'a.js' }).code;
+    const r = spliceIntoProductionBundle(raw, rev, { baseReverseMappedCode: baseRev });
+    assert.equal(r.ok, true);
+    const head = raw.slice(0, raw.indexOf(';') + 1);
+    assert.ok(r.code.startsWith(head), r.code);
+    assert.equal(r.code.split(head.slice(0, 5)).length - 1, 1, `declarations re-appended:\n${r.code}`);
+    assert.doesNotThrow(() => new vm.Script(r.code));
+  }
+});
+
+test('three-way merge keeps $ patterns literal and carries an upstream rename into the user edit', () => {
+  const base = 'function f() {\n  const a = 1;\n  const b = 2;\n}\n';
+  const right = 'function f() {\n  const a = 1;\n  const b = 3;\n}\n';
+  for (const lit of ['"$$typeof"', '"$&!"', '"$\'"', '"$`"']) {
+    const left = base.replace('const a = 1', () => `const a = ${lit}`);
+    const m = threeWayAstMerge(base, left, right);
+    assert.equal(m.clean, true);
+    assert.ok(m.merged_code.includes(`const a = ${lit};`) && m.merged_code.includes('const b = 3;'), m.merged_code);
+  }
+
+  const renamed = threeWayAstMerge(
+    'function a(n){return n?a(n-1):0}\na(3);\n',
+    'function a(n){return n?a(n-1):1}\na(3);\n',
+    'function b(n){return n?b(n-1):0}\nb(3);\n',
+  );
+  assert.equal(renamed.clean, true);
+  assert.doesNotMatch(renamed.merged_code, /\ba\(/, renamed.merged_code);
+  const ctx = vm.createContext({});
+  vm.runInContext(`${renamed.merged_code}\nglobalThis.out = b(3);`, ctx);
+  assert.equal(ctx.out, 1, 'user edit kept under the new name');
+
+  // The new name is already taken inside the user's version: conflict instead of a dangling reference.
+  const clash = threeWayAstMerge('function a(){return 1}\na();\n', 'function a(){const b=2;return b}\na();\n', 'function b(){return 1}\nb();\n');
+  assert.equal(clash.clean, false);
+});
+
+test('new modules inlined into index.html keep $ patterns literal', async (t) => {
+  const html = '<!doctype html><html><head><title>t</title></head><body><p>hi</p></body></html>';
+  const res = await integrateAgentPush({
+    siteKey: 'k', baseFiles: { 'index.html': html },
+    editedFiles: { 'index.html': html, 'src/new.js': 'globalThis.k = ["a$$b", "$&", "$\'"];\n' },
+    symbolTable: { files: {}, global_reverse: {} }, rawAssetsByUrl: {}, assetMap: { 'https://app.test/': 'index.html' }, ...tmpDirs(t),
+  });
+  assert.equal(res.ok, true, JSON.stringify(res.gate?.diagnostics));
+  const body = res.overrides['https://app.test/'].body;
+  assert.ok(body.includes('"a$$b"') && body.includes('"$&"'), body);
+  assert.ok(body.trimEnd().endsWith('</body></html>'), body);
+});
+
+test('prenamer keys a block-level var by its function scope so the rename applies', () => {
+  const norm = normalizeJs('function f(x){if(x){var e=document.getElementById("checkout-form");e.focus()}return e}').code;
+  const pre = deterministicPreName(norm, { filename: 'a.js' }).pre_renames;
+  const applied = applyJsManifest(norm, pre, { virtualPath: 'a.js' });
+  assert.ok(applied.ok, applied.error);
+  assert.doesNotMatch(applied.code, /\be\b/, applied.code);
+  assert.match(applied.code, /return checkoutForm;/);
 });

@@ -231,6 +231,41 @@ function untouched(r, b) {
   return r.canonical === b.canonical || (Boolean(r.fp && b.fp) && r.fp.alpha === b.fp.alpha);
 }
 
+// The binding a top-level declaration introduces (`function a`, `class A`, `const a = ...`, optionally
+// exported), or null.
+function declaredBindingName(node) {
+  let n = node;
+  if (t.isExportNamedDeclaration(n) && n.declaration) n = n.declaration;
+  if ((t.isFunctionDeclaration(n) || t.isClassDeclaration(n)) && n.id) return n.id.name;
+  if (t.isVariableDeclaration(n) && n.declarations.length === 1 && t.isIdentifier(n.declarations[0].id)) {
+    return n.declarations[0].id.name;
+  }
+  return null;
+}
+
+// Rename the top-level binding `from` to `to` in `code` (declaration and every reference), or null when
+// that isn't clean (no such binding, or `to` is already bound somewhere in the code).
+function renameTopLevelBinding(code, from, to) {
+  try {
+    const ast = parser.parse(code, PARSE_OPTS);
+    let renamed = false;
+    traverse(ast, {
+      Program(path) {
+        let clash = path.scope.hasOwnBinding(to);
+        path.traverse({ Scope(p) { if (p.scope.hasOwnBinding(to)) clash = true; } });
+        if (!clash && path.scope.hasOwnBinding(from)) {
+          path.scope.rename(from, to);
+          renamed = true;
+        }
+        path.stop();
+      },
+    });
+    return renamed ? prettyPrint(ast.program.body.length === 1 ? ast.program.body[0] : ast.program) : null;
+  } catch {
+    return null;
+  }
+}
+
 // What a declaration's body is, for merging inside it: a function's statements or a class's
 // members. `{kind, nodes, holder}`: `holder(clone)` is the clone's body node to fill.
 function bodyOf(node) {
@@ -279,7 +314,9 @@ function mergeInside(b, l, r, key, depth) {
   const body = merged.parts.join(bb.kind === 'class' ? '\n\n' : '\n');
   const line = header.split('\n').find((x) => x.includes(PLACEHOLDER)) || PLACEHOLDER;
   const indent = line.match(/^\s*/)[0];
-  const text = header.replace(line, body.split('\n').map((x) => (x ? indent + x : x)).join('\n'));
+  const indented = body.split('\n').map((x) => (x ? indent + x : x)).join('\n');
+  // Function replacer: the merged body is site code, and `$$` / `$&` / `$'` in it must stay literal.
+  const text = header.replace(line, () => indented);
   return { text, conflicts: merged.conflicts, stats: merged.stats };
 }
 
@@ -336,8 +373,21 @@ function mergeLists(B, L, R, depth = 0, prefix = '') {
     if (l && r) {
       if (l.canonical === r.canonical) { parts.push(r.pretty); stats.unchanged++; continue; }
       if (b && l.canonical === b.canonical) { parts.push(r.pretty); stats.auto_upstream++; continue; }
-      // Upstream didn't touch it (or only renamed): the user's version stands.
-      if (b && untouched(r, b)) { parts.push(l.pretty); stats.preserved_user++; continue; }
+      // Upstream didn't touch it (or only renamed): the user's version stands. If upstream renamed the
+      // declared binding itself, Right's other statements now use the new name, so carry the rename into
+      // the user's version, or conflict when that isn't clean (keeping the old name would leave a dangling
+      // reference in an otherwise "clean" merge).
+      if (b && untouched(r, b)) {
+        const baseName = declaredBindingName(b.node);
+        const rightName = declaredBindingName(r.node);
+        if (!baseName || !rightName || baseName === rightName) { parts.push(l.pretty); stats.preserved_user++; continue; }
+        const renamed = declaredBindingName(l.node) === baseName ? renameTopLevelBinding(l.pretty, baseName, rightName) : null;
+        if (renamed) { parts.push(renamed); stats.preserved_user++; continue; }
+        conflicts.push({ id, kind: 'modify_rename', base: b.pretty, left: l.pretty, right: r.pretty });
+        parts.push(`/* <<<<<<< USER (user/mods) [${id}] */\n${l.pretty}\n/* ======= */\n${r.pretty}\n/* >>>>>>> UPSTREAM (upstream@v2) [${id}] */`);
+        stats.conflicts++;
+        continue;
+      }
       const inside = b ? mergeInside(b, l, r, k, depth) : null;
       if (inside) {
         parts.push(inside.text);
