@@ -399,7 +399,14 @@ class ProtocolConnection {
     if (typeof globalThis.WebSocket !== 'function') {
       throw codedError('ws_connect_failed', 'ws_connect_failed: Node 22+ built-in WebSocket is required');
     }
-    const ws = new WebSocket(this.wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(this.wsUrl);
+    } catch (err) {
+      // A malformed URL (e.g. a half-written DevToolsActivePort) throws synchronously; keep the
+      // documented error code so callers' retry/fallback logic still applies.
+      throw codedError('ws_connect_failed', `ws_connect_failed: ${err?.message || err} ${this.wsUrl}`);
+    }
     this.ws = ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

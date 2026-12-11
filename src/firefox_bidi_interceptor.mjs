@@ -80,16 +80,23 @@ export async function attachSliverbackFirefoxBidi({
   const ownsConnection = !connection;
   const bidi = connection || await new BidiConnection(wsUrl, { commandTimeoutMs: 15_000 }).connect(10_000);
 
-  if (!bidi.sessionId) await bidi.send('session.new', { capabilities: {} });
-  await bidi.send('session.subscribe', {
-    events: ['network.beforeRequestSent', 'browsingContext.load', 'log.entryAdded'],
-  });
+  let activeContext = null;
+  try {
+    if (!bidi.sessionId) await bidi.send('session.new', { capabilities: {} });
+    await bidi.send('session.subscribe', {
+      events: ['network.beforeRequestSent', 'browsingContext.load', 'log.entryAdded'],
+    });
 
-  const tree = await bidi.send('browsingContext.getTree', {});
-  let activeContext = tree?.contexts?.[0]?.context || null;
-  if (!activeContext) {
-    const created = await bidi.send('browsingContext.create', { type: 'tab' });
-    activeContext = created.context;
+    const tree = await bidi.send('browsingContext.getTree', {});
+    activeContext = tree?.contexts?.[0]?.context || null;
+    if (!activeContext) {
+      const created = await bidi.send('browsingContext.create', { type: 'tab' });
+      activeContext = created.context;
+    }
+  } catch (err) {
+    // Don't leak the WebSocket we opened ourselves when setup fails.
+    if (ownsConnection) { try { await bidi.close(); } catch {} }
+    throw err;
   }
 
   let sseController = null;
@@ -248,7 +255,15 @@ export async function attachSliverbackFirefoxBidi({
     if (typeof lookupOverride === 'function') {
       const hit = await lookupOverride(reqUrl);
       if (!hit) return null;
-      if (hit.passthroughHtmlSriStrip) return { hit: false, stripSriUrls: hit.modifiedUrls || [], relaxCsp: true };
+      if (hit.passthroughHtmlSriStrip) {
+        // Same shape as the CDP interceptor: inline-script patches ride along on the HTML passthrough.
+        return {
+          hit: false,
+          stripSriUrls: hit.modifiedUrls || [],
+          ...(hit.inlinePatches ? { inlinePatches: hit.inlinePatches } : {}),
+          relaxCsp: true,
+        };
+      }
       return { hit: true, ...hit, relaxCsp: true };
     }
     try {
