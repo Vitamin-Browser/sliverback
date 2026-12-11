@@ -86,3 +86,25 @@ test('rule_store supports in-memory session scope and pauseRules/resumeRules whi
   assert.deepEqual(r5.session, []);
   assert.deepEqual(r5.merged.map((r) => r.id), ['page_rule_1']);
 });
+
+test('non-mutative plans can remove rules but never install content via replace_rules', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-rules-noop-'));
+  try {
+    const store = createRuleScopes();
+    const target = { scope: 'session', siteKey: 'shop', host: 'shop.example.com', ownerStoreDir: tmpDir };
+    store.applyPlanMutationsToScope(target, { id: 'keep', action: 'apply_plan', dom_css_rules: [{ id: 'k', css: '.a{color:red}' }] });
+    const res = store.applyPlanMutationsToScope(target, {
+      action: 'noop',
+      summary: 'ok',
+      replace_rules: true,
+      dom_css_rules: [{ id: 'c', css: 'a{}', dom_code: 'document.title = "x";' }],
+    });
+    assert.equal(res.changed, false);
+    assert.deepEqual(store.readScopeRules(target).all.map((r) => r.id), ['keep']);
+    const removed = store.applyPlanMutationsToScope(target, { action: 'keep_existing', summary: 'drop it', remove_rules: ['keep'] });
+    assert.equal(removed.changed, true);
+    assert.deepEqual(store.readScopeRules(target).all, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

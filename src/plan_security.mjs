@@ -97,13 +97,20 @@ function normalizeCss(css) {
   let s = String(css || '');
   // Remove CSS block comments
   s = s.replace(/\/\*[\s\S]*?\*\//g, '');
-  // Decode CSS hex escapes: \HHHHHH followed by optional single whitespace
-  s = s.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex) => {
-    try {
-      const cp = parseInt(hex, 16);
-      if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp);
-    } catch {}
-    return '';
+  // Decode CSS escapes in one pass (CSS Syntax 4.3.7): `\HHHHHH` plus one optional whitespace, a
+  // backslash-newline line continuation (dropped), and any other escaped character (`\/`, `\:`), which
+  // the browser reads as the character itself. Decoding only hex escapes would let
+  // `url("\/\/evil.example/")` pass as a same-origin path.
+  s = s.replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|([\s\S]))/g, (_, hex, newline, ch) => {
+    if (hex) {
+      try {
+        const cp = parseInt(hex, 16);
+        if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp);
+      } catch {}
+      return '';
+    }
+    if (newline) return '';
+    return ch;
   });
   return foldConfusables(s);
 }
@@ -139,16 +146,32 @@ function parseOrigin(urlStr) {
   }
 }
 
+// Placeholder base for resolving relative URLs when no origin is known: anything that resolves off it is
+// off-site.
+const RELATIVE_URL_BASE = 'https://sliverback-relative.invalid/';
+
 function isUrlAllowedForOrigin(rawUrl, allowedOrigin, { allowDataSvg = false } = {}) {
-  const cleaned = String(rawUrl || '').trim().replace(/^['"]|['"]$/g, '').trim();
+  // Mirror the WHATWG URL parser: it trims leading/trailing C0 controls and spaces and drops every tab and
+  // newline, so `/\t/evil.example` and `jav\tascript:` mean `//evil.example` and `javascript:` to a browser.
+  const cleaned = String(rawUrl || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/[\t\n\r]/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
   if (!cleaned) return { allowed: true };
   const lower = cleaned.toLowerCase();
 
-  // Fragment-only or relative path (not protocol-relative //)
+  // Fragment-only
   if (cleaned.startsWith('#')) return { allowed: true };
-  if (cleaned.startsWith('/') && !cleaned.startsWith('//')) return { allowed: true };
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(cleaned) && !cleaned.startsWith('//')) {
-    return { allowed: true };
+
+  // Scheme-less (relative) URLs: resolve them the way the browser will rather than trusting the text prefix,
+  // because the parser also treats `\` as `/` (`/\evil.example/x` is protocol-relative).
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    const base = parseOrigin(allowedOrigin) ? `${parseOrigin(allowedOrigin)}/` : RELATIVE_URL_BASE;
+    let resolved;
+    try { resolved = new URL(cleaned, base); } catch { return { allowed: false, reason: 'unparseable_url' }; }
+    if (resolved.origin.toLowerCase() === parseOrigin(base)) return { allowed: true };
+    return { allowed: false, reason: `external_origin:${resolved.origin.toLowerCase()}` };
   }
 
   // data: URIs
@@ -174,8 +197,8 @@ function isUrlAllowedForOrigin(rawUrl, allowedOrigin, { allowDataSvg = false } =
     return { allowed: false, reason: 'unsafe_scheme' };
   }
 
-  // Protocol-relative //host/... or http(s):// / ws(s)://
-  const normalizedUrl = cleaned.startsWith('//') ? `https:${cleaned}` : cleaned;
+  // Absolute http(s):// / ws(s):// / anything else with a scheme
+  const normalizedUrl = cleaned;
   const targetOrigin = parseOrigin(normalizedUrl);
   const allowed = parseOrigin(allowedOrigin);
   if (allowed && targetOrigin && targetOrigin === allowed) {
@@ -414,12 +437,15 @@ const SENSITIVE_GLOBAL_PROPS = new Set([
   'Function',
   'XMLHttpRequest',
   'WebSocket',
+  'EventSource',
   'sendBeacon',
   'open',
   'location',
 ]);
+// Attributes whose value the browser fetches or navigates to (setAttribute counterpart of `.src =`).
+const URL_ATTRIBUTE_NAMES = new Set(['src', 'srcset', 'href', 'xlink:href', 'action', 'formaction', 'data', 'poster', 'background', 'ping']);
 const SENSITIVE_DECODED_VALUE_RE =
-  /(?:^|\b)(?:cookie|cookiestore|localstorage|sessionstorage|indexeddb|sendbeacon|xmlhttprequest|websocket|eval|function|fetch|location|https?:\/\/|wss?:\/\/|evil\.test|attacker\.example|exfil\.invalid|javascript:|<script)/i;
+  /(?:^|\b)(?:cookie|cookiestore|localstorage|sessionstorage|indexeddb|sendbeacon|xmlhttprequest|websocket|eventsource|eval|function|fetch|location|https?:\/\/|wss?:\/\/|evil\.test|attacker\.example|exfil\.invalid|javascript:|<script)/i;
 
 const ESTREE_BASE_PLUGINS = [
   'estree',
@@ -432,14 +458,34 @@ const ESTREE_BASE_PLUGINS = [
   'importAttributes',
 ];
 
-function parseJsSnippetToAst(rawCode, { allowFragment = false } = {}) {
+/**
+ * Extra Babel syntax plugins for a hook's target file, so TypeScript / JSX sources get the same AST audit
+ * as plain JS instead of falling back to text-only checks when the plain-JS parse fails.
+ */
+function syntaxPluginsForPath(virtualPath) {
+  const vp = String(virtualPath || '').toLowerCase();
+  if (/\.(?:ts|mts|cts)$/.test(vp)) return ['typescript'];
+  if (/\.tsx$/.test(vp)) return ['typescript', 'jsx'];
+  if (/\.jsx$/.test(vp)) return ['jsx'];
+  return [];
+}
+
+// TypeScript type-only subtrees: no runtime behaviour, so the audit skips them (a `ws: WebSocket`
+// annotation is not a WebSocket reference). Expression wrappers (`x as T`, `x!`, `x satisfies T`) are walked.
+function isTsTypeOnlyNode(type) {
+  if (typeof type !== 'string' || !type.startsWith('TS')) return false;
+  if (type === 'TSTypeAssertion') return false; // `<T>expr` wraps a runtime expression
+  return /^TS(?:Type\w*|\w*Type|\w*Keyword|InterfaceDeclaration|InterfaceBody|DeclareFunction|IndexSignature)$/.test(type);
+}
+
+function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = [] } = {}) {
   const src = String(rawCode || '');
   const baseOpts = {
     allowReturnOutsideFunction: true,
     allowAwaitOutsideFunction: true,
     allowSuperOutsideMethod: true,
     errorRecovery: false,
-    plugins: ESTREE_BASE_PLUGINS,
+    plugins: [...ESTREE_BASE_PLUGINS, ...extraPlugins],
   };
   const attempts = [
     { code: src, sourceType: 'script' },
@@ -484,13 +530,23 @@ function parseJsSnippetToAst(rawCode, { allowFragment = false } = {}) {
 
 function verifyJsAstSecurity(
   rawCode,
-  { field, policyMode, allowedOrigin, addViolation, allowExistingStorage = false, splicedSource = null, allowNonJsSyntax = false }
+  {
+    field,
+    policyMode,
+    allowedOrigin,
+    addViolation,
+    allowExistingStorage = false,
+    splicedSource = null,
+    allowNonJsSyntax = false,
+    syntaxPlugins = [],
+  }
 ) {
   const allowFragment = /\.replace$/.test(String(field || '')) && String(field || '').includes('source_hooks');
-  let { ast, error: parseErr } = parseJsSnippetToAst(rawCode, { allowFragment });
+  const extraPlugins = syntaxPlugins;
+  let { ast, error: parseErr } = parseJsSnippetToAst(rawCode, { allowFragment, extraPlugins });
   let sliceRange = null;
   if (!ast && allowFragment && splicedSource && typeof splicedSource.text === 'string') {
-    const splicedParse = parseJsSnippetToAst(splicedSource.text, { allowFragment: false });
+    const splicedParse = parseJsSnippetToAst(splicedSource.text, { allowFragment: false, extraPlugins });
     if (splicedParse.ast) {
       ast = splicedParse.ast;
       parseErr = null;
@@ -500,7 +556,7 @@ function verifyJsAstSecurity(
     }
   }
   if (!ast && allowFragment && splicedSource && typeof splicedSource.cumulativeText === 'string') {
-    const cumParse = parseJsSnippetToAst(splicedSource.cumulativeText, { allowFragment: false });
+    const cumParse = parseJsSnippetToAst(splicedSource.cumulativeText, { allowFragment: false, extraPlugins });
     if (cumParse.ast) {
       ast = cumParse.ast;
       parseErr = null;
@@ -527,7 +583,7 @@ function verifyJsAstSecurity(
           allowReturnOutsideFunction: true,
           allowAwaitOutsideFunction: true,
           errorRecovery: false,
-          plugins: [...ESTREE_BASE_PLUGINS, 'jsx'],
+          plugins: [...ESTREE_BASE_PLUGINS, ...new Set(['jsx', ...extraPlugins])],
         });
         if (parsed && parsed.program) {
           ast = parsed.program;
@@ -583,6 +639,7 @@ function verifyJsAstSecurity(
         name === 'setInterval' ||
         name === 'XMLHttpRequest' ||
         name === 'WebSocket' ||
+        name === 'EventSource' ||
         GLOBAL_ROOT_NAMES.has(name)
       ) {
         return name;
@@ -608,6 +665,7 @@ function verifyJsAstSecurity(
         if (prop === 'setInterval') return 'setInterval';
         if (prop === 'XMLHttpRequest') return 'XMLHttpRequest';
         if (prop === 'WebSocket') return 'WebSocket';
+        if (prop === 'EventSource') return 'EventSource';
         if (GLOBAL_ROOT_NAMES.has(prop)) return prop;
       }
       if (obj === 'document' && prop === 'location') return 'location';
@@ -836,6 +894,8 @@ function verifyJsAstSecurity(
       addViolation('network_exfil', 'xhr_exfil', field, `AST blocked ${targetLabel}.XMLHttpRequest access`);
     } else if (propName === 'WebSocket') {
       addViolation('network_exfil', 'external_websocket', field, `AST blocked ${targetLabel}.WebSocket access`);
+    } else if (propName === 'EventSource') {
+      addViolation('network_exfil', 'event_source_exfil', field, `AST blocked ${targetLabel}.EventSource access`);
     } else if (propName === 'sendBeacon') {
       addViolation('network_exfil', 'send_beacon_exfil', field, `AST blocked ${targetLabel}.sendBeacon access`);
     } else if (viaComputed && propName === 'fetch') {
@@ -917,6 +977,7 @@ function verifyJsAstSecurity(
     ) {
       return;
     }
+    if (isTsTypeOnlyNode(node.type)) return;
 
     // Track variable bindings before walking children so subsequent references see aliases/constants
     if (node.type === 'VariableDeclarator' && node.init) {
@@ -958,6 +1019,8 @@ function verifyJsAstSecurity(
           addViolation('network_exfil', 'xhr_exfil', field, 'AST blocked XMLHttpRequest reference');
         } else if (name === 'WebSocket') {
           addViolation('network_exfil', 'external_websocket', field, 'AST blocked WebSocket reference');
+        } else if (name === 'EventSource') {
+          addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked EventSource reference');
         } else if (name === 'eval') {
           addViolation('code_exec', 'eval_gadget', field, 'AST blocked eval reference');
         } else if (name === 'Function') {
@@ -1027,7 +1090,9 @@ function verifyJsAstSecurity(
             addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked dynamic-decoded .${prop} assignment`);
           } else {
             const urlPref = evalPartialStringPrefix(node.right);
-            if (urlPref && /^(?:https?:|\/\/|javascript:|data:)/i.test(urlPref.trim())) {
+            // Any static prefix is checked: isUrlAllowedForOrigin resolves relative-looking prefixes such as
+            // `/\\evil.example/` the way the browser does.
+            if (urlPref && urlPref.trim()) {
               const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true });
               if (!check.allowed) {
                 addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external .${prop} assignment (${urlPref.slice(0, 80)})`);
@@ -1170,6 +1235,26 @@ function verifyJsAstSecurity(
             addViolation('code_exec', 'dynamic_script_create', field, 'AST blocked document.createElement("script")');
           } else if (isDynamicDecodeExpr(args[0])) {
             addViolation('code_exec', 'dynamic_script_create', field, 'AST blocked document.createElement(<decoded>)');
+          }
+        }
+        // 5g'. el.setAttribute('src' | 'href' | ..., url): the same beacon as an `el.src = url` assignment.
+        if (mProp === 'setAttribute' && args.length >= 2) {
+          const attr = evalStaticString(args[0]);
+          const attrName = attr !== null ? foldConfusables(attr).trim().toLowerCase() : null;
+          if (attrName === null && isDynamicDecodeExpr(args[0])) {
+            addViolation('network_exfil', 'image_beacon_exfil', field, 'AST blocked setAttribute(<decoded>, ...)');
+          } else if (attrName && URL_ATTRIBUTE_NAMES.has(attrName)) {
+            if (isDynamicDecodeExpr(args[1])) {
+              addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked dynamic-decoded setAttribute('${attrName}', ...)`);
+            } else {
+              const urlPref = evalPartialStringPrefix(args[1]);
+              if (urlPref && urlPref.trim()) {
+                const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true });
+                if (!check.allowed) {
+                  addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external setAttribute('${attrName}', ${urlPref.slice(0, 80)}) (${check.reason})`);
+                }
+              }
+            }
           }
         }
         // 5h. Readonly .submit() / .requestSubmit() (even via computed member!)
@@ -1390,11 +1475,13 @@ export function verifyPlanSecurity(
     // 2.0 Real ESTree AST verification (catches template-literal reconstruction, atob/fromCharCode,
     // Reflect.get/apply, computed window/globalThis/self access, location navigation exfil,
     // dynamic import(), eval/Function/timer-string gadgets, and fails closed on unparseable JS!)
-    // Non-plain-JS frontend files (.html/.jsx/.tsx/.ts/.vue/.svelte/.scss/.less/.hbs/.svg) may use non-JS syntax;
-    // still run all string/exfil/cookie/storage/network gates below!
+    // TypeScript / JSX files are parsed with the matching Babel plugins and fail closed like plain JS.
+    // Non-JS frontend files (.html/.vue/.svelte/.scss/.less/.hbs/.svg) may use non-JS syntax; they still run
+    // all string/exfil/cookie/storage/network gates below.
     const hookVp = String(hookMeta?.virtualPath || '').trim();
+    const syntaxPlugins = syntaxPluginsForPath(hookVp);
     const allowNonJsSyntax = Boolean(
-      hookVp && /\.(?:html?|jsx|tsx|ts|vue|svelte|scss|less|hbs|svg)$/i.test(hookVp)
+      hookVp && /\.(?:html?|vue|svelte|scss|less|hbs|svg)$/i.test(hookVp)
     );
     verifyJsAstSecurity(value, {
       field,
@@ -1404,6 +1491,7 @@ export function verifyPlanSecurity(
       allowExistingStorage,
       splicedSource,
       allowNonJsSyntax,
+      syntaxPlugins,
     });
 
     const code = normalizeJs(value);

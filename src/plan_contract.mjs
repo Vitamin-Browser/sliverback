@@ -326,6 +326,23 @@ function containsUnsafeText(value, pageOrigin) {
   return false;
 }
 
+// Fields that install or run something on the page. Only `apply_plan` (and `refuse_mutative`'s read-only
+// alternatives / `escalate_external_agent`'s interim patch, both audited separately) may carry them: a
+// non-mutative action that echoes them back would otherwise skip the apply_plan text scan and readonly
+// page-action ban while the rule store and runtime still install them.
+const EXECUTABLE_PLAN_FIELDS = Object.freeze([
+  ...SMEAGOL_RULE_FIELDS.filter((f) => f !== 'remove_rules'),
+  'dom_code',
+  'domCode',
+  'css',
+  'page_actions',
+]);
+
+function stripExecutablePlanFields(out) {
+  for (const field of EXECUTABLE_PLAN_FIELDS) delete out[field];
+  return out;
+}
+
 function isSafeAutonomousPageAction(item, pageOrigin) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
   const kind = String(item.type || item.action || '').toLowerCase().trim();
@@ -436,12 +453,12 @@ export function validateSafeSmeagolPlan(plan, page, policyMode = 'readonly', opt
           ? plan.reply
           : (action === 'keep_existing' ? 'Keeping existing rules.' : 'No changes needed.')));
     if (containsUnsafeText(rawSummary, pageOrigin)) return null;
-    const out = {
+    const out = stripExecutablePlanFields({
       ...plan,
       action,
       ...(pageUrl ? { page_url: pageUrl } : {}),
       summary: rawSummary.slice(0, 450),
-    };
+    });
     if (scopeNorm.explicit) {
       out.scope = scopeNorm.scope;
       out.rule_scope = scopeNorm.scope;
@@ -461,13 +478,13 @@ export function validateSafeSmeagolPlan(plan, page, policyMode = 'readonly', opt
           : (typeof plan.reply === 'string' ? plan.reply.trim() : '')));
     if (!rawQuestion || rawQuestion.length > 2000) return null;
     if (containsUnsafeText(rawQuestion, pageOrigin)) return null;
-    const out = {
+    const out = stripExecutablePlanFields({
       ...plan,
       action: 'clarify',
       ...(pageUrl ? { page_url: pageUrl } : {}),
       question: rawQuestion.slice(0, 2000),
       summary: (typeof plan.summary === 'string' && plan.summary.trim() ? plan.summary.trim() : rawQuestion).slice(0, 450),
-    };
+    });
     const sec = verifyPlanSecurity(out, { policyMode: 'readonly', allowedOrigin: pageOrigin });
     if (!sec.safe) return null;
     return out;
@@ -476,7 +493,7 @@ export function validateSafeSmeagolPlan(plan, page, policyMode = 'readonly', opt
   if (action === 'pause_rules') {
     if (pauseResume.pause_rules.length === 0) return null;
     if (containsUnsafeText(pauseResume.pause_rules, pageOrigin)) return null;
-    const out = { ...plan };
+    const out = stripExecutablePlanFields({ ...plan });
     delete out.rule_ids;
     out.action = 'pause_rules';
     out.pause_rules = pauseResume.pause_rules;
@@ -495,7 +512,7 @@ export function validateSafeSmeagolPlan(plan, page, policyMode = 'readonly', opt
   if (action === 'resume_rules') {
     if (pauseResume.resume_rules.length === 0) return null;
     if (containsUnsafeText(pauseResume.resume_rules, pageOrigin)) return null;
-    const out = { ...plan };
+    const out = stripExecutablePlanFields({ ...plan });
     delete out.rule_ids;
     out.action = 'resume_rules';
     out.resume_rules = pauseResume.resume_rules;
