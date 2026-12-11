@@ -102,6 +102,20 @@ export async function fetchRemoteSliverbackPatch(urlStr, {
   } catch (err) {
     return { ok: false, error: 'fetch_failed', detail: String(err?.message || err) };
   }
+  // A redirect may not downgrade the transport: the final URL must pass the same https rule.
+  if (resp?.url) {
+    let finalUrl = null;
+    try { finalUrl = new URL(resp.url); } catch {}
+    const finalLoopback = finalUrl && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(finalUrl.hostname.toLowerCase());
+    if (!finalUrl || (finalUrl.protocol !== 'https:' && !(finalUrl.protocol === 'http:' && finalLoopback && isLoopback))) {
+      await resp.body?.cancel?.().catch(() => {});
+      return {
+        ok: false,
+        error: 'insecure_patch_url',
+        detail: `Refused remote patch: ${parsed.href} redirected to non-HTTPS ${resp.url}.`,
+      };
+    }
+  }
   if (!resp.ok) {
     return { ok: false, error: 'http_error', status: resp.status, detail: `HTTP ${resp.status} fetching ${parsed.href}` };
   }
@@ -272,8 +286,10 @@ function applySliverbackPatchText({
     preHead = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {}
 
-  const tmpFile = path.join(os.tmpdir(), `sliverback-import-${process.pid}-${Date.now()}.patch`);
-  fs.writeFileSync(tmpFile, gitPatch, 'utf8');
+  // Private temp dir: a predictable name in the shared temp dir could be pre-created by another user.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sliverback-import-'));
+  const tmpFile = path.join(tmpDir, 'import.patch');
+  fs.writeFileSync(tmpFile, gitPatch, { encoding: 'utf8', mode: 0o600 });
   try {
     try {
       execFileSync('git', ['-C', root, 'am', '--3way', tmpFile], { env, encoding: 'utf8', stdio: 'pipe' });
@@ -308,12 +324,17 @@ function applySliverbackPatchText({
       }
       const gate = runPrePushVerificationGate({ baseFiles, editedFiles, allowUnsafe });
       if (!gate.ok) {
-        try { execFileSync('git', ['-C', root, 'reset', '--hard', preHead], { env, stdio: 'ignore' }); } catch {}
+        // `--keep` (not `--hard`): `git am` accepts a tree with unstaged edits to files the patch doesn't
+        // touch, and those edits must survive the revert.
+        let reverted = true;
+        try { execFileSync('git', ['-C', root, 'reset', '--keep', preHead], { env, stdio: 'ignore' }); } catch { reverted = false; }
         return {
           ok: false,
-          applied: false,
+          applied: !reverted,
           error: (gate.securityViolations || []).length ? 'security_gate_blocked' : 'mode_c_rejected',
-          detail: 'Imported patch failed Mode C security/syntax verification and was reverted cleanly. Pass --allow-unsafe only if you audited the patch.',
+          detail: reverted
+            ? 'Imported patch failed Mode C security/syntax verification and was reverted cleanly. Pass --allow-unsafe only if you audited the patch.'
+            : `Imported patch failed Mode C security/syntax verification, and reverting it would overwrite local changes, so its commit is still checked out. Inspect it, then run \`git reset --keep ${preHead}\` (or \`git reset --hard ${preHead}\` to also discard local changes).`,
           diagnostics: gate.diagnostics || [],
           securityViolations: gate.securityViolations || [],
           meta,
@@ -356,7 +377,7 @@ function applySliverbackPatchText({
       ...(pushLog ? { pushLog } : {}),
     };
   } finally {
-    fs.rmSync(tmpFile, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 

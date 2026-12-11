@@ -1565,7 +1565,8 @@ export function createSliverbackDaemon({
   async function hHealJobs(ctx) {
     const rest = ctx.url.pathname.slice('/v1/heal-jobs/'.length);
     const [rawId, action] = rest.split('/');
-    const jobId = decodeURIComponent(rawId || '');
+    let jobId = '';
+    try { jobId = decodeURIComponent(rawId || ''); } catch { throw makeHttpError(404, 'heal_job_not_found'); }
     const job = healJobs.get(jobId);
     if (!job) throw makeHttpError(404, 'heal_job_not_found');
     if (action === 'cancel' && ctx.method === 'POST') {
@@ -1725,10 +1726,19 @@ export function createSliverbackDaemon({
   async function hPrivacy(ctx) {
     const body = await ctx.readJsonBody();
     const siteKey = requireSiteKey(String(body.siteKey || '').trim());
-    const hist = requireHistory(siteKey, ctx.ownerDir);
-    hist.privacy = { allowModelPageData: Boolean(body.allowModelPageData) };
-    writeJsonAtomic(path.join(getSiteDir(siteKey, ctx.ownerDir), 'history.json'), hist);
-    return ctx.json(200, { ok: true, siteKey, privacy: hist.privacy });
+    requireHistory(siteKey, ctx.ownerDir);
+    const privacy = { allowModelPageData: Boolean(body.allowModelPageData) };
+    // Re-read and write under the site lock so a concurrent push/pull doesn't lose its history update
+    // (or have this one overwritten by a stale copy).
+    const saved = withSiteHistoryLock(siteKey, ctx.ownerDir, () => {
+      const hist = loadSiteHistory(siteKey, ctx.ownerDir);
+      if (!hist) return false;
+      hist.privacy = privacy;
+      writeJsonAtomic(path.join(getSiteDir(siteKey, ctx.ownerDir), 'history.json'), hist);
+      return true;
+    });
+    if (!saved) throw makeHttpError(404, 'site_not_found');
+    return ctx.json(200, { ok: true, siteKey, privacy });
   }
 
   async function hChanges(ctx) {
@@ -1984,6 +1994,9 @@ export function createSliverbackDaemon({
       env: {
         ...process.env,
         SLIVERBACK_HOME: ownerDir,
+        // The daemon token lives in the base store, not in a profile/container sub-store; without this
+        // the agent's `sliverback`/git calls in a non-default owner workspace get 401s.
+        SLIVERBACK_AUTH_HOME: process.env.SLIVERBACK_AUTH_HOME || baseStoreDir,
         SLIVERBACK_DAEMON_URL: daemonUrl(),
         ...(ctx.owner.isDefault ? {} : { SLIVERBACK_CONTAINER: ctx.owner.containerId, SLIVERBACK_PROFILE: ctx.owner.profileId }),
       },

@@ -21,7 +21,7 @@ import {
   parseSliverbackUrl,
   resolveSliverbackAuthToken,
 } from '../src/sliverback_store.mjs';
-import { readDaemonInfo, resolveDaemonUrl, sliverbackOwnerHeaders } from '../src/daemon_client.mjs';
+import { daemonUrlFromInfo, readDaemonInfo, resolveDaemonUrl, sliverbackOwnerHeaders } from '../src/daemon_client.mjs';
 import {
   detectInstalledAgents,
   launchAgentHandoff,
@@ -417,6 +417,32 @@ async function stopBackgroundDaemon() {
   }
   const pid = Number(info?.pid);
   if (!Number.isInteger(pid) || pid <= 0) return { ok: false, error: 'invalid_pid' };
+  if (!isProcessAlive(pid)) {
+    fs.rmSync(infoPath, { force: true });
+    return { ok: true, stopped: false, staleCleaned: true, pid };
+  }
+  // daemon.json can outlive its daemon (crash, reboot) and its pid can be reused by an unrelated process:
+  // only signal the pid once the daemon on the recorded port confirms it is that process.
+  let status = null;
+  try {
+    const resp = await fetch(`${daemonUrlFromInfo(info)}/v1/status`, { signal: AbortSignal.timeout(2000) });
+    status = await resp.json().catch(() => null);
+  } catch {}
+  const sameInstance = !info.instance || !status?.instance || String(status.instance) === String(info.instance);
+  if (status?.service !== 'sliverback-daemon' || !sameInstance) {
+    if (status?.service === 'sliverback-daemon' || !status) {
+      // A different daemon answers on that port, or nothing does: daemon.json is stale either way.
+      fs.rmSync(infoPath, { force: true });
+      return {
+        ok: true,
+        stopped: false,
+        staleCleaned: true,
+        pid,
+        detail: `daemon.json was stale (the Sliverback daemon it describes is not on port ${info.port}); pid ${pid} was left alone.`,
+      };
+    }
+    return { ok: false, error: 'daemon_unverified', pid, detail: `Port ${info.port} is not answering as a Sliverback daemon; pid ${pid} was not signalled.` };
+  }
   try {
     process.kill(pid, 'SIGTERM');
   } catch (err) {
@@ -475,6 +501,15 @@ function requireWorkspace(wsCtx, cmd) {
 function runPassthrough(cmd, args, { env = process.env, cwd = process.cwd() } = {}) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { stdio: 'inherit', env, cwd });
+    child.on('error', (err) => {
+      if (err?.code === 'ENOENT') {
+        console.error(`Error: \`${cmd}\` was not found on your PATH.${cmd === 'git' ? ' Install Git (https://git-scm.com/downloads) and try again.' : ''}`);
+        resolve(127);
+      } else {
+        console.error(`Error: could not run \`${cmd}\`: ${err?.message || err}`);
+        resolve(1);
+      }
+    });
     child.on('exit', (code) => resolve(code ?? 0));
   });
 }
@@ -728,8 +763,13 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
       console.error(`Sliverback daemon is not running (${res.data.detail}). Start it with: sliverback start -d`);
       return 1;
     }
+    if (!res.ok) {
+      // e.g. a rejected token: print the error and its hint rather than a half-empty status line.
+      emitResult(res, { json: false });
+      return 1;
+    }
     const d = res.data;
-    console.log(`Sliverback daemon: http://127.0.0.1:${d.port} (${d.sites?.length || 0} mounted sites, ${d.sseClients || 0} live clients)`);
+    console.log(`Sliverback daemon: ${resolveDaemonBase()} (${d.sites?.length || 0} mounted sites, ${d.sseClients || 0} live clients)`);
     if (wsCtx) console.log(`Current workspace: ${wsCtx.siteKey} (${wsCtx.url}) in ${wsCtx.root}`);
     console.log(`SourceMedic: ${d.sourcemedic?.configured ? d.sourcemedic.baseUrl : 'not configured (using built-in normalizer; set SOURCEMEDIC_URL to enable)'}`);
     for (const s of d.sites || []) {
@@ -912,7 +952,7 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     if (code === 0 && !gitHelperOnPath()) {
       process.stderr.write(`\nNote: git-remote-sliverback is not on your PATH, so plain \`git push\` / \`git pull\` will fail with\n` +
         `"'remote-sliverback' is not a git command". Either use \`sliverback push\` / \`sliverback pull\`, or add it:\n` +
-        `  export PATH="${BIN_DIR}${path.delimiter}$PATH"   (or install globally: npm install -g sliverback)\n`);
+        `  export PATH="${BIN_DIR}${path.delimiter}$PATH"   (or install globally: npm install -g @vitamin-browser/sliverback)\n`);
     }
     if (code === 0 && json && asJson) {
       console.log(JSON.stringify({ ok: true, siteKey, url: targetUrl, cloneUrl, dir: path.resolve(targetDir) }, null, 2));
@@ -1341,7 +1381,9 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
 
   if (cmd === 'diff') {
     const url = pos[0] || wsCtx?.url;
-    const workspaceDir = getFlag(rest, '--workspace', wsCtx?.root || '.');
+    // Outside a workspace there is no "after" overlay: never default to serving the current directory
+    // (e.g. $HOME) same-origin to the page under test.
+    const workspaceDir = getFlag(rest, '--workspace', wsCtx?.root || '') || undefined;
     if (!url) { console.error('Usage: sliverback diff [url] [--workspace <dir>] [--out-dir <dir>]'); return 2; }
     const res = await runVisualDiffCheck({
       url,
