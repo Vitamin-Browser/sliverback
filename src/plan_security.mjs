@@ -150,7 +150,7 @@ function parseOrigin(urlStr) {
 // off-site.
 const RELATIVE_URL_BASE = 'https://sliverback-relative.invalid/';
 
-function isUrlAllowedForOrigin(rawUrl, allowedOrigin, { allowDataSvg = false } = {}) {
+function isUrlAllowedForOrigin(rawUrl, allowedOrigin, { allowDataSvg = false, allowBlob = false, allowNavSchemes = false } = {}) {
   // Mirror the WHATWG URL parser: it trims leading/trailing C0 controls and spaces and drops every tab and
   // newline, so `/\t/evil.example` and `jav\tascript:` mean `//evil.example` and `javascript:` to a browser.
   const cleaned = String(rawUrl || '')
@@ -172,6 +172,16 @@ function isUrlAllowedForOrigin(rawUrl, allowedOrigin, { allowDataSvg = false } =
     try { resolved = new URL(cleaned, base); } catch { return { allowed: false, reason: 'unparseable_url' }; }
     if (resolved.origin.toLowerCase() === parseOrigin(base)) return { allowed: true };
     return { allowed: false, reason: `external_origin:${resolved.origin.toLowerCase()}` };
+  }
+
+  // Strictly local browser object URLs (e.g. URL.createObjectURL for CSV/image export)
+  if (allowBlob && lower.startsWith('blob:')) {
+    return { allowed: true };
+  }
+
+  // Safe non-fetching user-initiated navigation schemes (only for link href attributes)
+  if (allowNavSchemes && /^(?:mailto|tel):/i.test(lower)) {
+    return { allowed: true };
   }
 
   // data: URIs
@@ -442,8 +452,11 @@ const SENSITIVE_GLOBAL_PROPS = new Set([
   'open',
   'location',
 ]);
-// Attributes whose value the browser fetches or navigates to (setAttribute counterpart of `.src =`).
-const URL_ATTRIBUTE_NAMES = new Set(['src', 'srcset', 'href', 'xlink:href', 'action', 'formaction', 'data', 'poster', 'background', 'ping']);
+// Auto-fetching / active resource attributes (setAttribute counterpart of `.src =`).
+const ACTIVE_URL_ATTRIBUTE_NAMES = new Set(['src', 'srcset', 'xlink:href', 'data', 'poster', 'background', 'ping']);
+// Navigation / form attributes: allow plain static `https://...` / `mailto:` / `tel:` links on `href`,
+// while blocking `javascript:` / `vbscript:` / dynamic-exfil `href` and external form `action`/`formaction`.
+const NAV_URL_ATTRIBUTE_NAMES = new Set(['href', 'action', 'formaction']);
 const SENSITIVE_DECODED_VALUE_RE =
   /(?:^|\b)(?:cookie|cookiestore|localstorage|sessionstorage|indexeddb|sendbeacon|xmlhttprequest|websocket|eventsource|eval|function|fetch|location|https?:\/\/|wss?:\/\/|evil\.test|attacker\.example|exfil\.invalid|javascript:|<script)/i;
 
@@ -464,18 +477,21 @@ const ESTREE_BASE_PLUGINS = [
  */
 function syntaxPluginsForPath(virtualPath) {
   const vp = String(virtualPath || '').toLowerCase();
-  if (/\.(?:ts|mts|cts)$/.test(vp)) return ['typescript'];
-  if (/\.tsx$/.test(vp)) return ['typescript', 'jsx'];
-  if (/\.jsx$/.test(vp)) return ['jsx'];
+  if (/\.(?:ts|mts|cts)$/.test(vp)) return ['typescript', 'decorators-legacy'];
+  if (/\.tsx$/.test(vp)) return ['typescript', 'jsx', 'decorators-legacy'];
+  if (/\.jsx$/.test(vp)) return ['jsx', 'decorators-legacy'];
   return [];
 }
 
 // TypeScript type-only subtrees: no runtime behaviour, so the audit skips them (a `ws: WebSocket`
-// annotation is not a WebSocket reference). Expression wrappers (`x as T`, `x!`, `x satisfies T`) are walked.
+// annotation or `implements EventSource` is not a runtime reference). Expression wrappers (`x as T`,
+// `x!`, `x satisfies T`) are walked.
 function isTsTypeOnlyNode(type) {
-  if (typeof type !== 'string' || !type.startsWith('TS')) return false;
+  if (typeof type !== 'string') return false;
+  if (type === 'ClassImplements') return true;
+  if (!type.startsWith('TS')) return false;
   if (type === 'TSTypeAssertion') return false; // `<T>expr` wraps a runtime expression
-  return /^TS(?:Type\w*|\w*Type|\w*Keyword|InterfaceDeclaration|InterfaceBody|DeclareFunction|IndexSignature)$/.test(type);
+  return /^TS(?:Type\w*|\w*Type|\w*Keyword|InterfaceDeclaration|InterfaceBody|DeclareFunction|DeclareMethod|IndexSignature|ExpressionWithTypeArguments|ClassImplements|PropertySignature|MethodSignature|CallSignatureDeclaration|ConstructSignatureDeclaration|ModuleDeclaration)$/.test(type);
 }
 
 function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = [] } = {}) {
@@ -513,6 +529,9 @@ function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = []
     attempts.push({ code: `switch (__sb_sw__) {\n${src}\n}`, sourceType: 'script' });
     attempts.push({ code: `function __sb_frag__() {\n${src}\n}`, sourceType: 'script' });
     attempts.push({ code: `(${src})`, sourceType: 'script' });
+    if (extraPlugins.includes('jsx')) {
+      attempts.push({ code: `const __sb_jsx__ = (<>\n${src}\n</>);`, sourceType: 'module' });
+    }
   }
   let lastErr = 'syntax_error';
   for (const att of attempts) {
@@ -575,6 +594,7 @@ function verifyJsAstSecurity(
       splicedSource?.cumulativeText || '',
       String(rawCode || ''),
       `function __sb_jsx__() {\nreturn (\n${String(rawCode || '')}\n);\n}`,
+      `function __sb_jsx__() {\nreturn (<>\n${String(rawCode || '')}\n</>);\n}`,
     ]) {
       if (!candidate) continue;
       try {
@@ -603,7 +623,11 @@ function verifyJsAstSecurity(
     }
   }
   if (!ast) {
-    if (!allowNonJsSyntax) {
+    // When auditing a partial TS/JSX source_hook without full workspace `sourceFiles` (e.g. pre-splice
+    // plan validation), an asymmetric hunk across JSX/TS boundaries cannot parse standalone; let the
+    // text/exfil gates audit it here and enforce full-file AST parsing once spliced at Mode C push time.
+    const isUnsplicedTsJsxFragment = allowFragment && extraPlugins.length > 0 && !splicedSource;
+    if (!allowNonJsSyntax && !isUnsplicedTsJsxFragment) {
       addViolation(
         'code_exec',
         'unparseable_js_syntax',
@@ -894,8 +918,8 @@ function verifyJsAstSecurity(
       addViolation('network_exfil', 'xhr_exfil', field, `AST blocked ${targetLabel}.XMLHttpRequest access`);
     } else if (propName === 'WebSocket') {
       addViolation('network_exfil', 'external_websocket', field, `AST blocked ${targetLabel}.WebSocket access`);
-    } else if (propName === 'EventSource') {
-      addViolation('network_exfil', 'event_source_exfil', field, `AST blocked ${targetLabel}.EventSource access`);
+    } else if (viaComputed && propName === 'EventSource') {
+      addViolation('network_exfil', 'event_source_exfil', field, `AST blocked computed ${targetLabel}['EventSource'] access`);
     } else if (propName === 'sendBeacon') {
       addViolation('network_exfil', 'send_beacon_exfil', field, `AST blocked ${targetLabel}.sendBeacon access`);
     } else if (viaComputed && propName === 'fetch') {
@@ -1019,8 +1043,10 @@ function verifyJsAstSecurity(
           addViolation('network_exfil', 'xhr_exfil', field, 'AST blocked XMLHttpRequest reference');
         } else if (name === 'WebSocket') {
           addViolation('network_exfil', 'external_websocket', field, 'AST blocked WebSocket reference');
-        } else if (name === 'EventSource') {
-          addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked EventSource reference');
+        } else if (name === 'EventSource' && parent?.type !== 'NewExpression' && parent?.type !== 'CallExpression') {
+          // Direct `new EventSource(url)` is origin-checked in 5f' below so same-origin SSE works;
+          // bare/aliased references (`const ES = EventSource`) are still blocked.
+          addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked aliased EventSource reference');
         } else if (name === 'eval') {
           addViolation('code_exec', 'eval_gadget', field, 'AST blocked eval reference');
         } else if (name === 'Function') {
@@ -1093,7 +1119,7 @@ function verifyJsAstSecurity(
             // Any static prefix is checked: isUrlAllowedForOrigin resolves relative-looking prefixes such as
             // `/\\evil.example/` the way the browser does.
             if (urlPref && urlPref.trim()) {
-              const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true });
+              const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true, allowBlob: true });
               if (!check.allowed) {
                 addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external .${prop} assignment (${urlPref.slice(0, 80)})`);
               }
@@ -1225,6 +1251,24 @@ function verifyJsAstSecurity(
         }
       }
 
+      // 5f'. new EventSource(url): allow same-origin SSE (`/api/events`), block external or dynamic-decoded URLs.
+      if (calleeAlias === 'EventSource') {
+        const urlArg = args[0];
+        if (!urlArg || isDynamicDecodeExpr(urlArg)) {
+          addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked EventSource() with missing or dynamic-decoded URL');
+        } else {
+          const urlPref = evalPartialStringPrefix(urlArg);
+          if (!urlPref || !urlPref.trim()) {
+            addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked EventSource() with unresolvable URL');
+          } else {
+            const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: false });
+            if (!check.allowed) {
+              addViolation('network_exfil', 'event_source_exfil', field, `AST blocked external EventSource(${urlPref.slice(0, 80)}) (${check.reason})`);
+            }
+          }
+        }
+      }
+
       // 5g. document.createElement('script') (including obfuscated template/concat tag)
       if (node.callee?.type === 'MemberExpression' || node.callee?.type === 'OptionalMemberExpression') {
         const objAlias = resolveRootAlias(node.callee.object);
@@ -1237,21 +1281,52 @@ function verifyJsAstSecurity(
             addViolation('code_exec', 'dynamic_script_create', field, 'AST blocked document.createElement(<decoded>)');
           }
         }
-        // 5g'. el.setAttribute('src' | 'href' | ..., url): the same beacon as an `el.src = url` assignment.
+        // 5g'. el.setAttribute('src' | 'srcset' | 'href' | 'action' | ..., url)
         if (mProp === 'setAttribute' && args.length >= 2) {
           const attr = evalStaticString(args[0]);
           const attrName = attr !== null ? foldConfusables(attr).trim().toLowerCase() : null;
           if (attrName === null && isDynamicDecodeExpr(args[0])) {
             addViolation('network_exfil', 'image_beacon_exfil', field, 'AST blocked setAttribute(<decoded>, ...)');
-          } else if (attrName && URL_ATTRIBUTE_NAMES.has(attrName)) {
+          } else if (attrName && ACTIVE_URL_ATTRIBUTE_NAMES.has(attrName)) {
             if (isDynamicDecodeExpr(args[1])) {
               addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked dynamic-decoded setAttribute('${attrName}', ...)`);
             } else {
               const urlPref = evalPartialStringPrefix(args[1]);
               if (urlPref && urlPref.trim()) {
-                const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true });
-                if (!check.allowed) {
-                  addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external setAttribute('${attrName}', ${urlPref.slice(0, 80)}) (${check.reason})`);
+                const candidates = attrName === 'srcset'
+                  ? urlPref.split(',').map((part) => part.trim().split(/\s+/)[0]).filter(Boolean)
+                  : [urlPref];
+                for (const cand of candidates) {
+                  const check = isUrlAllowedForOrigin(cand, allowedOrigin, { allowDataSvg: true, allowBlob: true });
+                  if (!check.allowed) {
+                    addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external setAttribute('${attrName}', ${cand.slice(0, 80)}) (${check.reason})`);
+                    break;
+                  }
+                }
+              }
+            }
+          } else if (attrName && NAV_URL_ATTRIBUTE_NAMES.has(attrName)) {
+            if (isDynamicDecodeExpr(args[1])) {
+              addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked dynamic-decoded setAttribute('${attrName}', ...)`);
+            } else {
+              const staticVal = evalStaticString(args[1]);
+              const urlPref = staticVal !== null ? staticVal : evalPartialStringPrefix(args[1]);
+              if (urlPref && urlPref.trim()) {
+                const cleaned = urlPref.replace(/[\t\n\r]/g, '').trim();
+                const isStaticPlainLink =
+                  attrName === 'href' &&
+                  staticVal !== null &&
+                  /^https?:\/\//i.test(cleaned) &&
+                  !(node.callee.object?.type === 'Identifier' && /link|style/i.test(node.callee.object.name));
+                if (!isStaticPlainLink) {
+                  const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, {
+                    allowDataSvg: false,
+                    allowBlob: attrName === 'href',
+                    allowNavSchemes: attrName === 'href',
+                  });
+                  if (!check.allowed) {
+                    addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external setAttribute('${attrName}', ${urlPref.slice(0, 80)}) (${check.reason})`);
+                  }
                 }
               }
             }

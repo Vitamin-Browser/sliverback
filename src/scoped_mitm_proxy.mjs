@@ -284,18 +284,21 @@ function readBounded(stream, maxBytes) {
 }
 
 /**
- * Undo a `Content-Encoding` (gzip, x-gzip, deflate, br, or a comma list of them) on a buffered body.
- * Returns `{ ok: true, body }`, or `{ ok: false, encoding }` for an encoding that can't be decoded.
+ * Undo a `Content-Encoding` (gzip, x-gzip, deflate, br, zstd when supported by Node, or a comma list) on a
+ * buffered body. Bounds expanded output to `maxOutputLength` when given so a compressed bomb cannot OOM the
+ * proxy. Returns `{ ok: true, body }`, or `{ ok: false, encoding }` for an encoding that can't be decoded.
  */
-export function decodeContentEncoding(buf, header) {
+export function decodeContentEncoding(buf, header, { maxOutputLength } = {}) {
   const encodings = String(header || '').split(',').map((e) => e.trim().toLowerCase()).filter((e) => e && e !== 'identity');
+  const opts = Number.isFinite(maxOutputLength) && maxOutputLength > 0 ? { maxOutputLength } : undefined;
   let body = buf;
   for (const enc of encodings.reverse()) {
     try {
-      if (enc === 'gzip' || enc === 'x-gzip') body = zlib.gunzipSync(body);
-      else if (enc === 'br') body = zlib.brotliDecompressSync(body);
+      if (enc === 'gzip' || enc === 'x-gzip') body = zlib.gunzipSync(body, opts);
+      else if (enc === 'br') body = zlib.brotliDecompressSync(body, opts);
+      else if (enc === 'zstd' && typeof zlib.zstdDecompressSync === 'function') body = zlib.zstdDecompressSync(body, opts);
       else if (enc === 'deflate') {
-        try { body = zlib.inflateSync(body); } catch { body = zlib.inflateRawSync(body); }
+        try { body = zlib.inflateSync(body, opts); } catch { body = zlib.inflateRawSync(body, opts); }
       } else return { ok: false, encoding: enc };
     } catch {
       return { ok: false, encoding: enc };
@@ -587,9 +590,9 @@ export function createScopedMitmProxy({
       const rawBuf = Buffer.concat(chunks);
       // We ask for identity, but some origins/CDNs compress anyway. Rewriting compressed bytes as text
       // corrupts the page, so inflate first; an encoding we can't undo is passed through untouched.
-      const encodedBody = decodeContentEncoding(rawBuf, upstreamRes.headers['content-encoding']);
+      const encodedBody = decodeContentEncoding(rawBuf, upstreamRes.headers['content-encoding'], { maxOutputLength: MAX_HTML_BUFFER_BYTES });
       if (!encodedBody.ok) {
-        res.writeHead(statusCode, { ...passHeaders, 'x-sliverback-rewrite-skipped': `content_encoding; ${encodedBody.encoding}` });
+        res.writeHead(statusCode, { ...passHeaders, 'content-length': String(rawBuf.length), 'x-sliverback-rewrite-skipped': `content_encoding; ${encodedBody.encoding}` });
         res.end(rawBuf);
         return;
       }

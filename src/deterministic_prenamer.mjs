@@ -169,7 +169,9 @@ export function deterministicPreName(normalizedCode, { filename = '' } = {}) {
       if (!init) return;
       // Key the rename by the scope that owns the binding: a `var` inside an if/for/catch block lives in the
       // enclosing function scope, which is where applyJsManifest looks it up.
-      const firstName = t.isIdentifier(id) ? id.name : (t.isArrayPattern(id) && t.isIdentifier(id.elements[0]) ? id.elements[0].name : null);
+      const firstName = t.isIdentifier(id)
+        ? id.name
+        : (t.isArrayPattern(id) ? id.elements.find((el) => t.isIdentifier(el))?.name || null : null);
       const sid = scopeToId.get((firstName && p.scope.getBinding(firstName)?.scope) || p.scope);
       if (!sid) return;
 

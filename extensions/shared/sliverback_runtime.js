@@ -2500,14 +2500,15 @@
 
   async function applyPlan(plan) {
     if (!plan || typeof plan !== 'object') return { ok: false, error: 'invalid_plan' };
-    if (plan.replace_rules === true) {
+    const isNonInstalling = NON_INSTALLING_PLAN_ACTIONS.has(plan.action);
+    if (!isNonInstalling && plan.replace_rules === true) {
       resetAllRules();
     } else if (Array.isArray(plan.remove_rules) && plan.remove_rules.length > 0) {
       removeRules(plan.remove_rules);
     }
 
     // Non-mutative actions carry no audited page content: never install rules/mutators/page actions for them.
-    if (NON_INSTALLING_PLAN_ACTIONS.has(plan.action)) {
+    if (isNonInstalling) {
       return { ok: true, action: plan.action, applied: false };
     }
 

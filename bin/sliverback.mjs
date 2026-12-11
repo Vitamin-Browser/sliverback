@@ -422,16 +422,36 @@ async function stopBackgroundDaemon() {
     return { ok: true, stopped: false, staleCleaned: true, pid };
   }
   // daemon.json can outlive its daemon (crash, reboot) and its pid can be reused by an unrelated process:
-  // only signal the pid once the daemon on the recorded port confirms it is that process.
+  // only signal the pid once the daemon on the recorded port (or OS cmdline if temporarily wedged) confirms it.
   let status = null;
+  let fetchErr = null;
   try {
-    const resp = await fetch(`${daemonUrlFromInfo(info)}/v1/status`, { signal: AbortSignal.timeout(2000) });
+    const resp = await fetch(`${daemonUrlFromInfo(info)}/v1/status`, { signal: AbortSignal.timeout(3000) });
     status = await resp.json().catch(() => null);
-  } catch {}
+  } catch (err) {
+    fetchErr = err;
+  }
   const sameInstance = !info.instance || !status?.instance || String(status.instance) === String(info.instance);
-  if (status?.service !== 'sliverback-daemon' || !sameInstance) {
+  let verifiedByCmdline = false;
+  if (!status && fetchErr && process.platform === 'linux') {
+    try {
+      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      if (cmdline.includes('sliverback')) verifiedByCmdline = true;
+    } catch {}
+  }
+  if ((status?.service !== 'sliverback-daemon' || !sameInstance) && !verifiedByCmdline) {
+    const timedOut = fetchErr && (fetchErr.name === 'TimeoutError' || fetchErr.name === 'AbortError');
+    if (timedOut) {
+      // Do not delete daemon.json if the daemon may just be slow/busy; leave it intact so the user can retry.
+      return {
+        ok: false,
+        error: 'daemon_unresponsive',
+        pid,
+        detail: `Daemon on port ${info.port} timed out answering /v1/status; daemon.json kept intact and pid ${pid} was not signalled.`,
+      };
+    }
     if (status?.service === 'sliverback-daemon' || !status) {
-      // A different daemon answers on that port, or nothing does: daemon.json is stale either way.
+      // A different daemon answers on that port, or nothing is listening: daemon.json is stale either way.
       fs.rmSync(infoPath, { force: true });
       return {
         ok: true,

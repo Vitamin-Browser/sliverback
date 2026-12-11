@@ -16,6 +16,7 @@ import {
 import { POSIX_NATIVE_HOST_ROOTS } from '../src/extensions_installer.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
+import { removeWithRetry } from './teardown_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -325,9 +326,12 @@ test('openManagedBrowser({ withExtension: true }) loads bundled extensions/dist/
     return;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-open-ext-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  let session = null;
+  t.after(async () => {
+    try { await session?.close(); } finally { await removeWithRetry(tmp); }
+  });
 
-  const session = await openManagedBrowser({
+  session = await openManagedBrowser({
     url: 'about:blank',
     engine: 'chromium',
     headless: true,
@@ -335,7 +339,6 @@ test('openManagedBrowser({ withExtension: true }) loads bundled extensions/dist/
     storeDir: path.join(tmp, 'store'),
     autoReload: false,
   });
-  t.after(() => session.close());
 
   assert.equal(session.ok, true);
   assert.ok(session.extensionPath && session.extensionPath.endsWith(path.join('extensions', 'dist', 'chrome')));
