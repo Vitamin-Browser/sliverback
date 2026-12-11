@@ -212,7 +212,7 @@
   // (lowercased, trimmed, before any ';') is empty, `module`, or a JavaScript MIME type.
   function isJavaScriptScriptType(typeAttr = '') {
     const type = String(typeAttr || '').trim().toLowerCase().split(';')[0].trim();
-    return !type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/jscript)$/.test(type);
+    return !type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/jscript|text\/livescript)$/.test(type);
   }
 
   function parseTagAttrs(attrText) {

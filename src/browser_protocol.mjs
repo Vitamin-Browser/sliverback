@@ -309,16 +309,19 @@ function waitForChildExit(child, timeoutMs = 3000) {
  * ENOTEMPTY. Retry on a fixed budget with real (non-blocking) sleeps instead of leaking the directory.
  * (`fs.rmSync`'s own `maxRetries` backs off linearly and blocks the event loop, so it is deliberately not used.)
  */
-async function removeDirWithRetries(dir, budgetMs = 6000) {
+async function removeDirWithRetries(dir, budgetMs = 6000, settleMs = 250) {
   const deadline = Date.now() + budgetMs;
   for (;;) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
-      return true;
-    } catch {
-      if (Date.now() >= deadline) return false;
-      await sleep(150);
-    }
+      // A straggling helper can recreate the directory right after a successful delete (it writes a
+      // file into a path whose parent no longer exists by recreating it). Only count the removal once the
+      // directory stays gone for a moment.
+      await sleep(settleMs);
+      if (!fs.existsSync(dir)) return true;
+    } catch {}
+    if (Date.now() >= deadline) return false;
+    await sleep(150);
   }
 }
 
@@ -399,7 +402,14 @@ class ProtocolConnection {
     if (typeof globalThis.WebSocket !== 'function') {
       throw codedError('ws_connect_failed', 'ws_connect_failed: Node 22+ built-in WebSocket is required');
     }
-    const ws = new WebSocket(this.wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(this.wsUrl);
+    } catch (err) {
+      // A malformed URL (e.g. a half-written DevToolsActivePort) throws synchronously; keep the
+      // documented error code so callers' retry/fallback logic still applies.
+      throw codedError('ws_connect_failed', `ws_connect_failed: ${err?.message || err} ${this.wsUrl}`);
+    }
     this.ws = ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

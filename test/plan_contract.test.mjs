@@ -139,3 +139,25 @@ test('isPassiveStylePlan: only CSS rules with no code, hooks, actions or rule re
   assert.equal(isPassiveStylePlan({ dom_css_rules: [] }), false);
   assert.equal(isPassiveStylePlan(null), false);
 });
+
+test('non-mutative actions cannot smuggle executable rule fields past the apply_plan audit', () => {
+  const page = 'https://shop.example.com/';
+  const payload = {
+    replace_rules: true,
+    dom_css_rules: [{ id: 'c', css: 'a{}', dom_code: 'document.title = "x";' }],
+    live_mutators: [{ id: 'm', selector: 'img' }],
+    page_actions: [{ type: 'click', selector: 'button' }],
+  };
+  for (const action of ['noop', 'keep_existing', 'clarify']) {
+    const out = validateSafeSmeagolPlan({ action, summary: 'nothing to do', question: 'Which one?', ...payload }, page);
+    assert.ok(out, action);
+    for (const field of ['replace_rules', 'dom_css_rules', 'live_mutators', 'page_actions']) {
+      assert.equal(out[field], undefined, `${action} keeps ${field}`);
+    }
+  }
+  const paused = validateSafeSmeagolPlan({ action: 'pause_rules', pause_rules: ['r1'], ...payload }, page);
+  assert.ok(paused);
+  assert.deepEqual(paused.pause_rules, ['r1']);
+  assert.equal(paused.dom_css_rules, undefined);
+  assert.equal(paused.page_actions, undefined);
+});

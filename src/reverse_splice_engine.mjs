@@ -885,9 +885,15 @@ function lineOfOffset(text, offset) {
 function gateHtml(rel, baseHtml, html, { pageUrl, allowUnsafe, diagnostics, securityViolations }) {
   let before;
   let after;
+  let baseHrefBefore;
+  let baseHrefAfter;
   try {
-    before = getHtmlAssets(baseHtml || '').scripts;
-    after = getHtmlAssets(html).scripts;
+    const beforeAssets = getHtmlAssets(baseHtml || '');
+    const afterAssets = getHtmlAssets(html);
+    before = beforeAssets.scripts;
+    after = afterAssets.scripts;
+    baseHrefBefore = beforeAssets.baseHref;
+    baseHrefAfter = afterAssets.baseHref;
   } catch (err) {
     diagnostics.push({ file: rel, kind: 'syntax_error', line: 0, col: 0, message: String(err?.message || err).slice(0, 220) });
     return;
@@ -913,15 +919,37 @@ function gateHtml(rel, baseHtml, html, { pageUrl, allowUnsafe, diagnostics, secu
   const violations = [];
   const scan = scanPatchSecurity([...baseInline].filter(parses), editedInline, { siteOrigin: pageUrl });
   if (scan.blocked) violations.push(...scan.violations);
-  const baseSrcs = new Set(before.filter((s) => s.src !== undefined).map((s) => String(s.src).trim()));
+  // Relative script URLs resolve against the document's <base href>, not the page URL, and the browser's URL
+  // parser reads `\` as `/`; resolve them for real (against a placeholder origin when the page is unknown).
+  const PLACEHOLDER_PAGE = 'https://sliverback-page.invalid/';
+  const page = pageUrl || PLACEHOLDER_PAGE;
+  const isOffSite = (url) => {
+    if (pageUrl) return !isAllowedAssetOrigin(url, pageUrl);
+    try {
+      const u = new URL(url, PLACEHOLDER_PAGE);
+      return u.origin !== new URL(PLACEHOLDER_PAGE).origin;
+    } catch {
+      return true;
+    }
+  };
+  const docBase = (href) => {
+    if (href === null || href === undefined) return page;
+    try { return new URL(String(href).trim(), page).href; } catch { return page; }
+  };
+  const baseAfter = docBase(baseHrefAfter);
+  if ((baseHrefAfter ?? null) !== (baseHrefBefore ?? null) && baseHrefAfter !== null && baseHrefAfter !== undefined) {
+    if (isOffSite(baseAfter)) violations.push({ rule: 'remote_base_href', added_count: 1, src: String(baseHrefAfter).trim() });
+  }
+  const baseScriptUrls = new Set(before.filter((s) => s.src !== undefined).map((s) => {
+    try { return new URL(String(s.src).trim(), docBase(baseHrefBefore)).href; } catch { return String(s.src).trim(); }
+  }));
   for (const slot of after) {
     if (slot.src === undefined) continue;
     const src = String(slot.src).trim();
-    if (baseSrcs.has(src)) continue;
-    let external;
-    if (pageUrl) external = !isAllowedAssetOrigin(src, pageUrl);
-    else external = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\\)/i.test(src);
-    if (external) violations.push({ rule: 'remote_script_src', added_count: 1, src });
+    let resolved;
+    try { resolved = new URL(src, baseAfter).href; } catch { resolved = null; }
+    if (resolved && baseScriptUrls.has(resolved)) continue;
+    if (!resolved || isOffSite(resolved)) violations.push({ rule: 'remote_script_src', added_count: 1, src });
   }
   if (violations.length) {
     securityViolations.push({ file: rel, violations });

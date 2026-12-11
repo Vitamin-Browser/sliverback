@@ -570,7 +570,12 @@ export function createRuleScopes() {
     const maybeStamp = (r) => (isPage && targetUrl ? stampPageRuleMetadata(r, targetUrl) : r);
 
     let replacedViaObjectList = false;
-    if (plan.replace_rules === true) {
+    // A non-mutative plan (noop / clarify / refusal ...) may remove rules but never installs content: it has
+    // not been through the apply_plan audit, so `replace_rules` must not store it or its rule objects.
+    const mayInstall = !NON_MUTATIVE_ACTIONS.has(plan.action) && plan.action !== 'pause_rules' && plan.action !== 'resume_rules';
+    if (!mayInstall) {
+      // fall through to removals only
+    } else if (plan.replace_rules === true) {
       const normalized = maybeStamp({ ...plan });
       delete normalized.remove_rules;
       delete normalized.replace_rules;

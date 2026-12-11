@@ -23,6 +23,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { pipeline } from 'node:stream';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { threeWayAstMerge, scanPatchSecurity } from './ast_three_way_merge.mjs';
 import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import { corsReflectHeaders, decodeHtmlBody, normalizeHtmlCharsetDeclarations, withUtf8Charset } from './cdp_interceptor.mjs';
@@ -280,6 +281,27 @@ function readBounded(stream, maxBytes) {
     stream.on('error', onError);
     stream.on('close', onClose);
   });
+}
+
+/**
+ * Undo a `Content-Encoding` (gzip, x-gzip, deflate, br, or a comma list of them) on a buffered body.
+ * Returns `{ ok: true, body }`, or `{ ok: false, encoding }` for an encoding that can't be decoded.
+ */
+export function decodeContentEncoding(buf, header) {
+  const encodings = String(header || '').split(',').map((e) => e.trim().toLowerCase()).filter((e) => e && e !== 'identity');
+  let body = buf;
+  for (const enc of encodings.reverse()) {
+    try {
+      if (enc === 'gzip' || enc === 'x-gzip') body = zlib.gunzipSync(body);
+      else if (enc === 'br') body = zlib.brotliDecompressSync(body);
+      else if (enc === 'deflate') {
+        try { body = zlib.inflateSync(body); } catch { body = zlib.inflateRawSync(body); }
+      } else return { ok: false, encoding: enc };
+    } catch {
+      return { ok: false, encoding: enc };
+    }
+  }
+  return { ok: true, body };
 }
 
 function openUpstreamRequest({
@@ -563,7 +585,15 @@ export function createScopedMitmProxy({
         return;
       }
       const rawBuf = Buffer.concat(chunks);
-      const decoded = decodeHtmlBody(rawBuf, ct);
+      // We ask for identity, but some origins/CDNs compress anyway. Rewriting compressed bytes as text
+      // corrupts the page, so inflate first; an encoding we can't undo is passed through untouched.
+      const encodedBody = decodeContentEncoding(rawBuf, upstreamRes.headers['content-encoding']);
+      if (!encodedBody.ok) {
+        res.writeHead(statusCode, { ...passHeaders, 'x-sliverback-rewrite-skipped': `content_encoding; ${encodedBody.encoding}` });
+        res.end(rawBuf);
+        return;
+      }
+      const decoded = decodeHtmlBody(encodedBody.body, ct);
       if (!decoded.ok) {
         // Unsupported charset: serve the page byte-for-byte rather than corrupting it.
         res.writeHead(statusCode, { ...passHeaders, 'content-length': String(rawBuf.length) });
@@ -630,9 +660,16 @@ export function createScopedMitmProxy({
     });
     const headerTimer = setTimeout(() => upstreamReq.destroy(new Error('upstream did not answer the upgrade')), upstreamHeadersTimeoutMs);
     headerTimer.unref?.();
-    const writeHead = (upRes) => {
+    const writeHead = (upRes, { closeDelimited = false } = {}) => {
       let raw = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage || ''}\r\n`;
-      for (let i = 0; i < upRes.rawHeaders.length; i += 2) raw += `${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}\r\n`;
+      for (let i = 0; i < upRes.rawHeaders.length; i += 2) {
+        const lk = String(upRes.rawHeaders[i]).toLowerCase();
+        // The relayed body is Node's already de-chunked stream, ended by closing the socket: a copied
+        // `Transfer-Encoding: chunked` would make the client parse it as chunks and corrupt it.
+        if (closeDelimited && (lk === 'transfer-encoding' || lk === 'connection' || lk === 'keep-alive')) continue;
+        raw += `${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}\r\n`;
+      }
+      if (closeDelimited) raw += 'Connection: close\r\n';
       return `${raw}\r\n`;
     };
     upstreamReq.once('upgrade', (upRes, upSocket, upHead) => {
@@ -650,7 +687,7 @@ export function createScopedMitmProxy({
     // Upstream declined the upgrade (auth failure, 404, ...): relay that answer instead of hanging.
     upstreamReq.once('response', (upRes) => {
       clearTimeout(headerTimer);
-      socket.write(writeHead(upRes));
+      socket.write(writeHead(upRes, { closeDelimited: true }));
       pipeline(upRes, socket, () => socket.destroy());
     });
     upstreamReq.on('error', () => { clearTimeout(headerTimer); refuse(502, 'Bad Gateway'); });

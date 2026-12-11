@@ -118,18 +118,26 @@
   }
 
   function isExternalRuntimeUrl(rawUrl) {
-    const cleaned = String(rawUrl || '').trim().replace(/^['"`]|['"`]$/g, '').trim();
-    if (!cleaned || cleaned.startsWith('#') || (cleaned.startsWith('/') && !cleaned.startsWith('//'))) {
-      return false;
-    }
+    // Resolve like the browser's URL parser (which strips tabs/newlines and reads `\` as `/`) instead of
+    // trusting text prefixes: `/\evil.example/x` and `/\t/evil.example/x` are protocol-relative.
+    const cleaned = String(rawUrl || '')
+      .trim()
+      .replace(/^['"`]|['"`]$/g, '')
+      .replace(/[\t\n\r]/g, '')
+      .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    if (!cleaned || cleaned.startsWith('#')) return false;
     const lower = cleaned.toLowerCase();
     if (/^(?:javascript|vbscript|file|data):/i.test(lower)) return true;
-    if (!/^(?:https?:|wss?:|\/\/)/i.test(lower)) return false;
-    const normalized = cleaned.startsWith('//') ? `https:${cleaned}` : cleaned;
+    const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(cleaned);
+    if (hasScheme && !/^(?:https?:|wss?:)/i.test(lower)) return false;
+    const pageOrigin = global.location && global.location.origin ? String(global.location.origin).toLowerCase() : '';
+    const usablePageOrigin = pageOrigin && pageOrigin !== 'null' ? pageOrigin : '';
     try {
-      const targetOrigin = new URL(normalized).origin.toLowerCase();
-      const pageOrigin = global.location && global.location.origin ? String(global.location.origin).toLowerCase() : '';
-      if (pageOrigin && pageOrigin !== 'null' && targetOrigin === pageOrigin && /^https?:/i.test(normalized)) {
+      const base = usablePageOrigin ? `${usablePageOrigin}/` : 'https://sliverback-relative.invalid/';
+      const resolved = new URL(cleaned, base);
+      const targetOrigin = resolved.origin.toLowerCase();
+      if (!hasScheme) return targetOrigin !== new URL(base).origin.toLowerCase();
+      if (usablePageOrigin && targetOrigin === usablePageOrigin && /^https?:$/i.test(resolved.protocol)) {
         return false;
       }
       return true;
@@ -199,6 +207,14 @@
         while ((um = urlLitRe.exec(s)) !== null) {
           if (isExternalRuntimeUrl(um[2])) {
             fail(`external_fetch_forbidden:${um[2].slice(0, 80)}`);
+          }
+        }
+        // The first argument is checked whatever it looks like: `fetch('/\\evil.example/x')` is off-site.
+        const firstArgRe = /\bfetch\s*\(\s*(['"])([^'"]*)\1/gi;
+        let fm;
+        while ((fm = firstArgRe.exec(s)) !== null) {
+          if (isExternalRuntimeUrl(fm[2])) {
+            fail(`external_fetch_forbidden:${fm[2].slice(0, 80)}`);
           }
         }
         const tplRe = /\bfetch\s*\(\s*`([^`]*)`/gi;
@@ -2478,12 +2494,21 @@
     return true;
   }
 
+  const NON_INSTALLING_PLAN_ACTIONS = new Set([
+    'noop', 'keep_existing', 'clarify', 'pause_rules', 'resume_rules', 'window_reply', 'window_command',
+  ]);
+
   async function applyPlan(plan) {
     if (!plan || typeof plan !== 'object') return { ok: false, error: 'invalid_plan' };
     if (plan.replace_rules === true) {
       resetAllRules();
     } else if (Array.isArray(plan.remove_rules) && plan.remove_rules.length > 0) {
       removeRules(plan.remove_rules);
+    }
+
+    // Non-mutative actions carry no audited page content: never install rules/mutators/page actions for them.
+    if (NON_INSTALLING_PLAN_ACTIONS.has(plan.action)) {
+      return { ok: true, action: plan.action, applied: false };
     }
 
     const {scopedId, scopedRoute} = planRuleScope(plan);

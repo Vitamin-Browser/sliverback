@@ -12,6 +12,7 @@
 
 import { constants as bufferConstants } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDaemonUrl } from '../src/daemon_client.mjs';
@@ -25,8 +26,21 @@ import {
   resolvePublicationPaths,
 } from '../src/sliverback_store.mjs';
 
-const remoteName = process.argv[2] || 'origin';
 const rawUrl = process.argv[3] || '';
+const remoteName = safeRemoteRefName(process.argv[2] || 'origin', rawUrl);
+
+/**
+ * `git fetch sliverback://https/example.com/` (no named remote) passes the URL itself as the remote
+ * name, which is not a valid ref path component ("refs/sliverback/sliverback://..." is rejected by
+ * git). Map such names to a short stable token so anonymous fetches/pushes work.
+ */
+function safeRemoteRefName(name, url) {
+  const n = String(name || '');
+  const validRefPath = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n)
+    && !/(\.\.|\/\/|\/\.|\.lock(\/|$)|\/$)/.test(n);
+  if (n && n !== url && !n.includes('://') && validRefPath) return n;
+  return `url-${crypto.createHash('sha1').update(n || url).digest('hex').slice(0, 12)}`;
+}
 if (!rawUrl) {
   process.stderr.write('usage: git-remote-sliverback <remote> <sliverback://url>\n');
   process.exit(2);

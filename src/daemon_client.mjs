@@ -35,10 +35,21 @@ export function readDaemonInfo(env = process.env) {
  *   3. `SLIVERBACK_PORT`
  *   4. `http://127.0.0.1:47821`
  */
+/**
+ * Base URL for the daemon described by a `daemon.json` record. IPv6 hosts (`::1`) are bracketed, and
+ * wildcard binds are reached over the matching loopback address.
+ */
+export function daemonUrlFromInfo(info) {
+  let host = String(info?.host || '127.0.0.1').trim().replace(/^\[|\]$/g, '');
+  if (host === '0.0.0.0') host = '127.0.0.1';
+  else if (host === '::') host = '::1';
+  return `http://${host.includes(':') ? `[${host}]` : host}:${info.port}`;
+}
+
 export function resolveDaemonUrl(env = process.env) {
   const explicit = String(env.SLIVERBACK_DAEMON_URL || '').trim();
   if (explicit) return explicit.replace(/\/+$/, '');
   const info = readDaemonInfo(env);
-  if (info) return `http://${info.host || '127.0.0.1'}:${info.port}`;
+  if (info) return daemonUrlFromInfo(info);
   return `http://127.0.0.1:${Number(env.SLIVERBACK_PORT) || DEFAULT_DAEMON_PORT}`;
 }

@@ -145,11 +145,12 @@ export function extractOriginsFromAssetMap(assetMap = {}, extraUrls = []) {
 
 /**
  * True for `<script type>` values browsers execute as JavaScript: absent/empty, `module`,
- * or a JavaScript MIME type. Shared with the browser extensions' inline-script splicer.
+ * or one of the HTML spec's JavaScript MIME type essence matches (including the legacy
+ * `text/javascript1.0`-`1.5` and `text/livescript`). Shared with the browser extensions' inline-script splicer.
  */
 export function isJavaScriptScriptType(typeAttr = '') {
   const type = String(typeAttr || '').trim().toLowerCase().split(';')[0].trim();
-  return !type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/jscript)$/.test(type);
+  return !type || type === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/jscript|text\/livescript)$/.test(type);
 }
 
 export function getHtmlAssets(html) {

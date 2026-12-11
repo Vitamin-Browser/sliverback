@@ -15,6 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
 import {
   attachSliverbackCdp,
@@ -23,11 +24,11 @@ import {
   decodeHtmlBody,
   normalizeHtmlCharsetDeclarations,
 } from '../src/cdp_interceptor.mjs';
-import { discoverLiveChromeEndpoints, resolveChromeWsUrl } from '../src/chrome_attach.mjs';
+import { discoverLiveChromeEndpoints, parseDevToolsActivePort, resolveChromeWsUrl } from '../src/chrome_attach.mjs';
 import * as protocol from '../src/browser_protocol.mjs';
 import { normalizeEngineName } from '../src/browser_protocol.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
-import { buildScopedWhitelistPacScript, createScopedMitmProxy, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
+import { buildScopedWhitelistPacScript, createScopedMitmProxy, decodeContentEncoding, ensureLocalCa, issueHostCertificate } from '../src/scoped_mitm_proxy.mjs';
 import { generateHostLeafCert, generateRootCa, validateCaPair } from '../src/x509_certs.mjs';
 
 import { removeWithRetry, useLifoTeardown } from './teardown_helpers.mjs';
@@ -188,10 +189,8 @@ async function launchChromium(t) {
   ], { stdio: 'ignore' });
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   const portFile = path.join(profile, 'DevToolsActivePort');
-  const wsUrl = await pollUntil(() => {
-    const [port, wsPath] = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
-    return `ws://127.0.0.1:${port}${wsPath}`;
-  }, Boolean, { timeout: 20_000 });
+  // Chrome may be caught mid-write: accept the file only once both lines (port + ws path) are present.
+  const wsUrl = await pollUntil(() => parseDevToolsActivePort(portFile)?.wsUrl || null, Boolean, { timeout: 20_000 });
   return { child, wsUrl, profile };
 }
 
@@ -650,6 +649,94 @@ test('proxy: WebSocket upgrades are tunnelled for allowlisted hosts (ws:// absol
   refused.write(upgradeRequest('ws://not-allowed.example/socket', 'not-allowed.example'));
   assert.match(await readUntil(refused, '\r\n'), /^HTTP\/1\.1 403/);
   refused.destroy();
+});
+
+test('proxy: compressed HTML is inflated before rewriting; unknown encodings pass through untouched', async (t) => {
+  const dir = tmpDir(t, 'sb-proxy-gzip-');
+  const html = '<html><head><script src="/app.js" integrity="sha384-abc" crossorigin="anonymous"></script></head><body>gz-marker</body></html>';
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/gz') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip' });
+      res.end(zlib.gzipSync(html));
+    } else if (req.url === '/br') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'br' });
+      res.end(zlib.brotliCompressSync(html));
+    } else if (req.url === '/zstd') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'x-unknown' });
+      res.end(Buffer.from('opaque-bytes'));
+    } else { res.writeHead(404); res.end(); }
+  });
+  const upPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const origin = `http://127.0.0.1:${upPort}`;
+  const proxy = createScopedMitmProxy({
+    port: 0,
+    caDir: path.join(dir, 'ca'),
+    allowlist: ['127.0.0.1'],
+    lookupOverride: (url) => (url.endsWith('/app.js') ? null : { passthroughHtmlSriStrip: true, modifiedUrls: [`${origin}/app.js`] }),
+  });
+  const info = await proxy.start();
+  t.after(() => proxy.stop());
+  const viaProxy = (p) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: info.port, path: `${origin}${p}`, headers: { Host: `127.0.0.1:${upPort}` } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  for (const p of ['/gz', '/br']) {
+    const r = await viaProxy(p);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers['content-encoding'], undefined, `${p}: served decoded`);
+    const text = r.body.toString('utf8');
+    assert.match(text, /gz-marker/, `${p}: body is readable HTML`);
+    assert.doesNotMatch(text, /integrity=/, `${p}: SRI stripped for the modified script`);
+  }
+  const opaque = await viaProxy('/zstd');
+  assert.equal(opaque.headers['content-encoding'], 'x-unknown');
+  assert.equal(opaque.body.toString('utf8'), 'opaque-bytes');
+
+  assert.deepEqual(decodeContentEncoding(Buffer.from('x'), 'identity'), { ok: true, body: Buffer.from('x') });
+  assert.equal(decodeContentEncoding(zlib.deflateSync('d'), 'deflate').body.toString(), 'd');
+  assert.equal(decodeContentEncoding(zlib.deflateRawSync('r'), 'deflate').body.toString(), 'r');
+  assert.equal(decodeContentEncoding(Buffer.from('not gzip'), 'gzip').ok, false);
+});
+
+test('proxy: a refused WebSocket upgrade with a chunked body reaches the client intact', async (t) => {
+  const dir = tmpDir(t, 'sb-proxy-ws-refused-');
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(401, { 'Content-Type': 'text/plain' }); // no Content-Length: Node sends chunked
+    res.write('not ');
+    res.end('authorized');
+  });
+  // No 'upgrade' listener: Node answers the upgrade request with this ordinary response.
+  const upPort = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const proxy = createScopedMitmProxy({ port: 0, caDir: path.join(dir, 'ca'), allowlist: ['127.0.0.1'] });
+  const info = await proxy.start();
+  t.after(() => proxy.stop());
+
+  const sock = net.connect(info.port, '127.0.0.1');
+  await new Promise((resolve) => sock.once('connect', resolve));
+  sock.write(`GET ws://127.0.0.1:${upPort}/socket HTTP/1.1\r\nHost: 127.0.0.1:${upPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGVzdA==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  const raw = await new Promise((resolve, reject) => {
+    let buf = '';
+    sock.on('data', (d) => { buf += d.toString('latin1'); });
+    sock.once('close', () => resolve(buf));
+    sock.once('error', reject);
+  });
+  const [head, body] = raw.split('\r\n\r\n');
+  assert.match(head, /^HTTP\/1\.1 401/);
+  assert.doesNotMatch(head, /transfer-encoding/i, 'the de-chunked body must not be labelled chunked');
+  assert.match(head, /^Connection: close$/mi);
+  assert.equal(body, 'not authorized');
+});
+
+test('protocol: a malformed WebSocket URL rejects with ws_connect_failed instead of a bare TypeError', async () => {
+  const conn = new protocol.CdpConnection('ws://127.0.0.1:9222undefined');
+  await assert.rejects(conn.connect(500), (err) => err.code === 'ws_connect_failed');
 });
 
 // ---------------------------------------------------------------------------------------------------------
