@@ -18,7 +18,7 @@ import { ensurePrivateDirectory } from './sliverback_store.mjs';
 export const DEFAULT_BASE_MODEL = 'thinkingmachines/Inkling-2-Mini';
 export const DEFAULT_SMALL_BASE_MODEL = 'thinkingmachines/Inkling-2-Small';
 export const DEFAULT_SMEAGOL_CHECKPOINT = 'tinker://95f2b32f-d524-50d1-93b4-aa6c4f395b4f:train:0/sampler_weights/smeagol-26b-rl-v34-dual-sampler';
-export const DEFAULT_SMEAGOL_594B_FIREWORKS_MODEL = 'accounts/werg/models/smeagol-594b-fw-v3';
+export const DEFAULT_SMEAGOL_594B_FIREWORKS_MODEL = 'accounts/werg/models/smeagol-594b-fw-v4';
 export const DEFAULT_ATHELAS_CHECKPOINT = 'tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b';
 export const DEFAULT_SMEAGOL_HF_REPO = 'vitamin-browser/smeagol-26b';
 export const DEFAULT_SMEAGOL_594B_HF_REPO = 'vitamin-browser/smeagol-594b';

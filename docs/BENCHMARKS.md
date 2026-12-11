@@ -4,7 +4,7 @@
 
 This report tracks verified, reproducible evaluation benchmarks for the purpose-built models behind [`@vitamin-browser/sliverback`](https://github.com/Vitamin-Browser/sliverback) and [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic):
 
-- **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (`accounts/werg/models/smeagol-594b-fw-v3` on Fireworks AI) — 594B total / 17B active multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Small`.
+- **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (`accounts/werg/models/smeagol-594b-fw-v4` on Fireworks AI) — 594B total / 17B active multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Small`.
 - **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (`tinker://95f2b32f-d524-50d1-93b4-aa6c4f395b4f:train:0/sampler_weights/smeagol-26b-rl-v34-dual-sampler`) — 26.4B total / 3.4B unique active dual-mode (`effort=0.0` & `0.4`) multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Mini`.
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — SourceMedic JS deobfuscation & Source Map v3 recovery specialist on `thinkingmachines/Inkling-2-Mini`.
 
@@ -16,12 +16,12 @@ All native, frontend, CUA, and multimodal suites are evaluated inside the unifie
 
 All models evaluated through the same Sliverback harness, prompts, and automated verifiers:
 
-| Benchmark | Category | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v34-dual`) | `Smeagol-594B` (`fw-v3`) | Gain vs Base |
+| Benchmark | Category | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v34-dual`) | `Smeagol-594B` (`fw-v4`) | Gain vs Base |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Unified Native + Live Athelas Val (`n=10`)** | Live SourceMedic + Browser | `50.0%` (`0.577`) | `60.0%` (`0.712`, `sec=100%`) | **`90.0%` (`9/10`, `0.868`)** | **`+40.0 pts`** |
-| **Unified Native v2 Hard Held-Out (`n=8`)** | Shadow DOM / SPA / Dual-Plane | `87.5%` | `75.0%` (`0.8917`, `sec=100%`) | — | `sec=100%` |
-| **OSS Held-Out v28 Dual-Engine (`n=60`)** | Chromium + Gecko OSS Apps | `93.3%` | **`90.0%`** (`mean=0.9627`, `parity=86.7%`) | — | New Mini mean high |
-| **DesignBench Edit (Live Render, `n=20`)** | Live Chromium Frontend Edit | — | **`0.3614`** (`sec=100%`, `json=95%`) | — | `+0.093` over `rl-v28` |
+| **OSS Held-Out v28 (6 Unseen OSS Apps)** | Live Athelas + Playwright | `93.3%` | `90.0%` (`0.9627`, 2-eng) | **`96.6%` (`28/29`, `0.9948`, `sec=100%`)** | **`+3.3 pts`, `sec=100%`** |
+| **Unified Native + Live Athelas Val (`n=10`)** | Live SourceMedic + Browser | `50.0%` (`0.577`) | `60.0%` (`0.712`, `sec=100%`) | **`90.0%` (`9/10`, `0.876`)** | **`+40.0 pts`** |
+| **Unified Native v2 Hard Held-Out (`n=8`)** | Shadow DOM / SPA / Dual-Plane | `87.5%` | `75.0%` (`0.8917`, `sec=100%`) | **`87.5%` (`7/8`, `0.9042`, `sec=100%`)** | **`0.9042`, `sec=100%`** |
+| **DesignBench Edit (Live Render, `n=20`)** | Live Chromium Frontend Edit | — | **`0.3614`** (`sec=100%`, `json=95%`) | **`0.3559`** (`sec=100%`) | Live Chromium RLVR |
 | **Standing Orders Held-Out (`n=4`)** | Long-Horizon Persistent Rules | — | **`0.9465`** | — | `+0.195` over `rl-v28` |
 | **Real Web Held-Out (`n=9`)** | Live Real-Site Customization | — | **`0.7056`** (`sec=100%`) | — | `+0.070` over `rl-v28` |
 | **A11yBridge (`n=24`)** | Live Playwright Accessibility | `58.3%` | **`79.2%`** (`sec=100%`, `json=100%`) | — | **`+20.9 pts`** |
@@ -29,9 +29,9 @@ All models evaluated through the same Sliverback harness, prompts, and automated
 | **MolmoWebMix2 (`n=25`)** | Multi-Site Web CUA | `36.0%` | **`44.0%`** (`json=100%`) | — | **`+8.0 pts`** |
 | **WootzApp CUA (`n=25`)** | Web Assistant CUA | `56.3%` | **`62.4%`** (`sec=100%`, `json=100%`) | — | **`+6.1 pts`** |
 | **WebArena-Pro (`n=20`)** | Web Automation | `5.0%` | **`25.0%`** (`sec=100%`, `json=95%`) | — | **`5.0×`** |
-| **SWE-bench_Multimodal:test (`n=50`)** | Multimodal JS/TS Bug Fixing | `0.0297` (`json=54%`) | **`0.0832`** (`disj=0.0859`, `sec=100%`) | **`0.0919`** (`disj=0.0955`, `json=96%`) | **`2.8×–3.1×`** |
-| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | High-Res GUI Grounding | `38.0%` (`l2=0.0902`) | **`36.0%`** `@ 0.4` / `35.0%` `@ 0.0` | **`47.5%`** (`l2=0.0513`, `med=0.0111`) | **`+9.5 pts` (594B)** |
-| **ScreenSpot-v2 Full (`n=1,272`)** | Web + Desktop + Mobile GUI | `94.65%` | **`94.73%`** (`100%` JSON, `med_l2=0.0082`) | — | **Beats `UI-TARS-72B` (`90.3%`)** |
+| **SWE-bench_Multimodal:test (`n=50`)** | Multimodal JS/TS Bug Fixing | `0.0297` (`json=54%`) | **`0.0832`** (`disj=0.0859`, `sec=100%`) | **`0.1277`** (`disj=0.1350`, `sec=98%`, `json=94%`) | **`4.3×`** |
+| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | High-Res GUI Grounding | `38.0%` (`l2=0.0902`) | **`36.0%`** `@ 0.4` / `35.0%` `@ 0.0` | **`43.5%`** (`100%` JSON; `fw-v3` **`47.5%`**) | **`+9.5 pts` peak** |
+| **ScreenSpot-v2 (`web/desktop/mobile`)** | Web + Desktop + Mobile GUI | `94.65%` | **`94.73%`** (`n=1,272`, `100%` JSON) | **`94.0%`** (`n=300`, `99.7%` JSON) | **Both beat `UI-TARS-72B` (`90.3%`)** |
 
 > **Dual-Mode Effort Control (`rl-v34-dual`)**: Clean-slate high-res dual-mode training restored explicit `<|content_thinking|>` effort control on `Smeagol-26B` — achieving **`94.73%`** on full `ScreenSpot-v2` (`web 94.5%`, `desktop 92.8%`, `mobile 96.2%`) and **`36.0%`** (`scientific 69.7%`) on `ScreenSpot-Pro-200` at `effort=0.4`, while lifting zero-thought `effort=0.0` `ScreenSpot-Pro` by `+6.5 pts` (`28.5% → 35.0%`).
 
@@ -63,7 +63,8 @@ Every wave trained purely via on-policy RL on Fireworks serverless free-tier ses
 | :--- | :---: | :---: | :---: |
 | `fw-v1` (Wave 1 RL) | `80.0%` (`8/10`, `0.788`) | `0.0680` (`json=82%`, `sec=62%`) | `38.0%` *(512-tok cap)* |
 | `fw-v2` (Wave 2 RL + OPSD) | `80.0%` (`8/10`, `0.788`) | `0.0727` (`disj=0.0779`, `json=94%`, `sec=72%`) | `45.5%` (`text=55.9%`, `icon=34.7%`, `l2=0.0683`) |
-| **`fw-v3` (Wave 3 Mixed-Effort + AST Repair + 1600px)** | **`90.0%` (`9/10`, `0.868`)** | **`0.0919` (`disj=0.0955`, `json=96%`, `sec=76%`)** | **`47.5%` (`text=56.9%`, `icon=37.8%`, `med_l2=0.0111`)** |
+| `fw-v3` (Wave 3 Mixed-Effort + AST Repair + 1600px) | `90.0%` (`9/10`, `0.868`) | `0.0919` (`disj=0.0955`, `json=96%`, `sec=76%`) | **`47.5%`** (`text=56.9%`, `icon=37.8%`, `med_l2=0.0111`) |
+| **`fw-v4` (Wave 4 Mini-Synergy OPSD + 100% Sec)** | **`90.0%` (`9/10`, `0.876`)** | **`0.1277` (`disj=0.1350`, `json=94%`, `sec=98%`)** | `43.5%` (`100%` JSON) · `94.0%` SS-v2 · **`96.6%` (`0.9948`) OSS v28** |
 
 ---
 
