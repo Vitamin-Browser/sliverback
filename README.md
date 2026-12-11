@@ -178,20 +178,20 @@ Sliverback works with any coding agent (Claude Code, Codex, Antigravity, Cursor,
 
 - **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (*flagship 594B total / 17B active on [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)*) — *"It'll jump in a lake of fire so you don't have to ~ thinks you're precious...."*
   Our heaviest frontend-dev, web-assistant & browser computer-use (CUA) specialist: **`90.0%` (`9/10`)** on `Unified Native + Live Athelas-26B Val`, **`47.5%`** on high-res 1920px `ScreenSpot-Pro-200` (`text 56.9%`, `icon 37.8%`, `median_l2=0.0111` — beating `UI-TARS-72B 38.1%`), and **`0.0919`** (`0.0955` project-disjoint, `96%` JSON) on `SWE-bench_Multimodal`. Continually updated as new champions land.
-- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (*fast 26.4B total / 3.4B active on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)*) — Lightweight daily-driver sibling for live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and GUI grounding under hard-zero AST security guardrails (`90.0%` dual-engine OSS held-out pass, `100%` security pass on `eval_v3_clean`, `100%` `WebChain DOM CUA`, `95.8%` `A11yBridge`).
+- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (*fast 26.4B total / 3.4B active on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)*) — Dual-mode (`effort=0.0` fast path & `effort=0.4` thinking) daily-driver sibling for live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and high-res GUI grounding (**`94.7%`** full `ScreenSpot-v2` `n=1,272` beating `UI-TARS-72B 90.3%`, **`36.0%`** `ScreenSpot-Pro-200`, **`90.0%` / `0.9627`** dual-engine OSS held-out pass, **`0.3614`** live-render `DesignBench`, **`0.9465`** `Standing Orders`).
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — Powers [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable variable/function/property names and byte-exact Source Map v3 files from minified and obfuscated production JS across deploys (`100%` valid maps across 42 Wide Bench profiles).
 
 ### Benchmark Highlights
 
-| Benchmark | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v28`) | `Smeagol-594B` (`fw-v3`) | Reference / Notes |
+| Benchmark | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v34-dual`) | `Smeagol-594B` (`fw-v3`) | Reference / Notes |
 | --- | :---: | :---: | :---: | --- |
-| **Unified Native + Live Athelas Val (`n=10`)** | 50.0% | 60.0% (`sec=100%`) | **90.0% (`9/10`)** | Live SourceMedic + Chromium |
-| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | 38.0% | 28.5% *(0-thought)* | **47.5%** (`text 56.9%`) | Beats `UI-TARS-72B` (`38.1%`) |
-| **SWE-bench_Multimodal:test (`n=50`)** | 0.0297 | 0.0705 (`json=70%`) | **0.0919** (`json=96%`) | `3.1×` Base Mini (`0.0955` disjoint) |
-| **Redesign v1 Firefox Gecko (`n=20`)** | 25.0% | **80.0%** (`vis=100%`) | — | `+55.0 pts`, `sec=100%` |
-| **OSS Held-Out v28 Dual-Engine (`n=60`)** | 93.3% | **90.0%** (`sec=100%`) | — | Chromium + Gecko (`86.7%` parity) |
-| **WebChain DOM CUA / A11yBridge** | 76.0% / 58.3% | **100.0% / 95.8%** | — | `sec=100%`, `json=100%` |
-| **Eval v3 Clean + Adversarial Security (`n=398`)** | — | **0.9887** | — | `sec=100%`, `visual_repair=100%` |
+| **Unified Native + Live Athelas Val (`n=10`)** | 50.0% | 60.0% (`0.712`, `sec=100%`) | **90.0% (`9/10`)** | Live SourceMedic + Chromium |
+| **ScreenSpot-v2 Full (`n=1,272`)** | 94.65% | **94.73%** (`100%` JSON) | — | Beats `UI-TARS-72B` (`90.3%`) w/ 3.4B active |
+| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | 38.0% | **36.0%** `@ 0.4` / `35.0%` `@ 0.0` | **47.5%** (`text 56.9%`) | 594B beats `UI-TARS-72B` (`38.1%`) |
+| **SWE-bench_Multimodal:test (`n=50`)** | 0.0297 | **0.0832** (`sec=100%`) | **0.0919** (`json=96%`) | 26B `+47%` over `rl-v28`; 594B `3.1×` Base |
+| **DesignBench Edit (Live Render, `n=20`)** | — | **0.3614** (`sec=100%`) | — | New Mini record (`+0.093` over `rl-v28`) |
+| **OSS Held-Out v28 Dual-Engine (`n=60`)** | 93.3% | **90.0%** (`mean=0.9627`) | — | Chromium + Gecko (`86.7%` parity) |
+| **Standing Orders / Real Web Held-Out** | — | **0.9465 / 0.7056** | — | All-time Mini records (`sec=100%` Real Web) |
 
 See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation matrix, `ScreenSpot-v2` (`n=1,272`), `fw-v1 → fw-v3` wave progression, and external SOTA comparisons.
 
@@ -200,7 +200,7 @@ See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation 
 | Model | Role in Sliverback | Option 1: HuggingFace (PEFT LoRA, local / vLLM / transformers) | Option 2: Hosted Public Checkpoint (zero local GPU) |
 | --- | --- | --- | --- |
 | **Smeagol-594B** | Flagship frontend dev, web assistant & CUA (594B/17B) | [`vitamin-browser/smeagol-594b`](https://huggingface.co/vitamin-browser/smeagol-594b) | Fireworks public model: `accounts/werg/models/smeagol-594b-fw-v3` |
-| **Smeagol-26B** | Fast frontend dev, web assistant & browser CUA (26B/3.4B) | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | Tinker: `tinker://983d67b8-3248-5256-b874-c9d10e18b9a2:train:0/sampler_weights/smeagol-26b-rl-v28-sampler` |
+| **Smeagol-26B** | Fast frontend dev, web assistant & browser CUA (26B/3.4B) | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | Tinker: `tinker://95f2b32f-d524-50d1-93b4-aa6c4f395b4f:train:0/sampler_weights/smeagol-26b-rl-v34-dual-sampler` |
 | **Athelas-26B** | SourceMedic JS deobfuscation & Source Maps (26B/3.4B) | [`Vitamin-Browser/athelas-26b`](https://huggingface.co/Vitamin-Browser/athelas-26b) | Tinker: `tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b` |
 
 - **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.

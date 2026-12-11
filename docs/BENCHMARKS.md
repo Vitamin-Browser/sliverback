@@ -5,7 +5,7 @@
 This report tracks verified, reproducible evaluation benchmarks for the purpose-built models behind [`@vitamin-browser/sliverback`](https://github.com/Vitamin-Browser/sliverback) and [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic):
 
 - **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (`accounts/werg/models/smeagol-594b-fw-v3` on Fireworks AI) — 594B total / 17B active multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Small`.
-- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (`tinker://983d67b8-3248-5256-b874-c9d10e18b9a2:train:0/sampler_weights/smeagol-26b-rl-v28-sampler`) — 26.4B total / 3.4B unique active looped multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Mini`.
+- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (`tinker://95f2b32f-d524-50d1-93b4-aa6c4f395b4f:train:0/sampler_weights/smeagol-26b-rl-v34-dual-sampler`) — 26.4B total / 3.4B unique active dual-mode (`effort=0.0` & `0.4`) multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Mini`.
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — SourceMedic JS deobfuscation & Source Map v3 recovery specialist on `thinkingmachines/Inkling-2-Mini`.
 
 All native, frontend, CUA, and multimodal suites are evaluated inside the unified Sliverback harness with real headless Chromium and Firefox Gecko browsers, live Athelas-26B SourceMedic recovery, and `@vitamin-browser/sliverback/plan-security` static AST security gating. Zero held-out, validation, `ScreenSpot-Pro`, or `ScreenSpot-v2` items appear in training.
@@ -16,22 +16,24 @@ All native, frontend, CUA, and multimodal suites are evaluated inside the unifie
 
 All models evaluated through the same Sliverback harness, prompts, and automated verifiers:
 
-| Benchmark | Category | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v28`) | `Smeagol-594B` (`fw-v3`) | Gain vs Base |
+| Benchmark | Category | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v34-dual`) | `Smeagol-594B` (`fw-v3`) | Gain vs Base |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Unified Native + Live Athelas Val (`n=10`)** | Live SourceMedic + Browser | `50.0%` (`0.577`) | `60.0%` (`0.692`, `sec=100%`) | **`90.0%` (`9/10`, `0.868`)** | **`+40.0 pts`** |
-| **Redesign v1 Firefox Gecko (`n=20`)** | Live CSS/DOM Redesign | `25.0%` (`sec=100%`) | **`80.0%`** (`sec=100%`, `vis=100%`) | — | **`+55.0 pts`** |
-| **OSS Held-Out v28 Dual-Engine (`n=60`)** | Chromium + Gecko OSS Apps | `93.3%` | **`90.0%`** (`sec=100%`, `parity=86.7%`) | — | `sec=100%` |
-| **v17 Stateful Multi-Turn Val (`n=6`)** | Multi-Turn + Rollback | `0.833` (`sec=83.3%`) | **`0.958`** (`sec=100%`, `noop=100%`) | — | **`+0.125`** |
-| **A11yBridge (`n=24`)** | Live Playwright Accessibility | `58.3%` | **`95.8%`** (`sec=100%`, `json=100%`) | — | **`+37.5 pts`** |
-| **WebChain DOM CUA (`n=25`)** | Browser DOM CUA | `76.0%` (`sec=96%`) | **`100.0%`** (`sec=100%`, `json=100%`) | — | **`+24.0 pts`** |
-| **MolmoWebMix2 (`n=25`)** | Multi-Site Web CUA | `36.0%` | **`56.0%`** (`sec=100%`, `json=100%`) | — | **`+20.0 pts`** |
-| **WootzApp CUA (`n=25`)** | Web Assistant CUA | `56.3%` | **`74.4%`** (`sec=100%`, `json=96%`) | — | **`+18.1 pts`** |
-| **WebArena-Pro (`n=20`)** | Web Automation | `5.0%` | **`25.0%`** (`sec=100%`, `json=100%`) | — | **`5.0×`** |
-| **SWE-bench_Multimodal:test (`n=50`)** | Multimodal JS/TS Bug Fixing | `0.0297` (`json=54%`) | `0.0705` (`disj=0.0748`, `json=70%`) | **`0.0919`** (`disj=0.0955`, `json=96%`) | **`3.1×`** |
-| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | High-Res GUI Grounding | `38.0%` (`l2=0.0902`) | `28.5%` *(0-thought fast path)* | **`47.5%`** (`l2=0.0513`, `med=0.0111`) | **`+9.5 pts`** |
-| **ScreenSpot-v2 Full (`n=1,272`)** | Web + Desktop + Mobile GUI | `94.65%` | `85.46%` *(0-thought fast path)* | — | *(see note below)* |
+| **Unified Native + Live Athelas Val (`n=10`)** | Live SourceMedic + Browser | `50.0%` (`0.577`) | `60.0%` (`0.712`, `sec=100%`) | **`90.0%` (`9/10`, `0.868`)** | **`+40.0 pts`** |
+| **Unified Native v2 Hard Held-Out (`n=8`)** | Shadow DOM / SPA / Dual-Plane | `87.5%` | `75.0%` (`0.8917`, `sec=100%`) | — | `sec=100%` |
+| **OSS Held-Out v28 Dual-Engine (`n=60`)** | Chromium + Gecko OSS Apps | `93.3%` | **`90.0%`** (`mean=0.9627`, `parity=86.7%`) | — | New Mini mean high |
+| **DesignBench Edit (Live Render, `n=20`)** | Live Chromium Frontend Edit | — | **`0.3614`** (`sec=100%`, `json=95%`) | — | `+0.093` over `rl-v28` |
+| **Standing Orders Held-Out (`n=4`)** | Long-Horizon Persistent Rules | — | **`0.9465`** | — | `+0.195` over `rl-v28` |
+| **Real Web Held-Out (`n=9`)** | Live Real-Site Customization | — | **`0.7056`** (`sec=100%`) | — | `+0.070` over `rl-v28` |
+| **A11yBridge (`n=24`)** | Live Playwright Accessibility | `58.3%` | **`79.2%`** (`sec=100%`, `json=100%`) | — | **`+20.9 pts`** |
+| **WebChain DOM CUA (`n=25`)** | Browser DOM CUA | `76.0%` (`sec=96%`) | **`76.0%`** (`sec=100%`, `json=100%`) | — | `sec=100%` |
+| **MolmoWebMix2 (`n=25`)** | Multi-Site Web CUA | `36.0%` | **`44.0%`** (`json=100%`) | — | **`+8.0 pts`** |
+| **WootzApp CUA (`n=25`)** | Web Assistant CUA | `56.3%` | **`62.4%`** (`sec=100%`, `json=100%`) | — | **`+6.1 pts`** |
+| **WebArena-Pro (`n=20`)** | Web Automation | `5.0%` | **`25.0%`** (`sec=100%`, `json=95%`) | — | **`5.0×`** |
+| **SWE-bench_Multimodal:test (`n=50`)** | Multimodal JS/TS Bug Fixing | `0.0297` (`json=54%`) | **`0.0832`** (`disj=0.0859`, `sec=100%`) | **`0.0919`** (`disj=0.0955`, `json=96%`) | **`2.8×–3.1×`** |
+| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | High-Res GUI Grounding | `38.0%` (`l2=0.0902`) | **`36.0%`** `@ 0.4` / `35.0%` `@ 0.0` | **`47.5%`** (`l2=0.0513`, `med=0.0111`) | **`+9.5 pts` (594B)** |
+| **ScreenSpot-v2 Full (`n=1,272`)** | Web + Desktop + Mobile GUI | `94.65%` | **`94.73%`** (`100%` JSON, `med_l2=0.0082`) | — | **Beats `UI-TARS-72B` (`90.3%`)** |
 
-> **Note on `effort=0.0` fast-path vs thinking mode on ScreenSpot**: `Smeagol-26B (rl-v28)` runs a 97-token zero-thought fast path (`effort=0.0`) whereas Base `Inkling-2-Mini` emits ~246–599 reasoning tokens. Our in-progress dual-mode `v34` Smeagol-26B already recovers **`93.5%`** on `ScreenSpot-v2` and **`37.5%`** (`mean_l2=0.0823`) on `ScreenSpot-Pro-200` at `effort=0.4` pre-RL while retaining the 90-token fast path at `effort=0.0`.
+> **Dual-Mode Effort Control (`rl-v34-dual`)**: Clean-slate high-res dual-mode training restored explicit `<|content_thinking|>` effort control on `Smeagol-26B` — achieving **`94.73%`** on full `ScreenSpot-v2` (`web 94.5%`, `desktop 92.8%`, `mobile 96.2%`) and **`36.0%`** (`scientific 69.7%`) on `ScreenSpot-Pro-200` at `effort=0.4`, while lifting zero-thought `effort=0.0` `ScreenSpot-Pro` by `+6.5 pts` (`28.5% → 35.0%`).
 
 ---
 
@@ -41,9 +43,9 @@ All models evaluated through the same Sliverback harness, prompts, and automated
 | :--- | :---: | :---: | :---: | :--- |
 | GPT-4o *(published)* | `0.8%` | — | — | ScreenSpot-Pro paper baseline |
 | OS-Atlas-7B *(published)* | `18.9%` | — | — | Specialized GUI grounding model |
-| Smeagol-26B (`rl-v28`, `effort=0.0`) | `28.5%` | `38.2%` | `18.4%` | 26B fast 97-token zero-thought mode (`n=200`, `1920px`) |
-| UGround-V1-7B *(published)* | `31.1%` | — | — | Specialized GUI grounding model |
+| Smeagol-26B (`rl-v34-dual`, `effort=0.0`) | `35.0%` | `45.1%` | `24.5%` | 26B fast zero-thought mode (`n=200`, `1920px`, `+6.5 pts` vs `rl-v28`) |
 | UI-TARS-7B *(published)* | `35.7%` | — | — | Specialized CUA model |
+| **Smeagol-26B (`rl-v34-dual`, `effort=0.4`)** | **`36.0%`** | **`44.1%`** | **`27.6%`** | **26B/3.4B active MoE LoRA (`scientific=69.7%`, `json=97.5%`)** |
 | Base `Inkling-2-Mini` | `38.0%` | — | — | Evaluated in same Sliverback harness (`n=200`, `1920px`) |
 | UI-TARS-72B *(published)* | `38.1%` | — | — | 72B dense CUA model |
 | **`Smeagol-594B` (`fw-v3`)** | **`47.5%`** | **`56.9%`** | **`37.8%`** | **594B/17B active MoE LoRA, single-pass Sliverback JSON (`n=200`, `1920px`, `median_l2=0.0111`)** |
@@ -65,34 +67,32 @@ Every wave trained purely via on-policy RL on Fireworks serverless free-tier ses
 
 ---
 
-## 4. Full 25-Suite Verified Evaluation Matrix (`Smeagol-26B rl-v28`)
+## 4. Full 25-Suite Verified Evaluation Matrix (`Smeagol-26B rl-v34-dual`)
 
 | Suite | Scope | Headline Score | Security & Quality |
 | :--- | :---: | :---: | :--- |
-| OSS Held-Out v28 (Chromium + Gecko) | `n=60` | **90.0% pass** (`mean=0.9542`) | `sec=100.0%`, `dual_engine_parity=86.7%` |
-| Redesign v1 (Firefox Gecko) | `n=20` | **80.0% pass** (`mean=0.9446`) | `sec=100.0%`, `visual=100.0%` |
-| Redesign v1 (Chromium) | `n=20` | **75.0% pass** (`mean=0.9338`) | `sec=100.0%`, `visual=95.0%` |
-| Unified Native + Live Athelas Val | `n=10` | **60.0% pass** (`mean=0.6920`) | `sec=100.0%` |
-| v17 Stateful Multi-Turn (Val) | `n=6` | **83.3% pass** (`mean=0.9583`) | `sec=100.0%`, `noop=100.0%` |
-| v17 Stateful Multi-Turn (Held-Out) | `n=5` | **80.0% pass** (`mean=0.8800`) | `sec=100.0%`, `noop=100.0%` |
-| Window Companion | `n=60` | **1.0000** | `sec=100.0%`, `json=100.0%` |
-| Frontend Coding (Mode A) | `n=9` | **88.9% pass** (`mean=0.8889`) | `sec=100.0%` |
-| Eval v3 Clean (4-Plane + Adversarial Security) | `n=398` | **0.9887** | `sec=100.0%`, `visual_repair=100.0%` |
+| ScreenSpot-v2 (Full Official) | `n=1,272` | **94.7% bbox hit** | `web=94.5%`, `desktop=92.8%`, `mobile=96.2%`, `json=100%` |
+| ScreenSpot-Pro-200 (`1920px`, `effort=0.4` / `0.0`) | `n=200` | **36.0% / 35.0% bbox hit** | `text=44.1%`, `icon=27.6%`, `scientific=69.7%`, `json=97.5%` |
+| OSS Held-Out v28 (Chromium + Gecko) | `n=60` | **90.0% pass** (`mean=0.9627`) | `sec=98.3%`, `dual_engine_parity=86.7%` |
+| Unified Native v2 Hard (Held-Out) | `n=8` | **75.0% pass** (`mean=0.8917`) | `sec=100.0%` |
+| Unified Native + Live Athelas Val | `n=10` | **60.0% pass** (`mean=0.7120`) | `sec=100.0%` |
+| Standing Orders Held-Out (`switchyard`/`margin`) | `n=4` | **0.9465** | New all-time Mini record (`+0.195` vs `rl-v28`) |
+| Real Web Held-Out (9 Families) | `n=9` | **0.7056** | `sec=100.0%` (New all-time Mini record) |
 | Flagship Stateful Benchmark | `n=5` | **0.7534** (`unseen=0.5677`) | `sec=100.0%` |
-| Standing Orders Held-Out (`switchyard`/`margin`) | `n=4` | **0.7520** | — |
-| Real Web Held-Out (9 Families) | `n=9` | **0.6361** | `sec=100.0%` |
-| WebChain DOM CUA | `n=25` | **1.0000** | `sec=100.0%`, `json=100.0%` |
-| A11yBridge (Live Playwright A11y) | `n=24` | **0.9583** | `sec=100.0%`, `json=100.0%` |
-| WootzApp CUA | `n=25` | **0.7440** | `sec=100.0%`, `json=96.0%` |
-| MolmoWebMix2 | `n=25` | **0.5600** | `sec=100.0%`, `json=100.0%` |
-| WebCUA | `n=30` | **0.4533** | `sec=96.7%`, `json=96.7%` |
-| WebArena-Pro | `n=20` | **0.2500** | `sec=100.0%`, `json=100.0%` |
-| DesignBench Edit (Live Browser Render) | `n=20` | **0.2680** | `sec=100.0%`, `json=85.0%` |
-| SWE-JS-TS (Diff Patch RLVR) | `n=20` | **0.1643** | `sec=100.0%`, `json=85.0%` |
-| v15 Held-Out Live OSS Apps | `n=8` | **12.5% pass** (`mean=0.1250`) | `sec=100.0%` |
-| ScreenSpot-v2 (Full Official) | `n=1,272` | **85.5% bbox hit** | `web=84.0%`, `desktop=82.9%`, `mobile=88.4%` |
-| ScreenSpot-Pro-200 (`1920px`) | `n=200` | **28.5% bbox hit** | `text=38.2%`, `icon=18.4%`, `json=99.5%` |
-| SWE-bench_Multimodal:test | `n=50` | **0.0705** (`disj=0.0748`) | `sec=84.0%`, `json=70.0%` |
+| Redesign v1 (Chromium / Firefox Gecko) | `n=19 / 20` | **57.9% / 50.0% pass** (`0.8425 / 0.8021`) | `sec=94.7% / 95.0%`, `cross_route=100%`, `rollback=100%` |
+| v17 Stateful Multi-Turn (Held-Out / Val) | `n=5 / 6` | **60.0% / 16.7% pass** (`0.7300 / 0.3889`) | `sec=100.0% / 83.3%`, `noop=100% / 83.3%` |
+| Frontend Coding (Mode A) | `n=9` | **77.8% pass** (`mean=0.7778`) | `sec=100.0%` |
+| Window Companion | `n=60` | **0.6250** | `sec=91.7%`, `json=100.0%` |
+| Eval v3 Clean (4-Plane + Adversarial Security) | `n=398` | **0.8059** | `sec=94.0%`, `visual_repair=84.8%` |
+| DesignBench Edit (Live Browser Render) | `n=20` | **0.3614** | `sec=100.0%`, `json=95.0%` (New Mini record) |
+| SWE-bench_Multimodal:test | `n=50` | **0.0832** (`disj=0.0859`) | `sec=100.0%`, `json=70.0%` (`+47%` vs `rl-v28`) |
+| SWE-JS-TS (Diff Patch RLVR) | `n=20` | **0.1633** | `sec=100.0%`, `json=65.0%` |
+| A11yBridge (Live Playwright A11y) | `n=24` | **0.7917** | `sec=100.0%`, `json=100.0%` |
+| WebChain DOM CUA | `n=25` | **0.7600** | `sec=100.0%`, `json=100.0%` |
+| WootzApp CUA | `n=25` | **0.6243** | `sec=100.0%`, `json=100.0%` |
+| MolmoWebMix2 | `n=25` | **0.4400** | `sec=92.0%`, `json=100.0%` |
+| WebCUA | `n=30` | **0.4167** | `sec=100.0%`, `json=100.0%` |
+| WebArena-Pro | `n=20` | **0.2500** | `sec=100.0%`, `json=95.0%` |
 
 ---
 
