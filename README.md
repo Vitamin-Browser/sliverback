@@ -178,21 +178,22 @@ Sliverback works with any coding agent (Claude Code, Codex, Antigravity, Cursor,
 
 - **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (*flagship 594B total / 17B active on [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)*) — *"It'll jump in a lake of fire so you don't have to ~ thinks you're precious...."*
   Our heaviest frontend-dev, web-assistant & browser computer-use (CUA) specialist: **`96.6%` (`28/29`, `mean=0.9948`, `sec=100%`)** on `OSS Held-Out v28` (6 unseen OSS apps + live Athelas SourceMedic), **`90.0%` (`9/10`, `0.876`)** on `Unified Native + Live Athelas-26B Val`, **`87.5%` (`7/8`, `sec=100%`)** on `Unified Hard v2`, **`94.0%`** on `ScreenSpot-v2`, **`43.5%`** (`100%` JSON; `47.5%` on `fw-v3`) on 1920px `ScreenSpot-Pro-200`, **`0.3559`** (`sec=100%`) on live-render `DesignBench`, and **`0.1277`** (`0.1350` disjoint, `98%` sec) on `SWE-bench_Multimodal`. Continually updated as new champions land.
-- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (*fast 26.4B total / 3.4B active on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)*) — Dual-mode (`effort=0.0` fast path & `effort=0.4` thinking) daily-driver sibling for live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and high-res GUI grounding (**`39.5%`** `ScreenSpot-Pro-200` beating Base `Inkling-2-Mini 38.0%` & `UI-TARS-72B 38.1%`, **`94.4%`** full `ScreenSpot-v2` `n=1,272`, **`70.0%`** `Unified Native Val`, **`100.0%`** `v17 Held-Out`, **`0.9694`** @ `100%` sec on dual-engine `OSS Held-Out v28`, **`0.9978`** `Standing Orders`).
+- **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (*fast 26.4B total / 3.4B active on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)*) — Dual-mode (`effort=0.0` fast path & `effort=0.4` thinking) daily-driver sibling for live CSS/DOM redesigns, Shadow DOM & WCAG accessibility repair, SourceMedic bundle patching (`source_hooks`), standing orders, and high-res GUI grounding (**`40.5%`** `ScreenSpot-Pro-200` beating Base `Inkling-2-Mini 38.0%` & `UI-TARS-72B 38.1%`, **`94.34%`** full `ScreenSpot-v2` `n=1,272` @ `100%` JSON, **`95.0%` (`57/60`, `sec=100%`)** dual-engine `OSS Held-Out v28`, **`100.0%` (`8/8`)** `Unified Hard v2`, **`70.0%` (`0.769`)** `Unified Native Val`, **`0.9928`** `Flagship Unseen`, **`0.9387`** `Eval v3 Clean`, **`0.3626`** live-render `DesignBench`, **`100%`** `v17 Val` / `Frontend Coding` / `A11yBridge` / `WebChain DOM CUA`).
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — Powers [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic) (`createClient`, `mapAssets`, `extractSources`) to recover readable variable/function/property names and byte-exact Source Map v3 files from minified and obfuscated production JS across deploys (`100%` valid maps across 42 Wide Bench profiles).
 
 ### Benchmark Highlights
 
-| Benchmark | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v35-dual`) | `Smeagol-594B` (`fw-v4`) | Reference / Notes |
+| Benchmark | Base `Inkling-2-Mini` | `Smeagol-26B` (`rl-v36-dual`) | `Smeagol-594B` (`fw-v4`) | Reference / Notes |
 | --- | :---: | :---: | :---: | --- |
-| **OSS Held-Out v28 (6 Unseen OSS Apps)** | 93.3% | 88.3% (`mean=0.9694`, `sec=100%`) | **96.6% (`0.9948`, `sec=100%`)** | Live Athelas SourceMedic + Playwright |
-| **Unified Native + Live Athelas Val (`n=10`)** | 50.0% | **70.0%** (`0.759`, `sec=100%`) | **90.0% (`9/10`, `0.876`)** | Live SourceMedic + Chromium |
-| **Unified Native v2 Hard Held-Out (`n=8`)** | 87.5% | 75.0% (`0.892`, `sec=100%`) | **87.5% (`0.904`, `sec=100%`)** | Shadow DOM / SPA / Dual-Plane |
-| **ScreenSpot-v2 (`web/desktop/mobile`)** | 94.65% | **94.42%** (`n=1,272`, `99.9%` JSON) | **94.0%** (`n=300`, `99.7%` JSON) | Both beat `UI-TARS-72B` (`90.3%`) |
-| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | 38.0% | **39.5%** (`text 52.9%`) | **43.5%** (`100%` JSON; `fw-v3` `47.5%`) | Both beat `UI-TARS-72B` (`38.1%`) |
-| **SWE-bench_Multimodal:test (`n=50`)** | 0.0297 | 0.0552 (`sec=96%`; `v34` `0.0832`) | **0.1277** (`0.1350` disj, `sec=98%`) | 594B `4.3×` Base Mini (`+39%` vs `fw-v3`) |
-| **DesignBench Edit (Live Render, `n=20`)** | — | 0.3260 (`v34` `0.3614`) | **0.3559** (`sec=100%`) | Live Playwright Chromium render |
-| **v17 Held-Out / Standing Orders** | — | **100.0% / 0.9978** | — | All-time Mini records (`sec=100%`) |
+| **OSS Held-Out v28 (6 Unseen OSS Apps)** | 93.3% | **95.0%** (`57/60`, `0.9758`, `sec=100%`, 2-eng) | **96.6% (`0.9948`, `sec=100%`)** | Live Athelas SourceMedic + Playwright |
+| **Unified Native + Live Athelas Val (`n=10`)** | 50.0% | **70.0%** (`0.769`, `sec=100%`) | **90.0% (`9/10`, `0.876`)** | Live SourceMedic + Chromium |
+| **Unified Native v2 Hard Held-Out (`n=8`)** | 87.5% | **100.0% (`8/8`, `sec=100%`)** | 87.5% (`0.904`, `sec=100%`) | Shadow DOM / SPA / Dual-Plane |
+| **ScreenSpot-v2 (`web/desktop/mobile`)** | 94.65% | **94.34%** (`n=1,272`, `100%` JSON) | **94.0%** (`n=300`, `99.7%` JSON) | Both beat `UI-TARS-72B` (`90.3%`) |
+| **ScreenSpot-Pro-200 (`1920px`, `n=200`)** | 38.0% | **40.5%** (`scientific 72.7%`, `icon 29.6%`) | **43.5%** (`100%` JSON; `fw-v3` `47.5%`) | Both beat `UI-TARS-72B` (`38.1%`) |
+| **SWE-bench_Multimodal:test (`n=50`)** | 0.0297 | 0.0733 (`0.0779` disj, `sec=100%`) | **0.1277** (`0.1350` disj, `sec=98%`) | 594B `4.3×` Base Mini (`+33%` Mini vs `v35`) |
+| **DesignBench Edit (Live Render, `n=20`)** | — | **0.3626** (`live_render=85%`, `sec=100%`) | 0.3559 (`sec=100%`) | Live Playwright Chromium render |
+| **Flagship Unseen / Eval v3 Clean** | — | **0.9928 / 0.9387** | — | `+118%` Flagship Unseen vs `rl-v35-dual` |
+| **A11yBridge / WebChain / v17 Val / FE Mode A** | 58.3% / 76.0% | **100% / 100% / 100% / 100%** | — | Perfect `100%` across 4 suites (`sec=100%`) |
 
 See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation matrix, `ScreenSpot-v2` (`n=1,272`), `fw-v1 → fw-v3` wave progression, and external SOTA comparisons.
 
@@ -201,7 +202,7 @@ See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation 
 | Model | Role in Sliverback | Option 1: HuggingFace (PEFT LoRA, local / vLLM / transformers) | Option 2: Hosted Public Checkpoint (zero local GPU) |
 | --- | --- | --- | --- |
 | **Smeagol-594B** | Flagship frontend dev, web assistant & CUA (594B/17B) | [`vitamin-browser/smeagol-594b`](https://huggingface.co/vitamin-browser/smeagol-594b) | Fireworks public model: `accounts/werg/models/smeagol-594b-fw-v4` |
-| **Smeagol-26B** | Fast frontend dev, web assistant & browser CUA (26B/3.4B) | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | Tinker: `tinker://0b65d156-b0cc-515e-9937-85914fbdfc05:train:0/sampler_weights/smeagol-26b-rl-v35-dual-sampler` |
+| **Smeagol-26B** | Fast frontend dev, web assistant & browser CUA (26B/3.4B) | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | Tinker: `tinker://7f3c6fd7-3cab-5764-a304-c0de811a11ef:train:0/sampler_weights/smeagol-26b-rl-v36-dual-sampler` |
 | **Athelas-26B** | SourceMedic JS deobfuscation & Source Maps (26B/3.4B) | [`Vitamin-Browser/athelas-26b`](https://huggingface.co/Vitamin-Browser/athelas-26b) | Tinker: `tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b` |
 
 - **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.
