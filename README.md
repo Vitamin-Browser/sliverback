@@ -208,24 +208,12 @@ See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation 
 - **With SourceMedic configured** (`export SOURCEMEDIC_URL=http://127.0.0.1:47822`): pass `--heal` to `sliverback clone` / `sliverback mount`, or run `sliverback heal` inside any workspace.
 - **Without a SourceMedic server**: Sliverback works out of the box using built-in Babel AST normalization and deterministic pre-naming.
 
-### Quick-Start: Configure Your Model Brain (`~/.sliverback/brain.json`)
+### Where the models are configured
 
-Connect Smeagol-26B and Athelas-26B in one command (saved to `0600` `~/.sliverback/brain.json` with env-var references only — never raw API keys):
-
-```bash
-# Option A: Public Tinker checkpoints (zero local GPU)
-sliverback setup --tinker
-export TINKER_API_KEY=<your-tinker-key>
-sliverback brain test
-
-# Option B: Local / vLLM / any OpenAI-compatible endpoint serving HuggingFace LoRAs
-sliverback setup --model-url http://127.0.0.1:8000/v1
-sliverback brain test
-
-# Inspect or customize checkpoints/provider anytime
-sliverback brain status
-sliverback brain configure --provider tinker --smeagol-checkpoint <uri> --athelas-checkpoint <uri>
-```
+Sliverback itself calls no chat model. Healing goes through SourceMedic (`SOURCEMEDIC_URL`, above), and
+the Smeagol models run in the browser that embeds Sliverback: in Vitamin, through its Pi agent harness,
+configured in Vitamin's model settings. (Releases before 0.1.0-alpha.6 kept an unused `~/.sliverback/brain.json`;
+`sliverback brain` and `sliverback setup --tinker` / `--model-url` are gone. A leftover file is ignored.)
 
 ---
 

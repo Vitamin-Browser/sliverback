@@ -12,7 +12,7 @@
  * `HANDOFF_TASK.md` (zero MCP schema overhead or `.mcp.json` fragility), then launches the
  * agent with a plain argv (`spawn(command, args)`, never a shell).
  *
- * Embedders (e.g. a browser that ships its own MCP server) extend the handoff without forking
+ * Embedders (e.g. a browser with its own CLI and agent instructions) extend the handoff without forking
  * it: `extraFiles` writes additional workspace files atomically, `claudeMdSections` /
  * `extraSections` append to the generated Markdown, `stagingDir` keeps the generated files out
  * of the workspace root, and `extraArgs` / `env` customise the launched process.

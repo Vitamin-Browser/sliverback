@@ -44,7 +44,6 @@ import {
   isRemotePatchUrl,
 } from '../src/patch_share.mjs';
 import { runSliverbackSetup } from '../src/setup_onboarding.mjs';
-import { configureBrain, getBrainStatus, testBrainConnection } from '../src/brain_config.mjs';
 import { installExtensions, resolveExtensionPaths } from '../src/extensions_installer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -252,8 +251,7 @@ function positionalArgs(args, extraValueFlags = []) {
     '--width', '--height', '--steps-json', '--agent', '--task', '--dir', '--site',
     '--daemon', '--allow', '--ca-dir', '--mode', '--cluster-mode', '--change',
     '--url-filter', '--limit', '--range', '--include-hosts', '--skill-dir', '-m', '--message',
-    '--browser', '--extension-id', '--manifest-dir', '--provider', '--url', '--model',
-    '--model-url', '--smeagol-checkpoint', '--athelas-checkpoint', '--api-key-env',
+    '--browser', '--extension-id', '--manifest-dir',
   ]);
   const out = [];
   for (let i = 0; i < args.length; i++) {
@@ -580,8 +578,7 @@ Site lifecycle & coding-agent handoff:
   sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
   sliverback agents [--json]
   sliverback token                 (print the daemon token for the browser extensions)
-  sliverback brain [status|configure|test] [--provider tinker|openai|local] [--url <http://...>] [--model <name>] [--smeagol-checkpoint <uri>] [--athelas-checkpoint <uri>] [--json]
-  sliverback setup [--install-skill] [--skill-dir <dir>] [--tinker] [--model-url <url>] [--sourcemedic-url <url>] [--json]
+  sliverback setup [--install-skill] [--skill-dir <dir>] [--sourcemedic-url <url>] [--json]
   sliverback doctor [--json]
   sliverback extensions [paths|install|build] [--browser chrome|firefox|all] [--extension-id <32-char-id>] [--json]
 `;
@@ -1546,75 +1543,6 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     return 0;
   }
 
-  if (cmd === 'brain') {
-    const sub = pos[0] || 'status';
-    if (sub === 'status') {
-      const status = getBrainStatus();
-      emitResult(status, {
-        json,
-        summary: (d) => [
-          `Sliverback Brain Config (${d.configured ? d.configPath : 'not configured yet — showing defaults'}):`,
-          `  Provider:            ${d.config.provider}`,
-          `  Model:               ${d.config.model} (base: ${d.config.base_model})`,
-          d.config.base_url ? `  Base URL:            ${d.config.base_url}` : null,
-          `  API key env:         ${d.env.apiKeyEnv} (${d.env.apiKeySet ? 'set' : 'not set'})`,
-          `  Smeagol-26B Tinker:  ${d.config.smeagol_checkpoint}`,
-          `  Athelas-26B Tinker:  ${d.config.athelas_checkpoint}`,
-          `  HuggingFace LoRAs:   ${d.config.smeagol_hf_repo}, ${d.config.athelas_hf_repo}`,
-          `  Quick test/start:    ${d.startCommand}`,
-        ],
-      });
-      return 0;
-    }
-    if (sub === 'configure') {
-      let configured;
-      try {
-        configured = configureBrain({
-          provider: getFlag(rest, '--provider', ''),
-          url: getFlag(rest, '--url', '') || getFlag(rest, '--model-url', ''),
-          model: getFlag(rest, '--model', ''),
-          smeagolCheckpoint: getFlag(rest, '--smeagol-checkpoint', ''),
-          athelasCheckpoint: getFlag(rest, '--athelas-checkpoint', ''),
-          apiKeyEnv: getFlag(rest, '--api-key-env', ''),
-        });
-      } catch (err) {
-        throw new CliError(String(err?.message || err), {
-          exitCode: 2,
-          hint: 'Example: sliverback brain configure --provider tinker  |  sliverback brain configure --provider openai --url http://127.0.0.1:8000/v1',
-        });
-      }
-      emitResult(configured, {
-        json,
-        summary: (d) => [
-          `Saved brain config to ${d.configPath} (0600, no raw API keys stored):`,
-          `  Provider:    ${d.config.provider}`,
-          `  Model:       ${d.config.model}`,
-          d.config.base_url ? `  Base URL:    ${d.config.base_url}` : null,
-          `  API key env: ${d.env.apiKeyEnv} (${d.env.apiKeySet ? 'set' : 'not set'})`,
-          `  Next:        sliverback brain test`,
-        ],
-      });
-      return 0;
-    }
-    if (sub === 'test') {
-      const tested = await testBrainConnection();
-      emitResult(tested, {
-        json,
-        summary: (d) => [
-          `${d.ok ? 'OK' : 'NOT READY'} (${d.provider}): ${d.detail}`,
-          d.endpoint ? `  Endpoint: ${d.endpoint}` : null,
-          Array.isArray(d.models) && d.models.length ? `  Models:   ${d.models.slice(0, 8).join(', ')}` : null,
-          d.startCommand ? `  Command:  ${d.startCommand}` : null,
-        ],
-      });
-      return tested.ok ? 0 : 1;
-    }
-    throw new CliError(`Unknown brain subcommand: ${sub}`, {
-      exitCode: 2,
-      hint: 'Use: sliverback brain status | sliverback brain configure | sliverback brain test',
-    });
-  }
-
   if (cmd === 'setup') {
     let report;
     try {
@@ -1623,12 +1551,6 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
         skillDir: getFlag(rest, '--skill-dir', ''),
         sourcemedicUrl: getFlag(rest, '--sourcemedic-url', process.env.SOURCEMEDIC_URL || ''),
         sourcemedicApiKey: getFlag(rest, '--sourcemedic-api-key', process.env.SOURCEMEDIC_API_KEY || ''),
-        tinker: hasFlag(rest, '--tinker'),
-        modelUrl: getFlag(rest, '--model-url', ''),
-        model: getFlag(rest, '--model', ''),
-        smeagolCheckpoint: getFlag(rest, '--smeagol-checkpoint', ''),
-        athelasCheckpoint: getFlag(rest, '--athelas-checkpoint', ''),
-        apiKeyEnv: getFlag(rest, '--api-key-env', ''),
       });
     } catch (err) {
       throw new CliError(String(err?.message || err), { exitCode: 2 });
@@ -1639,7 +1561,6 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
       console.log('Sliverback Setup Check:');
       console.log(`  git-remote-sliverback: ${report.gitHelper.ok ? `OK (${report.gitHelper.path})` : 'NOT ON PATH'}`);
       console.log(`  SourceMedic backend:   ${report.sourcemedic.configured ? (report.sourcemedic.healthy ? `OK (${report.sourcemedic.baseUrl})` : `UNREACHABLE (${report.sourcemedic.detail})`) : 'not configured (built-in AST normalizer active)'}`);
-      console.log(`  Brain / models:        ${report.brain.configured ? `${report.brain.provider} (${report.brain.healthy ? 'ready' : report.brain.detail}) [${report.brain.configPath}]` : 'not configured (run `sliverback setup --tinker` or `--model-url <url>`)'}`);
       console.log(`  Chromium:              ${report.browsers.chromium || 'not found'}`);
       console.log(`  Firefox:               ${report.browsers.firefox || 'not found'}`);
       console.log(`  Detected agents:       ${report.agents.length ? report.agents.map((a) => a.id).join(', ') : 'none'}`);

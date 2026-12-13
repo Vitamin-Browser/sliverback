@@ -17,7 +17,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectInstalledAgents, findBinaryInPath } from './agent_handoff.mjs';
-import { configureBrain, getBrainStatus, testBrainConnection } from './brain_config.mjs';
 import { discoverBrowserBinaries } from './browser_driver.mjs';
 import { resolveExtensionPaths } from './extensions_installer.mjs';
 import { getSliverbackHome, resolveSliverbackAuthToken } from './sliverback_store.mjs';
@@ -50,12 +49,6 @@ export async function runSliverbackSetup({
   skillDir = '',
   sourcemedicUrl = '',
   sourcemedicApiKey = '',
-  tinker = false,
-  modelUrl = '',
-  model = '',
-  smeagolCheckpoint = '',
-  athelasCheckpoint = '',
-  apiKeyEnv = '',
   env = process.env,
   homeDir = os.homedir(),
   storeDir = null,
@@ -99,40 +92,6 @@ export async function runSliverbackSetup({
   const agents = detectInstalledAgents({ env, homeDir: resolvedHomeDir });
   const detectedIds = (agents.installed || []).map((a) => a.id);
 
-  let brainConfiguredNow = false;
-  if (tinker || modelUrl) {
-    configureBrain({
-      provider: tinker && !modelUrl ? 'tinker' : 'openai_compat',
-      url: modelUrl || '',
-      model,
-      smeagolCheckpoint,
-      athelasCheckpoint,
-      apiKeyEnv,
-      storeDir: home,
-      homeDir: resolvedHomeDir,
-      env,
-    });
-    brainConfiguredNow = true;
-  }
-  const brainStatus = getBrainStatus({ storeDir: home, homeDir: resolvedHomeDir, env });
-  const brainTest = (brainConfiguredNow || brainStatus.configured)
-    ? await testBrainConnection({ storeDir: home, homeDir: resolvedHomeDir, env, timeoutMs: 3000 })
-    : null;
-  const brain = {
-    configured: brainStatus.configured,
-    configuredNow: brainConfiguredNow,
-    configPath: brainStatus.configPath,
-    provider: brainStatus.config.provider,
-    model: brainStatus.config.model,
-    baseUrl: brainStatus.config.base_url,
-    smeagolCheckpoint: brainStatus.config.smeagol_checkpoint,
-    athelasCheckpoint: brainStatus.config.athelas_checkpoint,
-    apiKeyEnv: brainStatus.env.apiKeyEnv,
-    apiKeySet: brainStatus.env.apiKeySet,
-    healthy: brainTest ? Boolean(brainTest.ok) : null,
-    detail: brainTest ? brainTest.detail : 'Not configured yet (run `sliverback setup --tinker` or `sliverback setup --model-url <url>`).',
-    startCommand: brainTest?.startCommand || brainStatus.startCommand,
-  };
 
   const extPaths = resolveExtensionPaths({ buildIfMissing: false });
   const extensions = {
@@ -166,11 +125,6 @@ export async function runSliverbackSetup({
   if (!gitHelperOk) {
     recommendations.push(`Add git-remote-sliverback to PATH: export PATH="${BIN_DIR}:$PATH" (or run \`npm link\` in ${PKG_ROOT})`);
   }
-  if (!brain.configured) {
-    recommendations.push('Optional: run `sliverback setup --tinker` or `sliverback setup --model-url <http://...>` to configure Smeagol-26B / Athelas-26B.');
-  } else if (brain.healthy === false) {
-    recommendations.push(`Brain config (${brain.provider}): ${brain.detail} — ${brain.startCommand}`);
-  }
   if (!sourcemedic.configured) {
     recommendations.push('Optional: set SOURCEMEDIC_URL=https://... to enable SourceMedic AI identifier recovery.');
   } else if (!sourcemedic.healthy) {
@@ -187,7 +141,6 @@ export async function runSliverbackSetup({
     { id: 'git_helper', ok: gitHelperOk, detail: gitHelperOk ? gitHelperPath : 'not on PATH' },
     { id: 'browsers', ok: Boolean(chromeBin || firefoxBin), detail: [chromeBin ? 'chromium' : null, firefoxBin ? 'firefox' : null].filter(Boolean).join(', ') || 'none' },
     { id: 'extensions', ok: extensions.built, detail: extensions.built ? 'bundled dist ready' : 'not built' },
-    { id: 'brain', ok: brain.configured ? Boolean(brain.healthy) : true, detail: brain.configured ? `${brain.provider} (${brain.healthy ? 'ready' : brain.detail})` : 'default (unconfigured)' },
   ];
   const passCount = healthChecks.filter((c) => c.ok).length;
 
@@ -199,7 +152,6 @@ export async function runSliverbackSetup({
       bundledBinDir: BIN_DIR,
     },
     sourcemedic,
-    brain,
     extensions,
     browsers: {
       chromium: chromeBin || null,

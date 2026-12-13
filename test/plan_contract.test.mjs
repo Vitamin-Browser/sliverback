@@ -7,6 +7,7 @@ import {
   VALID_RULE_SCOPES,
   normalizePauseResumeRules,
   isPassiveStylePlan,
+  normalizeWindowPlan,
   normalizeRuleScope,
   resolvePlanRuleScope,
   validateSafeSmeagolPlan,
@@ -72,6 +73,10 @@ test('validateSafeSmeagolPlan supports all canonical actions, source_hooks, auto
   assert.equal(clarify?.action, 'clarify');
   assert.equal(clarify?.question, 'Hide sidebar or header?');
   assert.equal(validateSafeSmeagolPlan({ action: 'window_command', command: '/pin 12 15' }, PAGE)?.command, '/pin 12 15');
+  // Whitespace around a model's command is trimmed (the training grader does the same); inside it, refused.
+  assert.equal(validateSafeSmeagolPlan({ action: 'window_command', command: ' /pin 12 15\n' }, PAGE)?.command, '/pin 12 15');
+  assert.equal(normalizeWindowPlan({ action: 'window_command', command: '/group 12 15 ' }, { tabs: [{ id: 12 }, { id: 15 }] })?.command, '/group 12 15');
+  assert.equal(validateSafeSmeagolPlan({ action: 'window_command', command: '/pin 12  15' }, PAGE), null);
   assert.equal(validateSafeSmeagolPlan({ action: 'window_reply', summary: 'Tabs 12 and 15 are open.' }, PAGE)?.action, 'window_reply');
 
   // source_hooks accepted in apply_plan

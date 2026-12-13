@@ -4,7 +4,7 @@
  * Persists an append-only JSONL ledger under `<siteDir>/change_history.jsonl` (mode 0600),
  * strictly separated from ephemeral AI chat transcripts (`chatSessions`).
  *
- * Every customization mutation (rule add/replace/remove, confirmed cloud plan,
+ * Every customization mutation (rule add/replace/remove, confirmed plan,
  * Git publish, or rollback) appends an immutable record with baseRevision,
  * resultingRevision, reverseOp, ownerProfile, containerId, requestId, and optional
  * idempotencyKey so any change can be inspected, concurrency-checked, deduplicated,

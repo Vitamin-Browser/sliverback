@@ -7,12 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import {
-  DEFAULT_ATHELAS_CHECKPOINT,
-  DEFAULT_ATHELAS_HF_REPO,
-  DEFAULT_SMEAGOL_CHECKPOINT,
-  DEFAULT_SMEAGOL_HF_REPO,
-} from '../src/brain_config.mjs';
 import { POSIX_NATIVE_HOST_ROOTS } from '../src/extensions_installer.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
@@ -194,129 +188,23 @@ test('sliverback extensions install --json (isolated HOME): pure-Node native hos
   assert.deepEqual(hostOut.replies[1], { ok: false, error: 'unsupported_operation' });
 });
 
-test('sliverback brain configure/status/test --json: 0600 brain.json, defaults, env-only keys & OpenAI /v1/models check', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-brain-'));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const { storeDir, env } = isolatedEnv(tmp);
-
-  // 1. Default status before configuration
-  const statusBefore = JSON.parse((await runCli(['brain', 'status', '--json'], { env })).stdout);
-  assert.equal(statusBefore.ok, true);
-  assert.equal(statusBefore.configured, false);
-  assert.equal(statusBefore.config.smeagol_checkpoint, DEFAULT_SMEAGOL_CHECKPOINT);
-  assert.equal(statusBefore.config.athelas_checkpoint, DEFAULT_ATHELAS_CHECKPOINT);
-  assert.equal(statusBefore.config.smeagol_hf_repo, DEFAULT_SMEAGOL_HF_REPO);
-  assert.equal(statusBefore.config.athelas_hf_repo, DEFAULT_ATHELAS_HF_REPO);
-
-  // 2. Configure Tinker provider -> writes 0600 ~/.sliverback/brain.json
-  const cfgTinkerRes = await runCli(['brain', 'configure', '--provider', 'tinker', '--json'], { env });
-  assert.equal(cfgTinkerRes.code, 0, cfgTinkerRes.stderr);
-  const cfgTinker = JSON.parse(cfgTinkerRes.stdout);
-  assert.equal(cfgTinker.ok, true);
-  assert.equal(cfgTinker.config.provider, 'tinker');
-  assert.equal(cfgTinker.config.api_key_env, 'TINKER_API_KEY');
-  assert.equal(cfgTinker.configPath, path.join(storeDir, 'brain.json'));
-  assert.ok(fs.existsSync(cfgTinker.configPath));
-  if (process.platform !== 'win32') {
-    assert.equal(fs.statSync(cfgTinker.configPath).mode & 0o777, 0o600, 'brain.json must be 0600');
-  }
-
-  // 3. Brain test for Tinker fails cleanly when TINKER_API_KEY is unset and passes when set
-  const tinkerFail = await runCli(['brain', 'test', '--json'], { env });
-  assert.equal(tinkerFail.code, 1);
-  const tinkerFailJson = JSON.parse(tinkerFail.stdout);
-  assert.equal(tinkerFailJson.ok, false);
-  assert.equal(tinkerFailJson.apiKeySet, false);
-  assert.match(tinkerFailJson.startCommand, /TINKER_API_KEY/);
-
-  const tinkerPass = await runCli(['brain', 'test', '--json'], { env: { ...env, TINKER_API_KEY: 'tk_dummy_for_test' } });
-  assert.equal(tinkerPass.code, 0, tinkerPass.stderr);
-  const tinkerPassJson = JSON.parse(tinkerPass.stdout);
-  assert.equal(tinkerPassJson.ok, true);
-  assert.equal(tinkerPassJson.apiKeySet, true);
-
-  // 4. Configure OpenAI-compatible server & test /v1/models reachability (env key passed via header, never saved to disk)
-  let seenAuth = '';
-  const mockModelServer = http.createServer((req, res) => {
-    if (req.url === '/v1/models') {
-      seenAuth = req.headers.authorization || '';
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ object: 'list', data: [{ id: 'smeagol-26b' }, { id: 'athelas-26b' }] }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await new Promise((r) => mockModelServer.listen(0, '127.0.0.1', r));
-  t.after(() => { mockModelServer.closeAllConnections?.(); mockModelServer.close(); });
-  const baseUrl = `http://127.0.0.1:${mockModelServer.address().port}/v1`;
-
-  const cfgOpenAi = JSON.parse((await runCli([
-    'brain', 'configure',
-    '--provider', 'openai',
-    '--url', baseUrl,
-    '--model', 'smeagol-26b',
-    '--json',
-  ], { env })).stdout);
-  assert.equal(cfgOpenAi.ok, true);
-  assert.equal(cfgOpenAi.config.provider, 'openai_compat');
-  assert.equal(cfgOpenAi.config.base_url, baseUrl);
-  assert.equal(cfgOpenAi.config.api_key_env, 'OPENAI_API_KEY');
-
-  const secretVal = 'sk-never-write-me-to-brain-json';
-  const openAiTestRes = await runCli(['brain', 'test', '--json'], { env: { ...env, OPENAI_API_KEY: secretVal } });
-  assert.equal(openAiTestRes.code, 0, openAiTestRes.stderr);
-  const openAiTest = JSON.parse(openAiTestRes.stdout);
-  assert.equal(openAiTest.ok, true);
-  assert.deepEqual(openAiTest.models, ['smeagol-26b', 'athelas-26b']);
-  assert.equal(seenAuth, `Bearer ${secretVal}`);
-  assert.ok(!fs.readFileSync(cfgOpenAi.configPath, 'utf8').includes(secretVal), 'raw API key is never written to brain.json');
-
-  // 5. Reject raw secret accidentally passed to --api-key-env
-  const badEnvRes = await runCli(['brain', 'configure', '--api-key-env', 'sk-raw-secret', '--json'], { env });
-  assert.equal(badEnvRes.code, 2);
-  assert.match(badEnvRes.stderr, /never a raw API key/);
-});
-
-test('sliverback setup --json with --tinker and --model-url configures brain.json and reports extensions + health', async (t) => {
+test('sliverback setup --json reports extensions, agents and health; it keeps no model config', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-setup-dx-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const { storeDir, env } = isolatedEnv(tmp);
 
-  const setupTinkerRes = await runCli(['setup', '--tinker', '--json'], { env: { ...env, TINKER_API_KEY: 'tk_setup_ok' } });
-  assert.equal(setupTinkerRes.code, 0, setupTinkerRes.stderr);
-  const setupTinker = JSON.parse(setupTinkerRes.stdout);
-  assert.equal(setupTinker.brain.configured, true);
-  assert.equal(setupTinker.brain.configuredNow, true);
-  assert.equal(setupTinker.brain.provider, 'tinker');
-  assert.equal(setupTinker.brain.healthy, true);
-  assert.equal(setupTinker.brain.configPath, path.join(storeDir, 'brain.json'));
-  assert.ok(fs.existsSync(setupTinker.brain.configPath));
-  assert.ok(setupTinker.extensions.chrome.endsWith(path.join('extensions', 'dist', 'chrome')));
-  assert.ok(setupTinker.extensions.firefoxManifest.endsWith(path.join('extensions', 'dist', 'firefox', 'manifest.json')));
-  assert.ok(Array.isArray(setupTinker.agents));
-  assert.ok(typeof setupTinker.health?.summary === 'string' && setupTinker.health.summary.length > 0);
+  const res = await runCli(['setup', '--json'], { env });
+  assert.equal(res.code, 0, res.stderr);
+  const report = JSON.parse(res.stdout);
+  assert.equal(report.brain, undefined, 'models are configured where they are used (the embedding browser), not in ~/.sliverback');
+  assert.ok(!fs.existsSync(path.join(storeDir, 'brain.json')));
+  assert.ok(report.extensions.chrome.endsWith(path.join('extensions', 'dist', 'chrome')));
+  assert.ok(report.extensions.firefoxManifest.endsWith(path.join('extensions', 'dist', 'firefox', 'manifest.json')));
+  assert.ok(Array.isArray(report.agents));
+  assert.ok(typeof report.health?.summary === 'string' && report.health.summary.length > 0);
 
-  // Setup with --model-url probes /v1/models
-  const mockSrv = http.createServer((req, res) => {
-    if (req.url === '/v1/models') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'smeagol-26b' }] }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
-  t.after(() => { mockSrv.closeAllConnections?.(); mockSrv.close(); });
-  const modelUrl = `http://127.0.0.1:${mockSrv.address().port}/v1`;
-
-  const setupUrlRes = await runCli(['setup', '--model-url', modelUrl, '--json'], { env });
-  assert.equal(setupUrlRes.code, 0, setupUrlRes.stderr);
-  const setupUrl = JSON.parse(setupUrlRes.stdout);
-  assert.equal(setupUrl.brain.provider, 'openai_compat');
-  assert.equal(setupUrl.brain.baseUrl, modelUrl);
-  assert.equal(setupUrl.brain.healthy, true);
+  const removed = await runCli(['brain', 'status', '--json'], { env });
+  assert.notEqual(removed.code, 0, 'the brain subcommand is gone');
 });
 
 test('openManagedBrowser({ withExtension: true }) loads bundled extensions/dist/chrome in Chromium', async (t) => {
