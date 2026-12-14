@@ -271,6 +271,31 @@ export function chromiumNeedsNoSandbox(env = process.env) {
 const liveBrowserProcs = new Set();
 let exitHookInstalled = false;
 
+/**
+ * Kill any process still running with a temporary profile directory on its command line. The browser we
+ * spawned is not always the browser that runs: Firefox relaunches itself as a new process (for example to
+ * apply a staged update) and Chromium can hand off to helpers, and those survive killing the original child.
+ * A temporary profile directory is unique to one launch, so matching on it only finds that launch's processes.
+ */
+function killProfileStragglers(profileDir) {
+  if (!profileDir || process.platform === 'win32') return 0;
+  let listing = '';
+  try {
+    listing = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 3000 }).stdout || '';
+  } catch {
+    return 0;
+  }
+  let killed = 0;
+  for (const line of listing.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (pid === process.pid || !match[2].includes(profileDir)) continue;
+    try { process.kill(pid, 'SIGKILL'); killed++; } catch {}
+  }
+  return killed;
+}
+
 function trackBrowserProcess(rec) {
   liveBrowserProcs.add(rec);
   if (!exitHookInstalled) {
@@ -278,7 +303,10 @@ function trackBrowserProcess(rec) {
     process.on('exit', () => {
       for (const r of liveBrowserProcs) {
         try { r.child.kill(r.forceKill ? 'SIGKILL' : 'SIGTERM'); } catch {}
-        if (r.temporaryProfile) { try { fs.rmSync(r.profileDir, { recursive: true, force: true }); } catch {} }
+        if (r.temporaryProfile) {
+          killProfileStragglers(r.profileDir);
+          try { fs.rmSync(r.profileDir, { recursive: true, force: true }); } catch {}
+        }
       }
       liveBrowserProcs.clear();
     });
@@ -357,7 +385,10 @@ async function terminateBrowserProcess(rec, { graceful = null, gracefulMs = 1500
     await waitForChildExit(child, 3000);
   }
   releaseChildStdio(child);
-  if (rec.temporaryProfile) await removeDirWithRetries(rec.profileDir);
+  if (rec.temporaryProfile) {
+    killProfileStragglers(rec.profileDir);
+    await removeDirWithRetries(rec.profileDir);
+  }
   liveBrowserProcs.delete(rec);
 }
 

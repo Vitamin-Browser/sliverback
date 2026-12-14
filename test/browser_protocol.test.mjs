@@ -119,6 +119,33 @@ test('launchBrowser rejects unknown engines and missing executables with a code'
   );
 });
 
+test('a browser that relaunches itself during startup leaves no process behind', { skip: process.platform === 'win32' }, async (t) => {
+  // Firefox relaunches as a new process to apply a staged update: the child we spawned exits 0 and the new
+  // browser (same --profile) is no longer our child. It must not outlive the launch.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaunch-fake-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, 'firefox');
+  const marker = path.join(dir, 'relaunched.pid');
+  fs.writeFileSync(fake, `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const at = process.argv.findIndex((a) => a === '--profile' || a === '-profile');
+const profile = process.argv[at + 1];
+const relaunched = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--profile', profile], { detached: true, stdio: 'ignore' });
+require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(relaunched.pid));
+relaunched.unref();
+process.exit(0);
+`, { mode: 0o755 });
+  await assert.rejects(launchBrowser({ engine: 'firefox', executable: fake, startupTimeoutMs: 15000 }),
+    (err) => err.code === 'firefox_exited_early');
+  const pid = Number(fs.readFileSync(marker, 'utf8'));
+  let alive = true;
+  for (let i = 0; i < 20 && alive; i++) {
+    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 100)); } catch { alive = false; }
+  }
+  if (alive) process.kill(pid, 'SIGKILL');
+  assert.equal(alive, false, 'the relaunched browser was stopped with its temporary profile');
+});
+
 for (const engine of ENGINES) {
   test(`[${engine}] a startup budget that is too small times out (coded) and leaks nothing`, async (t) => {
     const tmp = usePrivateTmp(t);
