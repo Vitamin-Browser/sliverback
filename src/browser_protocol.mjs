@@ -737,6 +737,10 @@ export function buildBrowserLaunchArgs({
     '--disable-dev-shm-usage',
     '--no-first-run',
     '--no-default-browser-check',
+    // Automation profiles are throwaway: never ask the system keychain (macOS) or keyring (Linux) for
+    // a "Safe Storage" key, which pops up a dialog for the person.
+    '--use-mock-keychain',
+    '--password-store=basic',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     ...(size ? [`--window-size=${size.width},${size.height}`] : []),
