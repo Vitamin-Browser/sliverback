@@ -1,10 +1,13 @@
 name: Release
 
-# Push a tag `v<package.json version>` on main to publish to npm via Trusted Publishing
-# (configure once on npmjs.com: package settings -> Trusted Publisher -> GitHub Actions,
-# repository Vitamin-Browser/sliverback, workflow release.yml). Prerelease versions go to `next`.
+# Publishes to npm via Trusted Publishing (configure once on npmjs.com: package settings -> Trusted
+# Publisher -> GitHub Actions, repository Vitamin-Browser/sliverback, workflow release.yml) whenever
+# package.json on main holds a version npm doesn't have yet: bump the version, push, and it releases
+# (verify, publish, tag `v<version>`, GitHub release). Pushing a `v<version>` tag still works too.
+# Prerelease versions go to `next`.
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -20,9 +23,41 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # Whether this push releases: package.json's version isn't on npm yet (and, for a tag push, the tag
+  # names that version).
+  check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          name="$(node -p "require('./package.json').name")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must be v$version"; exit 1
+          fi
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already on npm: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
-    if: github.event_name != 'workflow_dispatch' || inputs.dist_tag_version == ''
+    needs: check
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.dist_tag_version == '') || needs.check.outputs.release == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -46,8 +81,8 @@ jobs:
       - run: npm run check:pack
 
   publish:
-    needs: verify
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, verify]
+    if: github.event_name == 'push' && needs.check.outputs.release == 'true' && needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -64,14 +99,11 @@ jobs:
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
-      - name: Validate release tag
+      - name: Validate the release
         run: |
           git merge-base --is-ancestor HEAD origin/main
           version="$(node -p "require('./package.json').version")"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Release tag must be v$version"
-            exit 1
-          fi
+          echo "RELEASE_TAG=v$version" >> "$GITHUB_ENV"
           case "$version" in
             *-*) echo 'NPM_DIST_TAG=next' >> "$GITHUB_ENV" ;;
             *) echo 'NPM_DIST_TAG=latest' >> "$GITHUB_ENV" ;;
@@ -101,7 +133,8 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(extensions/dist/*.zip extensions/dist/*.xpi extensions/dist/signed/*.xpi)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          # From a push to main this also creates the tag (a tag made with this token starts no workflow).
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --generate-notes \
             $([[ "$NPM_DIST_TAG" == next ]] && echo --prerelease) "${assets[@]}"
 
   # Moving a dist-tag needs 2FA from a terminal; through Trusted Publishing (whose entry allows
