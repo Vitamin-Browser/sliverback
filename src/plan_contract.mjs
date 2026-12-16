@@ -126,9 +126,19 @@ export function normalizeRuleScope(plan, defaultScope = 'page') {
 }
 
 // Keys a passive CSS rule may carry (a hide rule is CSS too: `display: none`).
-const PASSIVE_CSS_RULE_KEYS = new Set(['id', 'css', 'route_pattern', 'routePattern', 'url_match', 'urlMatch', 'summary', 'description']);
+const PASSIVE_CSS_RULE_KEYS = new Set([
+  'id', 'css', 'route_pattern', 'routePattern', 'include_routes', 'exclude_route_pattern',
+  'excludeRoutePattern', 'exclude_routes', 'url_match', 'urlMatch', 'host_pattern',
+  'hostPattern', 'exclude_host_pattern', 'excludeHostPattern', 'summary', 'description',
+]);
 // Plan keys that describe a plan rather than change anything.
-const PASSIVE_PLAN_KEYS = new Set(['id', 'action', 'policy', 'policy_mode', 'scope', 'rule_scope', 'summary', 'reply', 'reason', 'page_url', 'title', 'confidence', 'dom_css_rules']);
+const PASSIVE_PLAN_KEYS = new Set([
+  'id', 'action', 'policy', 'policy_mode', 'scope', 'rule_scope', 'summary', 'reply',
+  'reason', 'page_url', 'title', 'confidence', 'dom_css_rules',
+  'route_pattern', 'routePattern', 'include_routes', 'exclude_route_pattern',
+  'excludeRoutePattern', 'exclude_routes', 'url_match', 'urlMatch',
+  'host_pattern', 'hostPattern', 'exclude_host_pattern', 'excludeHostPattern',
+]);
 
 /**
  * True for a plan that only adds CSS / hide rules: no DOM code, hooks, network transforms,

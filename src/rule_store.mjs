@@ -114,6 +114,57 @@ export function extractHost(url = '', explicitHost = '') {
   return host;
 }
 
+export function matchesHostPattern(host, pattern) {
+  if (!pattern) return true;
+  const h = String(host || '').toLowerCase().trim();
+  if (!h) return true;
+  if (Array.isArray(pattern)) {
+    const list = pattern.map((p) => String(p || '').trim()).filter(Boolean);
+    return list.length === 0 || list.some((p) => matchesHostPattern(h, p));
+  }
+  const pat = String(pattern).toLowerCase().trim();
+  if (!pat || pat === '*') return true;
+  if (pat.startsWith('*.')) {
+    const base = pat.slice(2);
+    return Boolean(base) && (h === base || h.endsWith('.' + base));
+  }
+  if (pat.includes('*')) {
+    const esc = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    try { return new RegExp(`^${esc}$`, 'i').test(h); } catch { return false; }
+  }
+  return h === pat;
+}
+
+export function matchesRuleHost(rule, host = '') {
+  if (!rule || typeof rule !== 'object' || !host) return true;
+  const inc = rule.host_pattern ?? rule.hostPattern;
+  const exc = rule.exclude_host_pattern ?? rule.excludeHostPattern;
+  if (inc && !matchesHostPattern(host, inc)) return false;
+  if (exc && matchesHostPattern(host, exc)) return false;
+  return true;
+}
+
+function wildcardBaseFromPattern(hostPattern) {
+  if (typeof hostPattern !== 'string') return '';
+  const pat = hostPattern.toLowerCase().trim();
+  if (!pat.startsWith('*.')) return '';
+  const base = pat.slice(2);
+  if (!base || base.includes('*') || !base.includes('.')) return '';
+  if (/^\d+(?:\.\d+)+$/.test(base)) return '';
+  return base;
+}
+
+export function parentWildcardBuckets(host = '') {
+  const h = String(host || '').toLowerCase().trim();
+  if (!h || !h.includes('.') || /^\d+(?:\.\d+)+$/.test(h) || h.includes(':')) return [];
+  const parts = h.split('.').filter(Boolean);
+  const out = [];
+  for (let i = 0; i <= parts.length - 2; i++) {
+    out.push(`_wildcard.${parts.slice(i).join('.')}`);
+  }
+  return out;
+}
+
 function extractIdList(raw) {
   if (!raw) return [];
   const arr = Array.isArray(raw) ? raw : [raw];
@@ -328,10 +379,14 @@ export function createRuleScopes() {
       .flatMap((k) => routes[k] || []).sort((a, b) => a - b).map((i) => all[i]);
   }
 
-  function ruleScopeFile({ scope, siteKey, url, host, ownerStoreDir }) {
+  function ruleScopeFile({ scope, siteKey, url, host, hostPattern, ownerStoreDir }) {
     if (scope === 'global') return path.join(ownerStoreDir, 'global_rules.json');
     if (scope === 'domain') {
-      const domain = extractHost(url, host).replace(/[^a-z0-9._-]+/gi, '_');
+      const wildcardBase = wildcardBaseFromPattern(hostPattern);
+      const rawBucket = wildcardBase
+        ? `_wildcard.${wildcardBase}`
+        : extractHost(url, host);
+      const domain = rawBucket.replace(/[^a-z0-9._-]+/gi, '_');
       if (domain) {
         const domainsRoot = path.join(ownerStoreDir, 'domains');
         ensurePrivateDirectory(domainsRoot);
@@ -339,6 +394,38 @@ export function createRuleScopes() {
       }
     }
     return path.join(getSiteDir(siteKey, ownerStoreDir), 'ux_rules.json');
+  }
+
+  function readDomainRulesForHost(host, ownerStoreDir, { includeWildcards = true, hostPattern = '' } = {}) {
+    const h = extractHost('', host);
+    const wildcardBase = wildcardBaseFromPattern(hostPattern);
+    if (wildcardBase) {
+      const file = path.join(ownerStoreDir, 'domains', `_wildcard.${wildcardBase.replace(/[^a-z0-9._-]+/gi, '_')}`, 'rules.json');
+      return readScopedFile(file);
+    }
+    if (!h) return [];
+    const combined = [];
+    const seen = new Set();
+    const pushAll = (list) => {
+      for (const r of list) {
+        if (!matchesRuleHost(r, h)) continue;
+        const rid = getRulePrimaryId(r);
+        if (rid && seen.has(rid)) continue;
+        if (rid) seen.add(rid);
+        combined.push(r);
+      }
+    };
+    if (includeWildcards) {
+      // Parent wildcards first (broader -> more specific), then exact host.
+      const buckets = parentWildcardBuckets(h).reverse();
+      for (const bucket of buckets) {
+        const file = path.join(ownerStoreDir, 'domains', bucket.replace(/[^a-z0-9._-]+/gi, '_'), 'rules.json');
+        pushAll(readScopedFile(file));
+      }
+    }
+    const exactFile = path.join(ownerStoreDir, 'domains', h.replace(/[^a-z0-9._-]+/gi, '_'), 'rules.json');
+    pushAll(readScopedFile(exactFile));
+    return combined;
   }
 
   function readSessionBucket({ siteKey = '', url = '', host = '', ownerStoreDir = '' }) {
@@ -365,15 +452,22 @@ export function createRuleScopes() {
     return { all: combined, matched: url ? pageRulesAt(combined, url) : [...combined] };
   }
 
-  function readScopeRules({ scope = 'page', siteKey = 'default', url = '', host = '', ownerStoreDir }) {
+  function readScopeRules({ scope = 'page', siteKey = 'default', url = '', host = '', hostPattern = '', includeWildcards = true, ownerStoreDir }) {
     const normScope = String(scope || 'page').toLowerCase();
     const h = extractHost(url, host);
     if (normScope === 'session') {
       const { all, matched } = readSessionBucket({ siteKey, url, host: h, ownerStoreDir });
       return { scope: 'session', host: h, siteKey, rules: matched, all };
     }
-    if (normScope === 'global' || (normScope === 'domain' && h)) {
-      return { scope: normScope, host: h, siteKey, rules: readScopedFile(ruleScopeFile({ scope: normScope, host: h, ownerStoreDir })) };
+    if (normScope === 'global') {
+      const raw = readScopedFile(ruleScopeFile({ scope: 'global', ownerStoreDir }));
+      return { scope: 'global', host: h, siteKey, rules: h ? raw.filter((r) => matchesRuleHost(r, h)) : raw };
+    }
+    if (normScope === 'domain' && (h || wildcardBaseFromPattern(hostPattern))) {
+      return {
+        scope: 'domain', host: h, siteKey,
+        rules: readDomainRulesForHost(h, ownerStoreDir, { includeWildcards, hostPattern }),
+      };
     }
     if (!siteKey || !isSiteKey(siteKey)) return { scope: 'page', host: h, siteKey, rules: [], all: [] };
     const k = key(ownerStoreDir, siteKey);
@@ -389,7 +483,7 @@ export function createRuleScopes() {
 
   function resolveRulesForTarget({ url = '', siteKey = '', ownerStoreDir }) {
     const host = extractHost(url);
-    const global = readScopeRules({ scope: 'global', ownerStoreDir }).rules;
+    const global = readScopeRules({ scope: 'global', host, ownerStoreDir }).rules;
     const domain = host ? readScopeRules({ scope: 'domain', host, ownerStoreDir }).rules : [];
     const page = siteKey ? readScopeRules({ scope: 'page', siteKey, url, ownerStoreDir }).rules : [];
     const session = readScopeRules({ scope: 'session', siteKey, url, host, ownerStoreDir }).rules;
@@ -402,6 +496,29 @@ export function createRuleScopes() {
     return { global, domain, page, session, paused, host, merged };
   }
 
+  /**
+   * Enumerate all active unpaused global rules and domain/wildcard-domain rule buckets for an owner.
+   * Allows the browser to apply global and domain/subdomain rules even on pages not yet captured.
+   */
+  function listGlobalAndDomainRules(ownerStoreDir) {
+    const pausedSet = getPausedSet(ownerStoreDir, false);
+    const filterPaused = (list) => (pausedSet && pausedSet.size > 0 ? filterRulesByIdSet(list, pausedSet).next : list);
+    const globalRules = filterPaused(readScopedFile(path.join(ownerStoreDir, 'global_rules.json')));
+    const domainHosts = {};
+    const domainsRoot = path.join(ownerStoreDir, 'domains');
+    try {
+      for (const entry of fs.readdirSync(domainsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const file = path.join(domainsRoot, entry.name, 'rules.json');
+        const active = filterPaused(readScopedFile(file));
+        if (!active.length) continue;
+        const hostKey = entry.name.startsWith('_wildcard.') ? '*.' + entry.name.slice('_wildcard.'.length) : entry.name;
+        domainHosts[hostKey] = active;
+      }
+    } catch {}
+    return { globalRules, domainHosts };
+  }
+
   /** `{ hasDocumentRules, documentRules? }` for the browser's document-start rule injection. */
   function documentRules(siteKey, ownerStoreDir) {
     const hist = loadSiteHistory(siteKey, ownerStoreDir);
@@ -410,7 +527,7 @@ export function createRuleScopes() {
     const pausedSet = getPausedSet(ownerStoreDir, false);
     const filterPaused = (list) => (pausedSet && pausedSet.size > 0 ? filterRulesByIdSet(list, pausedSet).next : list);
     const base = filterPaused([
-      ...readScopeRules({ scope: 'global', ownerStoreDir }).rules,
+      ...readScopeRules({ scope: 'global', host, ownerStoreDir }).rules,
       ...(host ? readScopeRules({ scope: 'domain', host, ownerStoreDir }).rules : []),
     ]);
     const pageAll = readScopeRules({ siteKey, ownerStoreDir }).all;
@@ -423,17 +540,17 @@ export function createRuleScopes() {
     };
   }
 
-  function cacheScopeRules({ scope, siteKey, host, ownerStoreDir }, rules) {
+  function cacheScopeRules({ scope, siteKey, host, hostPattern, ownerStoreDir }, rules) {
     if (scope === 'session') {
       sessionRules.set(sessionBucketKey(ownerStoreDir, siteKey, host), rules);
     } else if (scope === 'global' || scope === 'domain') {
-      scopedRuleFiles.delete(ruleScopeFile({ scope, host, ownerStoreDir }));
+      scopedRuleFiles.delete(ruleScopeFile({ scope, host, hostPattern, ownerStoreDir }));
     } else {
       pageRules.set(key(ownerStoreDir, siteKey), rules);
     }
   }
 
-  function writeScopeRules({ scope = 'page', siteKey = 'default', url = '', host = '', ownerStoreDir }, rules, summary = '') {
+  function writeScopeRules({ scope = 'page', siteKey = 'default', url = '', host = '', hostPattern = '', ownerStoreDir }, rules, summary = '') {
     const normScope = String(scope || 'page').toLowerCase();
     const h = extractHost(url, host);
     const list = Array.isArray(rules) ? rules : [];
@@ -457,9 +574,9 @@ export function createRuleScopes() {
       } : null;
       return { scope: 'session', host: h, siteKey, count: list.length, ephemeral: true, change };
     }
-    const effectiveScope = normScope === 'global' || (normScope === 'domain' && h) ? normScope : 'page';
+    const effectiveScope = normScope === 'global' || (normScope === 'domain' && (h || wildcardBaseFromPattern(hostPattern))) ? normScope : 'page';
     if (effectiveScope === 'page' && !isSiteKey(siteKey)) throw ruleError(400, 'invalid_site_key');
-    const target = { scope: effectiveScope, host: h, siteKey, url };
+    const target = { scope: effectiveScope, host: h, ...(hostPattern ? { hostPattern } : {}), siteKey, url };
     const file = ruleScopeFile({ ...target, ownerStoreDir });
     const prior = readRuleState(file);
     const stored = effectiveScope === 'page' && url
@@ -467,14 +584,18 @@ export function createRuleScopes() {
       : list;
     const change = saveRuleState(file, prior, stored, target, String(summary || `Updated ${effectiveScope} rules`).slice(0, 400));
     cacheScopeRules({ ...target, ownerStoreDir }, stored);
-    return { scope: effectiveScope, host: h, siteKey, count: list.length, change };
+    return { scope: effectiveScope, host: h, ...(hostPattern ? { hostPattern } : {}), siteKey, count: list.length, change };
   }
 
-  /** The newest rule change (page/domain/global file) made for this page, optionally a specific one. */
+  /** The newest rule change (page/domain/wildcard-domain/global file) made for this page, optionally a specific one. */
   function findUndoableRuleChange({ siteKey, url, ownerStoreDir }, changeId = '') {
     if (!isSiteKey(siteKey) || !url) return null;
-    const candidates = ['page', 'domain', 'global'].map((scope) => {
-      const file = ruleScopeFile({ scope, siteKey, url, ownerStoreDir });
+    const h = extractHost(url);
+    const files = [
+      ...['page', 'domain', 'global'].map((scope) => ruleScopeFile({ scope, siteKey, url, ownerStoreDir })),
+      ...parentWildcardBuckets(h).map((bucket) => path.join(ownerStoreDir, 'domains', bucket.replace(/[^a-z0-9._-]+/gi, '_'), 'rules.json')),
+    ];
+    const candidates = [...new Set(files)].map((file) => {
       const state = readRuleState(file);
       return { file, state, change: state.changes.at(-1) };
     }).filter(({ change }) => change?.siteKey === siteKey && change.url === url && (!changeId || change.id === changeId));
@@ -551,7 +672,13 @@ export function createRuleScopes() {
       };
     }
 
-    const { rules: cur } = readScopeRules(target);
+    const planHostPattern = typeof (plan.host_pattern ?? plan.hostPattern) === 'string'
+      ? String(plan.host_pattern ?? plan.hostPattern).trim()
+      : '';
+    const effectiveTarget = target?.scope === 'domain' && wildcardBaseFromPattern(planHostPattern)
+      ? { ...target, hostPattern: planHostPattern }
+      : target;
+    const { rules: cur } = readScopeRules({ ...effectiveTarget, includeWildcards: false });
     const previousRules = JSON.parse(JSON.stringify(cur || []));
     let next = [...cur];
     let changed = false;
@@ -628,7 +755,7 @@ export function createRuleScopes() {
       broadcast('sliverback_rules_updated', { scope: normScope, siteKey: target?.siteKey || '', host, paused });
       return { changed: true, paused, count: next.length };
     }
-    const saved = writeScopeRules(target, next, plan.summary);
+    const saved = writeScopeRules(effectiveTarget, next, plan.summary);
     const changeRecord = normScope !== 'session' && recordMeta && saved.change && isSiteKey(target.siteKey)
       ? recordRuleChange(ownerStoreDir, target.siteKey, saved, { ...recordMeta, url: targetUrl, previousRules })
       : null;
@@ -653,6 +780,7 @@ export function createRuleScopes() {
   return {
     readScopeRules,
     resolveRulesForTarget,
+    listGlobalAndDomainRules,
     documentRules,
     writeScopeRules,
     ruleScopeFile,

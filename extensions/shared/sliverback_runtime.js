@@ -286,37 +286,114 @@
     }
   }
 
-  function matchesRoute(routePattern, routeStr = getCurrentRoute()) {
-    if (!routePattern) return true;
-    const href = (global.location && global.location.href) || routeStr;
-    if (routePattern.pageUrl) {
+  function matchesHostPattern(host, pattern) {
+    if (!pattern) return true;
+    const h = String(host || '').toLowerCase().trim();
+    if (!h) return true;
+    if (Array.isArray(pattern)) {
+      const list = pattern.map((p) => String(p || '').trim()).filter(Boolean);
+      return list.length === 0 || list.some((p) => matchesHostPattern(h, p));
+    }
+    const pat = String(pattern).toLowerCase().trim();
+    if (!pat || pat === '*') return true;
+    if (pat.startsWith('*.')) {
+      const base = pat.slice(2);
+      return Boolean(base) && (h === base || h.endsWith('.' + base));
+    }
+    if (pat.includes('*')) {
+      const esc = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      try { return new RegExp(`^${esc}$`, 'i').test(h); } catch { return false; }
+    }
+    return h === pat;
+  }
+
+  function matchesSingleRoutePattern(patRaw, routeStr, pathname, href) {
+    if (!patRaw) return true;
+    if (patRaw instanceof RegExp) {
+      return patRaw.test(routeStr) || patRaw.test(pathname) || patRaw.test(href);
+    }
+    const pat = String(patRaw).trim();
+    if (!pat || pat === '*' || pat === '/*') return true;
+    // Regex literal syntax: /pattern/flags
+    const reLit = /^\/(.+)\/([gimsuy]*)$/.exec(pat);
+    if (reLit && (reLit[1].includes('^') || reLit[1].includes('$') || reLit[1].includes('(') || reLit[1].includes('\\') || reLit[1].includes('[') || reLit[2])) {
       try {
-        const page = new URL(routePattern.pageUrl, href);
-        const actual = new URL(href);
-        const stripSlash = (pathname) => pathname.replace(/\/+$/, '') || '/';
-        return page.origin === actual.origin && stripSlash(page.pathname) === stripSlash(actual.pathname) &&
-          page.search === actual.search && page.hash === actual.hash && matchesRoute(routePattern.pattern, routeStr);
-      } catch { return false; }
+        const re = new RegExp(reLit[1], reLit[2]);
+        return re.test(routeStr) || re.test(pathname) || re.test(href);
+      } catch {}
     }
-    if (routePattern instanceof RegExp) {
-      return routePattern.test(routeStr) || routePattern.test(href);
-    }
-    const pat = String(routePattern).trim();
-    if (!pat) return true;
     if (pat.startsWith('^') || pat.endsWith('$')) {
       try {
         const re = new RegExp(pat);
-        return re.test(routeStr) || re.test(href);
+        return re.test(routeStr) || re.test(pathname) || re.test(href);
       } catch {}
     }
     if (pat.includes('*')) {
       const esc = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
       try {
+        if (/^https?:\/\//i.test(pat)) {
+          return new RegExp(`^${esc}$`, 'i').test(href);
+        }
+        if (pat.startsWith('/')) {
+          // Path-rooted glob (e.g. "/r/programming/*" or "/watch*"): anchor to start of routeStr/pathname.
+          // Also allow "/r/programming/*" to match "/r/programming" itself when trailing "/*" is optional.
+          const anchored = esc.endsWith('/.*') ? `^${esc.slice(0, -3)}(?:/.*|[?#].*)?$` : `^${esc}`;
+          const re = new RegExp(anchored);
+          return re.test(routeStr) || re.test(pathname);
+        }
         const re = new RegExp(esc);
         return re.test(routeStr) || re.test(href);
       } catch {}
     }
+    if (pat.startsWith('/')) {
+      // Exact path prefix with segment boundary (so "/r/programming" matches "/r/programming/comments/1"
+      // and "/r/programming?sort=top", never "/r/programminghumor" or "/search?q=/r/programming").
+      const cleanPat = pat.length > 1 ? pat.replace(/\/+$/, '') : pat;
+      if (pat.includes('?') || pat.includes('#')) {
+        return routeStr === pat || routeStr.startsWith(pat);
+      }
+      if (cleanPat === '/') return pathname === '/' || pathname === '';
+      return pathname === cleanPat || pathname.startsWith(cleanPat + '/');
+    }
     return routeStr.includes(pat) || href.includes(pat);
+  }
+
+  function matchesRoute(routePattern, routeStr = getCurrentRoute()) {
+    if (!routePattern) return true;
+    const href = (global.location && global.location.href) || routeStr;
+    let parsedUrl = null;
+    try { parsedUrl = new URL(href, 'http://localhost'); } catch {}
+    const pathname = parsedUrl ? parsedUrl.pathname : (String(routeStr || '').split(/[?#]/)[0] || '/');
+    const hostname = parsedUrl ? parsedUrl.hostname.toLowerCase() : ((global.location && global.location.hostname) || '').toLowerCase();
+
+    if (Array.isArray(routePattern)) {
+      const list = routePattern.filter(Boolean);
+      return list.length === 0 || list.some((item) => matchesRoute(item, routeStr));
+    }
+    if (typeof routePattern === 'object' && !(routePattern instanceof RegExp)) {
+      if (routePattern.pageUrl) {
+        try {
+          const page = new URL(routePattern.pageUrl, href);
+          const actual = new URL(href);
+          const stripSlash = (p) => p.replace(/\/+$/, '') || '/';
+          if (!(page.origin === actual.origin && stripSlash(page.pathname) === stripSlash(actual.pathname) &&
+            page.search === actual.search && page.hash === actual.hash)) {
+            return false;
+          }
+        } catch { return false; }
+      }
+      if (routePattern.hostPattern && !matchesHostPattern(hostname, routePattern.hostPattern)) return false;
+      if (routePattern.excludeHostPattern && matchesHostPattern(hostname, routePattern.excludeHostPattern)) return false;
+      if (routePattern.pattern && !matchesRoute(routePattern.pattern, routeStr)) return false;
+      if (routePattern.exclude && matchesRoute(routePattern.exclude, routeStr)) return false;
+      if (typeof routePattern.routeConditionFn === 'function') {
+        try {
+          if (!Boolean(routePattern.routeConditionFn(parsedUrl || { href, pathname, hostname }, global.location || parsedUrl))) return false;
+        } catch { return false; }
+      }
+      return true;
+    }
+    return matchesSingleRoutePattern(routePattern, routeStr, pathname, href);
   }
 
   function recordSelectorMatch(selector, count) {
@@ -1487,12 +1564,22 @@
       selector,
       subagentSpec,
       extractCode = '',
+      matchCode = '',
       renderTemplate = '',
       position = 'beforeend',
       batchDelayMs = 40,
       followLink = false,
     } = opts;
     const routePattern = opts.routePattern || opts.route_pattern || opts.urlMatch || opts.url_match || '';
+
+    let matchFn = null;
+    if (matchCode) {
+      const compiledMatch = compileSafeRuntimeFunction(matchCode, ['el', 'text'], {
+        context: `plane3_match_${wid}`,
+      });
+      if (!compiledMatch.ok) return { ok: false, blocked: true, id: wid, error: compiledMatch.error };
+      matchFn = compiledMatch.fn;
+    }
 
     let seen = new WeakMap();
     let generation = 0;
@@ -1639,6 +1726,15 @@
           const portalId = rendered.get(el);
           if (portalId) removePortalsByPrefix(wid, [portalId]);
           rendered.delete(el);
+        }
+        if (matchFn) {
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          let hit = false;
+          try { hit = Boolean(matchFn(el, txt)); } catch {}
+          if (!hit) {
+            seen.set(el, identity);
+            continue;
+          }
         }
         if (io) io.observe(el);
         else enqueueEl(el);
@@ -2138,6 +2234,9 @@
       mutateCode = '',
       styleCss = '',
       subagentSpec = null,
+      filterAction = 'hide',
+      keepWhenMatched = false,
+      collapseLabel = 'Hidden by Vitamin',
       position = 'beforeend',
     } = opts;
     const routePattern = opts.routePattern || opts.route_pattern || opts.urlMatch || opts.url_match || '';
@@ -2145,6 +2244,7 @@
     let generation = 0;
     const translations = new Map();
     const decorations = new Map();
+    const collapsedStates = new Map();
     const mutatedEls = new Set();
     let matchFn = null;
     if (matchCode) {
@@ -2164,10 +2264,48 @@
     }
     removeRule(mid);
     const declarations = document.createElement('span').style;
-    declarations.cssText = styleCss;
+    const effectiveFilterCss = filterAction === 'dim'
+      ? (styleCss || 'opacity: 0.25 !important; filter: grayscale(0.8) !important;')
+      : (styleCss || 'display: none !important;');
+    declarations.cssText = (mode === 'filter' || mode === 'hide_by_predicate') ? effectiveFilterCss : styleCss;
     const pending = [];
     let flushing = false;
     let active = matchesRoute(routePattern);
+
+    const applyFilterEffect = (el, itemKey, reasonText = '') => {
+      el.setAttribute(`data-sliverback-match-${mid}`, '1');
+      if (filterAction === 'collapse') {
+        const hideDecl = document.createElement('span').style;
+        hideDecl.cssText = 'display: none !important;';
+        applyInlineRuleStyles(el, mid, hideDecl);
+        const portalId = `${mid}:collapse:${itemKey}`;
+        decorations.set(el, portalId);
+        const label = String(reasonText || collapseLabel || 'Hidden by Vitamin').replace(/</g, '&lt;');
+        const mount = mountPortal(el, portalId, {
+          html: `<div class="sb-card" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;opacity:.78;font-size:12px;"><span>${label}</span><button type="button" data-sb-reveal="1" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:999px;padding:1px 8px;font:inherit;cursor:pointer;">Show</button></div>`,
+          position: 'beforebegin',
+        });
+        const btn = mount?.shadow?.querySelector?.('[data-sb-reveal]');
+        if (btn) {
+          let revealed = false;
+          btn.addEventListener('click', () => {
+            revealed = !revealed;
+            if (revealed) {
+              removeInlineRuleStyles(el, mid);
+              btn.textContent = 'Hide';
+            } else {
+              applyInlineRuleStyles(el, mid, hideDecl);
+              btn.textContent = 'Show';
+            }
+          });
+        }
+        collapsedStates.set(el, portalId);
+      } else if (declarations.length) {
+        applyInlineRuleStyles(el, mid, declarations);
+      }
+      mutatedEls.add(el);
+      state.diagnostics.liveMutations++;
+    };
 
     const flushNow = async () => {
       if (flushing) return;
@@ -2179,18 +2317,22 @@
       const currentGeneration = generation;
       flushing = true;
       try {
-        if (mode === 'translate' || mode === 'tag_and_note') {
+        if (mode === 'translate' || mode === 'tag_and_note' || mode === 'filter') {
           const items = batch.map(({ el }, idx) => ({
             id: el.getAttribute('data-id') || el.id || `${mid}_${idx}`,
             text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 360),
           }));
-          const out = await dispatchSubagent(subagentSpec || { task: mode === 'translate' ? 'translate' : 'inbox_triage' }, items);
+          const out = await dispatchSubagent(subagentSpec || { task: mode === 'translate' ? 'translate' : mode === 'filter' ? 'filter' : 'inbox_triage' }, items);
           if (!active || currentGeneration !== generation) return;
           for (let i = 0; i < batch.length; i++) {
             const { el, identity } = batch[i];
             const res = out.results[i];
             if (!res || !el.isConnected || seen.get(el) !== identity || elementIdentity(el) !== identity) continue;
-            if (mode === 'translate' && (res.translated_text || res.summary)) {
+            if (mode === 'filter') {
+              if (res.keep === false) {
+                applyFilterEffect(el, items[i].id, res.verdict || res.summary || collapseLabel);
+              }
+            } else if (mode === 'translate' && (res.translated_text || res.summary)) {
               const translated = String(res.translated_text || res.summary);
               const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
                 acceptNode: (node) => !node.data.trim() || node.parentElement?.closest('script, style')
@@ -2251,6 +2393,22 @@
             mutatedEls.add(el);
             state.diagnostics.liveMutations++;
           }
+        } else if (mode === 'filter' || mode === 'hide_by_predicate') {
+          if (subagentSpec) {
+            // Hybrid 2-stage filtering: if match_code is supplied, only matching candidates go to the subagent.
+            let candidate = true;
+            if (matchFn) {
+              try { candidate = Boolean(matchFn(el, txt)); } catch { candidate = false; }
+            }
+            if (candidate) pending.push({ el, identity: seen.get(el) });
+          } else {
+            let matched = false;
+            try { matched = matchFn ? Boolean(matchFn(el, txt)) : false; } catch {}
+            const shouldFilter = keepWhenMatched ? !matched : matched;
+            if (shouldFilter) {
+              applyFilterEffect(el, el.getAttribute('data-id') || el.id || simpleHash(txt.slice(0, 120)));
+            }
+          }
         } else if (mode === 'dom_mutate' || mode === 'mutate') {
           if (mutateFn) {
             try {
@@ -2262,6 +2420,11 @@
             }
           }
         } else {
+          if (matchFn) {
+            let hit = false;
+            try { hit = Boolean(matchFn(el, txt)); } catch {}
+            if (!hit) continue;
+          }
           pending.push({ el, identity: seen.get(el) });
         }
       }
@@ -2279,6 +2442,7 @@
       const portalId = decorations.get(el);
       if (portalId) removePortalsByPrefix(mid, [portalId]);
       decorations.delete(el);
+      collapsedStates.delete(el);
       if (mode === 'translate') el.removeAttribute('data-sliverback-translated');
     }
 
@@ -2460,13 +2624,37 @@
   }
 
   function planRuleScope(plan) {
-    const planRoute = plan.route_pattern || plan.routePattern || plan.url_match || plan.urlMatch || '';
+    const planRoute = plan.route_pattern || plan.routePattern || plan.include_routes || plan.url_match || plan.urlMatch || '';
+    const planExclude = plan.exclude_route_pattern || plan.excludeRoutePattern || plan.exclude_routes || '';
+    const planHost = plan.host_pattern || plan.hostPattern || '';
+    const planExcludeHost = plan.exclude_host_pattern || plan.excludeHostPattern || '';
+    const planRouteCondCode = plan.route_condition || plan.routeCondition || '';
     const pageUrl = plan.page_url_exact ? plan.page_url : '';
     const rulePrefix = pageUrl ? simpleHash(`${pageUrl}:${plan.id || plan.rule_id || JSON.stringify(plan)}`) + ':' : '';
     const scopedId = (id) => rulePrefix + id;
+    const compileRouteCond = (code, label) => {
+      if (!code) return null;
+      const compiled = compileSafeRuntimeFunction(String(code), ['url', 'location'], { context: `route_cond_${label}` });
+      return compiled.ok ? compiled.fn : () => false;
+    };
+    const planRouteCondFn = compileRouteCond(planRouteCondCode, plan.id || 'plan');
     const scopedRoute = (rule = {}) => {
-      const pattern = rule.route_pattern || rule.routePattern || rule.url_match || rule.urlMatch || planRoute;
-      return pageUrl ? { pageUrl, pattern } : pattern;
+      const pattern = rule.route_pattern || rule.routePattern || rule.include_routes || rule.url_match || rule.urlMatch || planRoute;
+      const exclude = rule.exclude_route_pattern || rule.excludeRoutePattern || rule.exclude_routes || planExclude;
+      const hostPattern = rule.host_pattern || rule.hostPattern || planHost;
+      const excludeHostPattern = rule.exclude_host_pattern || rule.excludeHostPattern || planExcludeHost;
+      const ruleCondCode = rule.route_condition || rule.routeCondition || '';
+      const routeConditionFn = ruleCondCode ? compileRouteCond(ruleCondCode, rule.id || 'rule') : planRouteCondFn;
+      const hasStructured = Boolean(pageUrl || exclude || hostPattern || excludeHostPattern || routeConditionFn);
+      if (!hasStructured) return pattern;
+      return {
+        ...(pageUrl ? { pageUrl } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(exclude ? { exclude } : {}),
+        ...(hostPattern ? { hostPattern } : {}),
+        ...(excludeHostPattern ? { excludeHostPattern } : {}),
+        ...(routeConditionFn ? { routeConditionFn } : {}),
+      };
     };
     return {scopedId, scopedRoute};
   }
@@ -2572,6 +2760,7 @@
       registerViewportWatcher(scopedId(vw.id || `vw_${state.viewportWatchers.size}`), {
         selector: vw.selector,
         subagentSpec: vw.subagent_spec || vw.subagentSpec || { task: 'analyze_summarize' },
+        matchCode: vw.match_code || vw.matchCode || '',
         extractCode: vw.extract_code || vw.extractCode || '',
         renderTemplate: vw.render_template || vw.renderTemplate || '',
         position: vw.position || 'beforeend',
@@ -2617,6 +2806,9 @@
         mutateCode: lm.mutate_code || lm.mutateCode || '',
         styleCss: lm.style_css || lm.styleCss || '',
         subagentSpec: lm.subagent_spec || lm.subagentSpec || null,
+        filterAction: lm.filter_action || lm.filterAction || 'hide',
+        keepWhenMatched: Boolean(lm.keep_when_matched || lm.keepWhenMatched),
+        collapseLabel: lm.collapse_label || lm.collapseLabel || 'Hidden by Vitamin',
         position: lm.position || 'beforeend',
         routePattern: scopedRoute(lm),
       });
