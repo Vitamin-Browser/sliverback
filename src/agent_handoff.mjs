@@ -40,15 +40,26 @@ export const DEFAULT_STAGING_DIR_NAME = '.sliverback-handoff';
 const AGENT_ALIASES = {
   claude: 'claude-code',
   'claude-code': 'claude-code',
+  'claude-desktop': 'claude-code',
   claudecode: 'claude-code',
   claude_code: 'claude-code',
   agy: 'antigravity',
   antigravity: 'antigravity',
   codex: 'codex',
+  'codex-desktop': 'codex',
   'openai-codex': 'codex',
   openai_codex: 'codex',
+  gemini: 'gemini-cli',
+  'gemini-cli': 'gemini-cli',
+  opencode: 'opencode',
+  pi: 'pi',
+  'pi-agent': 'pi',
   cursor: 'cursor',
   windsurf: 'windsurf',
+  code: 'vscode',
+  vscode: 'vscode',
+  'vs-code': 'vscode',
+  zed: 'zed',
   aider: 'aider',
 };
 
@@ -128,7 +139,7 @@ export function getAgentSpecs({ homeDir = os.homedir(), env = process.env, platf
       linux: ['/opt/Claude/claude-desktop', '/usr/bin/claude-desktop', ...xdgApps('claude-desktop.desktop')],
     }),
     antigravity: byPlatform({
-      darwin: macApp('Antigravity'),
+      darwin: [...macApp('Antigravity'), ...macApp('Google Antigravity')],
       win32: [
         path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
         path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
@@ -136,10 +147,17 @@ export function getAgentSpecs({ homeDir = os.homedir(), env = process.env, platf
       linux: ['/opt/Antigravity/antigravity', '/usr/bin/antigravity-desktop', ...xdgApps('antigravity.desktop')],
     }),
     codex: byPlatform({
-      darwin: macApp('Codex'),
+      darwin: [...macApp('Codex'), ...macApp('ChatGPT')],
       win32: [path.join(localAppData, 'Programs', 'Codex', 'Codex.exe'), path.join(programFiles, 'Codex', 'Codex.exe')],
       linux: ['/opt/Codex/codex-desktop', '/usr/bin/codex-desktop', ...xdgApps('codex.desktop')],
     }),
+    'gemini-cli': [],
+    opencode: byPlatform({
+      darwin: macApp('OpenCode'),
+      win32: [path.join(localAppData, 'Programs', 'OpenCode', 'OpenCode.exe')],
+      linux: ['/opt/OpenCode/opencode', ...xdgApps('opencode.desktop')],
+    }),
+    pi: [],
     cursor: byPlatform({
       darwin: macApp('Cursor'),
       win32: [path.join(localAppData, 'Programs', 'cursor', 'Cursor.exe')],
@@ -150,23 +168,144 @@ export function getAgentSpecs({ homeDir = os.homedir(), env = process.env, platf
       win32: [path.join(localAppData, 'Programs', 'Windsurf', 'Windsurf.exe')],
       linux: ['/opt/Windsurf/windsurf', ...xdgApps('windsurf.desktop')],
     }),
+    vscode: byPlatform({
+      darwin: macApp('Visual Studio Code'),
+      win32: [
+        path.join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'),
+        path.join(programFiles, 'Microsoft VS Code', 'Code.exe'),
+      ],
+      linux: ['/usr/share/code/code', '/usr/bin/code', ...xdgApps('code.desktop')],
+    }),
+    zed: byPlatform({
+      darwin: macApp('Zed'),
+      win32: [path.join(localAppData, 'Programs', 'Zed', 'Zed.exe')],
+      linux: ['/usr/bin/zed', ...xdgApps('dev.zed.Zed.desktop')],
+    }),
     aider: [],
   };
 
   return [
-    { id: 'claude-code', name: 'Claude Code', cliNames: ['claude'], configDirs: [path.join(homeDir, '.claude')], defaultCommand: 'claude', priority: 1 },
-    { id: 'codex', name: 'OpenAI Codex', cliNames: ['codex'], configDirs: [path.join(homeDir, '.codex')], defaultCommand: 'codex', priority: 2 },
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      cliLabel: 'Claude Code CLI',
+      desktopLabel: 'Claude Desktop',
+      installUrl: 'https://claude.ai/download',
+      cliNames: ['claude'],
+      configDirs: [path.join(homeDir, '.claude')],
+      defaultCommand: 'claude',
+      priority: 1,
+    },
+    {
+      id: 'codex',
+      name: 'OpenAI Codex',
+      cliLabel: 'Codex CLI',
+      desktopLabel: 'Codex App',
+      installUrl: 'https://openai.com/codex',
+      cliNames: ['codex'],
+      configDirs: [path.join(homeDir, '.codex')],
+      defaultCommand: 'codex',
+      priority: 2,
+    },
     {
       id: 'antigravity',
       name: 'Antigravity',
+      cliLabel: 'Antigravity CLI (agy)',
+      desktopLabel: 'Antigravity App',
+      installUrl: 'https://antigravity.google',
       cliNames: ['agy', 'antigravity'],
       configDirs: [path.join(homeDir, '.gemini', 'antigravity-cli'), path.join(homeDir, '.gemini', 'antigravity')],
       defaultCommand: 'agy',
       priority: 3,
     },
-    { id: 'cursor', name: 'Cursor', cliNames: ['cursor', 'cursor-agent'], configDirs: [path.join(homeDir, '.cursor')], defaultCommand: 'cursor', priority: 4 },
-    { id: 'windsurf', name: 'Windsurf', cliNames: ['windsurf'], configDirs: [path.join(homeDir, '.codeium', 'windsurf')], defaultCommand: 'windsurf', priority: 5 },
-    { id: 'aider', name: 'Aider', cliNames: ['aider'], configDirs: [path.join(homeDir, '.aider')], defaultCommand: 'aider', priority: 6 },
+    {
+      id: 'gemini-cli',
+      name: 'Gemini CLI',
+      cliLabel: 'Gemini CLI',
+      desktopLabel: null,
+      installUrl: 'https://github.com/google-gemini/gemini-cli',
+      cliNames: ['gemini'],
+      configDirs: [path.join(homeDir, '.gemini')],
+      defaultCommand: 'gemini',
+      priority: 4,
+    },
+    {
+      id: 'cursor',
+      name: 'Cursor',
+      cliLabel: 'Cursor CLI',
+      desktopLabel: 'Cursor App',
+      installUrl: 'https://cursor.com',
+      cliNames: ['cursor', 'cursor-agent'],
+      configDirs: [path.join(homeDir, '.cursor')],
+      defaultCommand: 'cursor',
+      priority: 5,
+    },
+    {
+      id: 'windsurf',
+      name: 'Windsurf',
+      cliLabel: 'Windsurf CLI',
+      desktopLabel: 'Windsurf App',
+      installUrl: 'https://windsurf.com',
+      cliNames: ['windsurf'],
+      configDirs: [path.join(homeDir, '.codeium', 'windsurf')],
+      defaultCommand: 'windsurf',
+      priority: 6,
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      cliLabel: 'OpenCode CLI',
+      desktopLabel: 'OpenCode App',
+      installUrl: 'https://opencode.ai',
+      cliNames: ['opencode'],
+      configDirs: [path.join(homeDir, '.config', 'opencode')],
+      defaultCommand: 'opencode',
+      priority: 7,
+    },
+    {
+      id: 'pi',
+      name: 'Pi',
+      cliLabel: 'Pi CLI',
+      desktopLabel: null,
+      installUrl: 'https://github.com/earendil-works/pi',
+      cliNames: ['pi'],
+      configDirs: [path.join(homeDir, '.pi')],
+      defaultCommand: 'pi',
+      priority: 8,
+    },
+    {
+      id: 'vscode',
+      name: 'VS Code',
+      cliLabel: 'VS Code CLI',
+      desktopLabel: 'VS Code App',
+      installUrl: 'https://code.visualstudio.com',
+      cliNames: ['code'],
+      configDirs: [path.join(homeDir, '.vscode')],
+      defaultCommand: 'code',
+      priority: 9,
+    },
+    {
+      id: 'zed',
+      name: 'Zed',
+      cliLabel: 'Zed CLI',
+      desktopLabel: 'Zed App',
+      installUrl: 'https://zed.dev',
+      cliNames: ['zed'],
+      configDirs: [path.join(homeDir, '.config', 'zed')],
+      defaultCommand: 'zed',
+      priority: 10,
+    },
+    {
+      id: 'aider',
+      name: 'Aider',
+      cliLabel: 'Aider CLI',
+      desktopLabel: null,
+      installUrl: 'https://aider.chat',
+      cliNames: ['aider'],
+      configDirs: [path.join(homeDir, '.aider')],
+      defaultCommand: 'aider',
+      priority: 11,
+    },
   ].map((spec) => ({ ...spec, desktopPaths: desktopCandidates[spec.id] || [] }));
 }
 
@@ -180,9 +319,13 @@ export function detectInstalledAgents({ env = process.env, platform = process.pl
     const cliPath = findBinaryInPath(spec.cliNames, { env, platform });
     const desktopPath = firstExistingPath(spec.desktopPaths);
     const installed = Boolean(cliPath || desktopPath);
+    const modes = [...(cliPath ? ['cli'] : []), ...(desktopPath ? ['desktop'] : [])];
     return {
       id: spec.id,
       name: spec.name,
+      cliLabel: spec.cliLabel || `${spec.name} CLI`,
+      desktopLabel: spec.desktopLabel || null,
+      installUrl: spec.installUrl || null,
       priority: spec.priority,
       installed,
       cliInstalled: Boolean(cliPath),
@@ -191,6 +334,8 @@ export function detectInstalledAgents({ env = process.env, platform = process.pl
       desktopPath: desktopPath || null,
       configPath: firstExistingPath(spec.configDirs),
       kind: cliPath && desktopPath ? 'both' : cliPath ? 'cli' : desktopPath ? 'desktop' : null,
+      modes,
+      supportsTerminalLaunch: platform === 'darwin',
       recommendedCommand: cliPath ? path.basename(cliPath) : desktopPath || spec.defaultCommand,
       launchSupported: installed,
     };
@@ -507,19 +652,24 @@ function parseDesktopEntryExec(desktopFile) {
  * Build the argv used to launch `agent` (a `detectInstalledAgents()` entry) in `workspaceDir`.
  * Always `{ command, args, cwd, launchMode }` for `spawn(command, args)`: never a shell string.
  */
-export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform = process.platform, extraArgs = [] }) {
+export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform = process.platform, extraArgs = [], prefer = 'auto' }) {
   const id = agent.id;
   const cwd = path.resolve(workspaceDir);
   const extra = (extraArgs || []).map(String);
+  const wantDesktop = prefer === 'desktop' && Boolean(agent.desktopPath);
+  const useCli = !wantDesktop && (Boolean(agent.cliPath) || !agent.desktopPath);
 
-  if (agent.cliPath || !agent.desktopPath) {
+  if (useCli) {
     const command = agent.cliPath || agent.recommendedCommand || id;
     const withPrompt = (args) => (prompt ? [...args, ...extra, prompt] : [...args, ...extra]);
     if (id === 'claude-code') return { command, args: withPrompt(['--add-dir', cwd]), cwd, launchMode: 'cli' };
     if (id === 'codex') return { command, args: withPrompt(['--cd', cwd]), cwd, launchMode: 'cli' };
     if (id === 'antigravity') return { command, args: [cwd, ...(prompt ? ['--prompt', prompt] : []), ...extra], cwd, launchMode: 'cli' };
+    if (id === 'gemini-cli') return { command, args: [...extra, ...(prompt ? ['-i', prompt] : [])], cwd, launchMode: 'cli' };
+    if (id === 'opencode') return { command, args: [cwd, ...(prompt ? ['--prompt', prompt] : []), ...extra], cwd, launchMode: 'cli' };
+    if (id === 'pi') return { command, args: withPrompt([]), cwd, launchMode: 'cli' };
     if (id === 'aider') return { command, args: [...extra, ...(prompt ? ['--message', prompt] : [])], cwd, launchMode: 'cli' };
-    return { command, args: [cwd, ...extra], cwd, launchMode: 'cli' }; // cursor / windsurf / other IDE CLIs
+    return { command, args: [cwd, ...extra], cwd, launchMode: 'cli' }; // cursor / windsurf / vscode / zed CLIs
   }
 
   if (platform === 'darwin') {
@@ -533,7 +683,13 @@ export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform
   return { command: agent.desktopPath, args: [cwd, ...extra], cwd, launchMode: 'desktop' };
 }
 
-const TERMINAL_AGENTS = new Set(['claude-code', 'codex', 'aider']);
+const TERMINAL_AGENTS = new Set(['claude-code', 'codex', 'gemini-cli', 'opencode', 'pi', 'aider']);
+function isTerminalCliLaunch(agent, spec) {
+  if (spec.launchMode !== 'cli') return false;
+  if (TERMINAL_AGENTS.has(agent.id)) return true;
+  if (agent.id === 'antigravity' && path.basename(String(spec.command || '')).toLowerCase() === 'agy') return true;
+  return false;
+}
 
 function shellQuote(arg) {
   const s = String(arg);
@@ -580,6 +736,8 @@ export async function launchAgentHandoff(options = {}) {
     dryRun = false,
     prepareOnly = false,
     interactive = false,
+    prefer = 'auto',
+    openTerminal = false,
     prompt = '',
     extraArgs = [],
     staged: preStaged = null,
@@ -619,6 +777,7 @@ export async function launchAgentHandoff(options = {}) {
     workspaceDir,
     prompt: prompt || defaultPrompt({ staged, task, url: pageUrl, siteKey }),
     platform,
+    prefer,
     extraArgs: Array.isArray(extraArgs) ? extraArgs : (extraArgs?.[chosen.id] || []),
   });
   const shellCommand = `cd ${shellQuote(spec.cwd)} && ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`;
@@ -627,6 +786,11 @@ export async function launchAgentHandoff(options = {}) {
     agentId: chosen.id,
     name: chosen.name,
     agentName: chosen.name,
+    cliLabel: chosen.cliLabel,
+    desktopLabel: chosen.desktopLabel,
+    cliInstalled: chosen.cliInstalled,
+    desktopInstalled: chosen.desktopInstalled,
+    modes: chosen.modes,
     installed: true,
     staged,
     command: [spec.command, ...spec.args],
@@ -647,11 +811,42 @@ export async function launchAgentHandoff(options = {}) {
     SLIVERBACK_DAEMON_URL: env.SLIVERBACK_DAEMON_URL || daemonUrl,
   };
 
-  // Terminal agents (Claude Code, Codex, Aider) are interactive TUIs: they need the user's
-  // terminal. Spawning them detached with no stdio would leave an invisible, stuck process.
-  if (spec.launchMode === 'cli' && TERMINAL_AGENTS.has(chosen.id)) {
+  // Terminal agents (Claude Code, Codex, Antigravity `agy`, Gemini CLI, OpenCode, Pi, Aider) are
+  // interactive TUIs. When requested from a desktop UI on macOS (`openTerminal: true`), launch a
+  // self-contained `.command` script in Terminal; otherwise run interactively or return `shellCommand`.
+  if (isTerminalCliLaunch(chosen, spec)) {
+    if (openTerminal && platform === 'darwin' && !interactive) {
+      try {
+        const scriptDir = staged.handoffDir || workspaceDir;
+        fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
+        const scriptPath = path.join(scriptDir, 'launch.command');
+        const pathPrefix = helperDirs.length ? `export PATH=${shellQuote(helperDirs.join(path.delimiter))}:"$PATH"\n` : '';
+        const script = [
+          '#!/bin/sh',
+          pathPrefix.trimEnd(),
+          `export SLIVERBACK_DAEMON_URL=${shellQuote(childEnv.SLIVERBACK_DAEMON_URL)}`,
+          `cd ${shellQuote(spec.cwd)} || exit 1`,
+          `exec ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`,
+          '',
+        ].filter(Boolean).join('\n');
+        fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+        const child = spawn('open', ['-a', 'Terminal', scriptPath], { cwd: spec.cwd, env: childEnv, detached: true, stdio: 'ignore', shell: false });
+        await once(child, 'spawn');
+        child.unref();
+        return { ok: true, ...base, launched: true, terminalLaunched: true, scriptPath };
+      } catch (err) {
+        return {
+          ok: true,
+          ...base,
+          launched: false,
+          terminalLaunched: false,
+          hint: `${chosen.cliLabel || chosen.name} runs in your terminal. Start it with: ${shellCommand}`,
+          detail: String(err?.message || err),
+        };
+      }
+    }
     if (!interactive) {
-      return { ok: true, ...base, launched: false, hint: `${chosen.name} runs in your terminal. Start it with: ${shellCommand}` };
+      return { ok: true, ...base, launched: false, hint: `${chosen.cliLabel || chosen.name} runs in your terminal. Start it with: ${shellCommand}` };
     }
     const exitCode = await new Promise((resolve) => {
       const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: childEnv, stdio: 'inherit', shell: false });
