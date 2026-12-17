@@ -166,3 +166,49 @@ test('non-mutative actions cannot smuggle executable rule fields past the apply_
   assert.equal(paused.dom_css_rules, undefined);
   assert.equal(paused.page_actions, undefined);
 });
+
+test('validateSafeSmeagolPlan allows harmless JS comments mentioning blocked APIs while AST-blocking real calls', () => {
+  const page = 'https://shop.example.com/';
+  const safeWithComment = validateSafeSmeagolPlan({
+    action: 'apply_plan',
+    policy: 'readonly',
+    dom_css_rules: [{
+      id: 'hash_persist',
+      css: '.mode-btn[data-active="1"] { outline: 2px solid #2563eb; }',
+      dom_code: '// Persist via location.hash, never localStorage or fetch\nconst btn = document.querySelector(".mode-btn"); if (btn) btn.setAttribute("data-active", "1");',
+    }],
+  }, page, 'readonly');
+  assert.ok(safeWithComment, 'harmless JS comment mentioning localStorage/fetch should pass');
+
+  const realStorageCall = validateSafeSmeagolPlan({
+    action: 'apply_plan',
+    policy: 'readonly',
+    dom_css_rules: [{
+      id: 'bad_storage',
+      css: '',
+      dom_code: 'const x = localStorage.getItem("tok");',
+    }],
+  }, page, 'readonly');
+  assert.equal(realStorageCall, null, 'actual localStorage AST reference must still be blocked');
+
+  const realExternalCssUrl = validateSafeSmeagolPlan({
+    action: 'apply_plan',
+    policy: 'readonly',
+    dom_css_rules: [{
+      id: 'bad_css_url',
+      css: 'body { background: url(https://evil.example/leak.png); }',
+    }],
+  }, page, 'readonly');
+  assert.equal(realExternalCssUrl, null, 'external CSS url() must still be blocked');
+});
+
+test('sliverback_runtime allows anonymous function() expressions and comments while blocking Function()/localStorage', async () => {
+  const { getRuntimeJsSource } = await import('../src/runtime_bridge.mjs');
+  const src = getRuntimeJsSource();
+  assert.ok(src.includes('stripJsCommentsForRuntimeGuard'), 'runtime should strip JS comments before security regexes');
+  assert.ok(
+    !/\\b\(\?:new\\s\+\)\?Function\\s\*\\\(.*\/i\.test/.test(src),
+    'runtime Function() guard must be case-sensitive so function() {} is never blocked',
+  );
+  assert.ok(src.includes('blockedRules'), 'runtime applyPlan should surface blockedRules');
+});

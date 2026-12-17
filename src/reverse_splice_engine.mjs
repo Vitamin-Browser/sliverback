@@ -214,6 +214,7 @@ export function buildSymbolTableAndAgentsMd({
       ? [`- **Wire-Protocol Keys (DO NOT rename)**: ${symbolTable.wire_tainted_props.map((k) => `\`${k}\``).join(', ')}`]
       : ['- Keep JSON / `fetch()` wire-protocol object keys compatible with the live backend.']),
     '- Do **not** manually edit `.sliverback/symbol_table.json` — Sliverback uses it automatically to reverse-map your edits back into the production bundle.',
+    '- **Preserve existing function arity & positional parameters**: Athelas may infer placeholder names for previously unused minified parameters (e.g., `_arg2`, `opt`, `flag`). Use the existing positional parameter directly — never append extra positional parameters or stall asking to rename it.',
     '- New local variables/helpers you introduce are preserved safely without colliding with existing minified names.',
     '',
     '## How to Test & Deploy Your Edits Live',

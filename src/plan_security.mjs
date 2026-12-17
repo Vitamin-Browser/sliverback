@@ -475,20 +475,58 @@ const ESTREE_BASE_PLUGINS = [
  * Extra Babel syntax plugins for a hook's target file, so TypeScript / JSX sources get the same AST audit
  * as plain JS instead of falling back to text-only checks when the plain-JS parse fails.
  */
-function syntaxPluginsForPath(virtualPath) {
+function syntaxPluginsForPath(virtualPath, sourceHint = '') {
   const vp = String(virtualPath || '').toLowerCase();
   if (/\.(?:ts|mts|cts)$/.test(vp)) return ['typescript', 'decorators-legacy'];
   if (/\.tsx$/.test(vp)) return ['typescript', 'jsx', 'decorators-legacy'];
+  if (/(?:\/\/|\/\*)\s*@flow\b/.test(String(sourceHint || ''))) {
+    return ['flow', 'jsx', 'decorators-legacy'];
+  }
   if (/\.jsx$/.test(vp)) return ['jsx', 'decorators-legacy'];
   return [];
 }
 
-// TypeScript type-only subtrees: no runtime behaviour, so the audit skips them (a `ws: WebSocket`
-// annotation or `implements EventSource` is not a runtime reference). Expression wrappers (`x as T`,
-// `x!`, `x satisfies T`) are walked.
+// TypeScript & Flow type-only subtrees: no runtime behaviour, so the audit skips them (a `ws: WebSocket`
+// annotation, `(children: Function)()`, or `implements EventSource` is not a runtime reference).
+// Expression wrappers (`x as T`, `x!`, `x satisfies T`, Flow `TypeCastExpression` `(expr: T)`) ARE walked
+// so their inner runtime expressions are still fully audited.
+const FLOW_TYPE_ONLY_NODES = new Set([
+  'TypeAnnotation',
+  'TypeAlias',
+  'OpaqueType',
+  'InterfaceDeclaration',
+  'InterfaceExtends',
+  'InterfaceTypeAnnotation',
+  'DeclareClass',
+  'DeclareFunction',
+  'DeclareInterface',
+  'DeclareModule',
+  'DeclareModuleExports',
+  'DeclareTypeAlias',
+  'DeclareOpaqueType',
+  'DeclareVariable',
+  'DeclareExportDeclaration',
+  'DeclareExportAllDeclaration',
+  'TypeParameterDeclaration',
+  'TypeParameterInstantiation',
+  'GenericTypeAnnotation',
+  'FunctionTypeAnnotation',
+  'ObjectTypeAnnotation',
+  'TupleTypeAnnotation',
+  'UnionTypeAnnotation',
+  'IntersectionTypeAnnotation',
+  'NullableTypeAnnotation',
+  'ArrayTypeAnnotation',
+  'TypeofTypeAnnotation',
+  'IndexedAccessType',
+  'OptionalIndexedAccessType',
+  'ExistsTypeAnnotation',
+  'QualifiedTypeIdentifier',
+]);
+
 function isTsTypeOnlyNode(type) {
   if (typeof type !== 'string') return false;
-  if (type === 'ClassImplements') return true;
+  if (type === 'ClassImplements' || FLOW_TYPE_ONLY_NODES.has(type)) return true;
   if (!type.startsWith('TS')) return false;
   if (type === 'TSTypeAssertion') return false; // `<T>expr` wraps a runtime expression
   return /^TS(?:Type\w*|\w*Type|\w*Keyword|InterfaceDeclaration|InterfaceBody|DeclareFunction|DeclareMethod|IndexSignature|ExpressionWithTypeArguments|ClassImplements|PropertySignature|MethodSignature|CallSignatureDeclaration|ConstructSignatureDeclaration|ModuleDeclaration)$/.test(type);
@@ -533,18 +571,39 @@ function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = []
       attempts.push({ code: `const __sb_jsx__ = (<>\n${src}\n</>);`, sourceType: 'module' });
     }
   }
+function stripCommentSpans(code, comments) {
+  if (!Array.isArray(comments) || !comments.length) return code;
+  const sorted = comments
+    .filter((c) => Number.isInteger(c?.start) && Number.isInteger(c?.end) && c.end > c.start)
+    .sort((a, b) => a.start - b.start);
+  if (!sorted.length) return code;
+  let out = '';
+  let pos = 0;
+  for (const c of sorted) {
+    if (c.start < pos) continue;
+    out += code.slice(pos, c.start) + ' ';
+    pos = c.end;
+  }
+  out += code.slice(pos);
+  return out;
+}
+
   let lastErr = 'syntax_error';
   for (const att of attempts) {
     try {
       const parsed = babelParse(att.code, { ...baseOpts, sourceType: att.sourceType });
       if (parsed && parsed.program) {
-        return { ast: parsed.program, error: null };
+        return {
+          ast: parsed.program,
+          error: null,
+          commentFreeCode: att.code === src ? stripCommentSpans(src, parsed.comments) : null,
+        };
       }
     } catch (err) {
       lastErr = String(err?.message || 'syntax_error');
     }
   }
-  return { ast: null, error: lastErr };
+  return { ast: null, error: lastErr, commentFreeCode: null };
 }
 
 function verifyJsAstSecurity(
@@ -562,7 +621,7 @@ function verifyJsAstSecurity(
 ) {
   const allowFragment = /\.replace$/.test(String(field || '')) && String(field || '').includes('source_hooks');
   const extraPlugins = syntaxPlugins;
-  let { ast, error: parseErr } = parseJsSnippetToAst(rawCode, { allowFragment, extraPlugins });
+  let { ast, error: parseErr, commentFreeCode } = parseJsSnippetToAst(rawCode, { allowFragment, extraPlugins });
   let sliceRange = null;
   if (!ast && allowFragment && splicedSource && typeof splicedSource.text === 'string') {
     const splicedParse = parseJsSnippetToAst(splicedSource.text, { allowFragment: false, extraPlugins });
@@ -1350,6 +1409,7 @@ function verifyJsAstSecurity(
   }
 
   walk(ast, null, '');
+  return { commentFreeCode };
 }
 
 /**
@@ -1554,11 +1614,11 @@ export function verifyPlanSecurity(
     // Non-JS frontend files (.html/.vue/.svelte/.scss/.less/.hbs/.svg) may use non-JS syntax; they still run
     // all string/exfil/cookie/storage/network gates below.
     const hookVp = String(hookMeta?.virtualPath || '').trim();
-    const syntaxPlugins = syntaxPluginsForPath(hookVp);
+    const syntaxPlugins = syntaxPluginsForPath(hookVp, splicedSource?.text || value);
     const allowNonJsSyntax = Boolean(
       hookVp && /\.(?:html?|vue|svelte|scss|less|hbs|svg)$/i.test(hookVp)
     );
-    verifyJsAstSecurity(value, {
+    const astRes = verifyJsAstSecurity(value, {
       field,
       policyMode: normalizedPolicy,
       allowedOrigin,
@@ -1569,7 +1629,7 @@ export function verifyPlanSecurity(
       syntaxPlugins,
     });
 
-    const code = normalizeJs(value);
+    const code = normalizeJs(astRes?.commentFreeCode ?? value);
 
     // 2a. Sensitive storage / cookie access
     if (/\bdocument\s*(?:\.\s*cookie|\[\s*['"`]cookie['"`]\s*\])|\bcookieStore\b/i.test(code)) {

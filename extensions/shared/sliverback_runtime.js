@@ -146,13 +146,68 @@
     }
   }
 
+  function stripJsCommentsForRuntimeGuard(code) {
+    const s = String(code || '');
+    let out = '';
+    let i = 0;
+    const n = s.length;
+    let quote = '';
+    while (i < n) {
+      const ch = s[i];
+      const next = i + 1 < n ? s[i + 1] : '';
+      if (quote) {
+        out += ch;
+        if (ch === '\\' && i + 1 < n) {
+          out += next;
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = '';
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        out += '  ';
+        i += 2;
+        while (i < n && s[i] !== '\n') {
+          out += ' ';
+          i++;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        out += '  ';
+        i += 2;
+        while (i < n) {
+          if (s[i] === '*' && i + 1 < n && s[i + 1] === '/') {
+            out += '  ';
+            i += 2;
+            break;
+          }
+          out += s[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
   function assertSafeRuntimeCode(code, { policyMode } = {}) {
     if (typeof code !== 'string') {
       throw new Error('security_guard_blocked: code must be a string');
     }
-    const raw = String(code);
+    const raw = stripJsCommentsForRuntimeGuard(String(code));
     if (!raw.trim()) return true;
-    const norm = normalizeRuntimeCode(raw);
+    const norm = stripJsCommentsForRuntimeGuard(normalizeRuntimeCode(raw));
     const effectivePolicy = String(policyMode || state.policyMode || 'readonly').toLowerCase();
 
     const fail = (reason) => {
@@ -175,7 +230,8 @@
       if (/(?:^|[^\w$.])eval\s*\(|\(\s*0\s*,\s*eval\s*\)|\b(?:window|globalThis|self|top|parent)\s*(?:\.\s*eval|\[\s*['"`]eval['"`]\s*\])/i.test(s)) {
         fail('eval_forbidden');
       }
-      if (/\b(?:new\s+)?Function\s*\(|\[\s*['"`]constructor['"`]\s*\]\s*\(|\bconstructor\s*\(\s*['"`]|\b(?:window|globalThis|self|top|parent)\s*\[\s*['"`]Function['"`]\s*\]/i.test(s)) {
+      // Case-sensitive for `Function(` so benign `function() {}` expressions are never falsely blocked.
+      if (/\b(?:new\s+)?Function\s*\(|\[\s*['"`]constructor['"`]\s*\]\s*\(|\bconstructor\s*\(\s*['"`]|\b(?:window|globalThis|self|top|parent)\s*\[\s*['"`]Function['"`]\s*\]/.test(s)) {
         fail('function_constructor_forbidden');
       }
       if (/\b(?:setTimeout|setInterval)\s*\(\s*(?:['"`])/i.test(s)) {
@@ -2552,24 +2608,34 @@
     }
 
     const crList = plan.dom_css_rules || [];
+    const blockedRules = [];
+    const recordRuleResult = (kind, res) => {
+      if (res && res.ok === false && res.blocked) {
+        blockedRules.push({ kind, id: res.id || '', error: String(res.error || 'blocked') });
+      }
+    };
+
     for (let i = 0; i < crList.length; i++) {
       const cr = crList[i];
       const cid = scopedId(String(cr.id || `css_${i}`));
       const alreadyPreCss = state.prePlanIds.has(`css:${cid}`);
       if (alreadyPreCss && !cr.dom_code) continue;
-      installDomCssRule(
-        {
-          ...cr,
-          id: cid,
-          css: alreadyPreCss ? '' : cr.css,
-        },
-        scopedRoute(cr)
+      recordRuleResult(
+        'dom_css_rule',
+        installDomCssRule(
+          {
+            ...cr,
+            id: cid,
+            css: alreadyPreCss ? '' : cr.css,
+          },
+          scopedRoute(cr)
+        )
       );
       if (!cr.dom_code && state.rules.has(cid)) publishedStyleIds.add(state.rules.get(cid));
     }
 
     for (const vw of plan.viewport_analyzers || []) {
-      registerViewportWatcher(scopedId(vw.id || `vw_${state.viewportWatchers.size}`), {
+      recordRuleResult('viewport_analyzer', registerViewportWatcher(scopedId(vw.id || `vw_${state.viewportWatchers.size}`), {
         selector: vw.selector,
         subagentSpec: vw.subagent_spec || vw.subagentSpec || { task: 'analyze_summarize' },
         extractCode: vw.extract_code || vw.extractCode || '',
@@ -2577,7 +2643,7 @@
         position: vw.position || 'beforeend',
         followLink: Boolean(vw.follow_link || vw.followLink),
         routePattern: scopedRoute(vw),
-      });
+      }));
     }
 
     const agList = plan.action_guards || [];
@@ -2585,18 +2651,18 @@
       const ag = agList[i];
       const gid = scopedId(String(ag.id || `guard_${i}`));
       if (state.prePlanIds.has(`ag:${gid}`)) continue;
-      registerActionGuard(gid, {
+      recordRuleResult('action_guard', registerActionGuard(gid, {
         selector: ag.selector || ag.target_selector || 'form, button',
         events: ag.events || (ag.event ? [ag.event] : ['submit', 'click']),
         conditionCode: ag.condition_code || ag.conditionCode || 'return true;',
         title: ag.title || 'Hold On!',
         message: ag.message || 'Blocked by your personal Sliverback guardrail.',
         routePattern: scopedRoute(ag),
-      });
+      }));
     }
 
     for (const aw of plan.alert_watchers || []) {
-      registerAlertWatcher(scopedId(aw.id || `alert_${Date.now()}`), {
+      recordRuleResult('alert_watcher', registerAlertWatcher(scopedId(aw.id || `alert_${Date.now()}`), {
         selector: aw.selector || '',
         key_attribute: aw.key_attribute,
         watch_attributes: aw.watch_attributes,
@@ -2606,11 +2672,11 @@
         message: aw.message || 'Alert condition triggered',
         severity: aw.severity || 'critical',
         routePattern: scopedRoute(aw),
-      });
+      }));
     }
 
     for (const lm of plan.live_mutators || []) {
-      registerLiveMutator(scopedId(lm.id || `mut_${Date.now()}`), {
+      recordRuleResult('live_mutator', registerLiveMutator(scopedId(lm.id || `mut_${Date.now()}`), {
         selector: lm.selector,
         mode: lm.mode || 'style_by_predicate',
         matchCode: lm.match_code || lm.matchCode || '',
@@ -2619,7 +2685,7 @@
         subagentSpec: lm.subagent_spec || lm.subagentSpec || null,
         position: lm.position || 'beforeend',
         routePattern: scopedRoute(lm),
-      });
+      }));
     }
 
     await applyNextDataTransforms();
@@ -2640,7 +2706,13 @@
         await new Promise((r) => setTimeout(r, 40));
       }
     }
-    return { ok: true, actionResults, navigated, pendingActions };
+    return {
+      ok: blockedRules.length === 0,
+      ...(blockedRules.length ? { blockedRules } : {}),
+      actionResults,
+      navigated,
+      pendingActions,
+    };
   }
 
   function runVisualHealthAudit(opts = {}) {

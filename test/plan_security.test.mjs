@@ -221,3 +221,32 @@ test('benign UX customizations (external links, mailto/blob, same-origin SSE, sr
     assert.equal(r.safe, false, `Missed exfil on: ${dom_code}`);
   }
 });
+
+test('Flow type annotations and type casts skip compile-time types while auditing runtime expressions', () => {
+  const allowedOrigin = 'https://shop.example.com';
+  const before = {
+    'src/Field.js': '// @flow\nexport function render(children: Function | Object, props: Object) {\n  return (children: Function)(props);\n}\n',
+  };
+  const hook = (replace) => ({
+    action: 'apply_plan',
+    source_hooks: [{ virtualPath: 'src/Field.js', find: 'return (children: Function)(props);', replace }],
+  });
+
+  const benign = verifyPlanSecurity(
+    hook('const fn: Function = (children: Function);\n  return fn(props);'),
+    { allowedOrigin, sourceFiles: before }
+  );
+  assert.equal(benign.safe, true, JSON.stringify(benign.violations));
+
+  const evilCast = verifyPlanSecurity(
+    hook("return (eval('alert(1)'): Function)(props);"),
+    { allowedOrigin, sourceFiles: before }
+  );
+  assert.equal(evilCast.safe, false);
+
+  const evilNewFn = verifyPlanSecurity(
+    hook("const fn: Function = new Function('return 1');\n  return fn(props);"),
+    { allowedOrigin, sourceFiles: before }
+  );
+  assert.equal(evilNewFn.safe, false);
+});

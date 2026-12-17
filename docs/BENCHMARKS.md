@@ -4,7 +4,7 @@
 
 This report tracks verified, reproducible evaluation benchmarks for the purpose-built models behind [`@vitamin-browser/sliverback`](https://github.com/Vitamin-Browser/sliverback) and [`@vitamin-browser/sourcemedic`](https://github.com/Vitamin-Browser/sourcemedic):
 
-- **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (`accounts/werg/models/smeagol-594b-fw-v4` on Fireworks AI) — 594B total / 17B active multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Small`.
+- **[Smeagol-594B](https://huggingface.co/vitamin-browser/smeagol-594b)** (`accounts/werg/models/smeagol-594b-pi-opsd-v3` on Fireworks AI) — 594B total / 17B active multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Small`.
 - **[Smeagol-26B](https://huggingface.co/vitamin-browser/smeagol-26b)** (`tinker://7f3c6fd7-3cab-5764-a304-c0de811a11ef:train:0/sampler_weights/smeagol-26b-rl-v36-dual-sampler`) — 26.4B total / 3.4B unique active dual-mode (`effort=0.0` & `0.4`) multimodal MoE PEFT LoRA (`r=32`) on `thinkingmachines/Inkling-2-Mini`.
 - **[Athelas-26B](https://huggingface.co/Vitamin-Browser/athelas-26b)** — SourceMedic JS deobfuscation & Source Map v3 recovery specialist on `thinkingmachines/Inkling-2-Mini`.
 

@@ -487,14 +487,26 @@ export function validateSafeSmeagolPlan(plan, page, policyMode = 'readonly', opt
   }) || pauseResume.pause_rules.length > 0 || pauseResume.resume_rules.length > 0;
   if (!hasSafePlane && !(normPolicy === 'autonomous' && hasPageActions)) return null;
 
+  const AST_VERIFIED_CODE_KEYS = new Set([
+    'dom_code', 'condition_code', 'predicate_code', 'transform_code', 'code', 'script', 'js', 'css',
+  ]);
   for (const field of SMEAGOL_RULE_FIELDS) {
     const val = plan[field];
     if (val === undefined || val === null || val === false || val === true) continue;
     if (!Array.isArray(val) || val.length > 50) return null;
-    // Check non-code metadata for obvious unsafe URLs/patterns (while source_hooks/code/css are also deeply AST-checked below)
+    // Check non-code metadata for obvious unsafe URLs/patterns; JS/CSS fields are deeply AST-verified by verifyPlanSecurity below
+    // so harmless JS comments (e.g. `// never localStorage`) do not false-positive trigger raw string regexes.
     if (field !== 'source_hooks') {
       for (const item of val) {
-        if (containsUnsafeText(item, pageOrigin)) return null;
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const metaOnly = {};
+          for (const [k, v] of Object.entries(item)) {
+            if (!AST_VERIFIED_CODE_KEYS.has(k)) metaOnly[k] = v;
+          }
+          if (containsUnsafeText(metaOnly, pageOrigin)) return null;
+        } else if (containsUnsafeText(item, pageOrigin)) {
+          return null;
+        }
       }
     }
   }
