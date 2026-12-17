@@ -547,6 +547,23 @@ function isTsTypeOnlyNode(type) {
   return /^TS(?:Type\w*|\w*Type|\w*Keyword|InterfaceDeclaration|InterfaceBody|DeclareFunction|DeclareMethod|IndexSignature|ExpressionWithTypeArguments|ClassImplements|PropertySignature|MethodSignature|CallSignatureDeclaration|ConstructSignatureDeclaration|ModuleDeclaration)$/.test(type);
 }
 
+function stripCommentSpans(code, comments) {
+  if (!Array.isArray(comments) || !comments.length) return code;
+  const sorted = comments
+    .filter((c) => Number.isInteger(c?.start) && Number.isInteger(c?.end) && c.end > c.start)
+    .sort((a, b) => a.start - b.start);
+  if (!sorted.length) return code;
+  let out = '';
+  let pos = 0;
+  for (const c of sorted) {
+    if (c.start < pos) continue;
+    out += code.slice(pos, c.start) + ' ';
+    pos = c.end;
+  }
+  out += code.slice(pos);
+  return out;
+}
+
 function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = [] } = {}) {
   const src = String(rawCode || '');
   const baseOpts = {
@@ -586,22 +603,6 @@ function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = []
       attempts.push({ code: `const __sb_jsx__ = (<>\n${src}\n</>);`, sourceType: 'module' });
     }
   }
-function stripCommentSpans(code, comments) {
-  if (!Array.isArray(comments) || !comments.length) return code;
-  const sorted = comments
-    .filter((c) => Number.isInteger(c?.start) && Number.isInteger(c?.end) && c.end > c.start)
-    .sort((a, b) => a.start - b.start);
-  if (!sorted.length) return code;
-  let out = '';
-  let pos = 0;
-  for (const c of sorted) {
-    if (c.start < pos) continue;
-    out += code.slice(pos, c.start) + ' ';
-    pos = c.end;
-  }
-  out += code.slice(pos);
-  return out;
-}
 
   let lastErr = 'syntax_error';
   for (const att of attempts) {
