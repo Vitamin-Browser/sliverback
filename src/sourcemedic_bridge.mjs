@@ -124,6 +124,18 @@ function selectJsAssetsForHealing(snapFiles, onlySet = null) {
   return distAssets.length ? distAssets : legacyAssets;
 }
 
+function readModulePlanDoc(snapFiles) {
+  try {
+    if (typeof snapFiles?.['.sliverback/module_plan.json'] === 'string') {
+      const parsed = JSON.parse(snapFiles['.sliverback/module_plan.json']);
+      if (parsed && typeof parsed === 'object') {
+        return { bundles: { ...(parsed.bundles || {}) }, byModulePath: { ...(parsed.byModulePath || {}) } };
+      }
+    }
+  } catch {}
+  return { bundles: {}, byModulePath: {} };
+}
+
 function readHealStatusDoc(snapFiles) {
   try {
     if (typeof snapFiles?.['.sliverback/heal_status.json'] === 'string') {
@@ -208,6 +220,7 @@ export async function skeletonMountedSite(siteKey, {
 
   const pathToUrl = reverseAssetUrlMap(hist);
   const healStatus = readHealStatusDoc(snapFiles);
+  const modulePlanDoc = readModulePlanDoc(snapFiles);
   const updatedFiles = {};
   const collectedManifests = {};
   const allModules = [];
@@ -218,6 +231,7 @@ export async function skeletonMountedSite(siteKey, {
     if (!res?.ok || !Array.isArray(res.modules)) continue;
     const parentUrl = pathToUrl.get(asset.path) || null;
     const modPaths = [];
+    const lockedEntries = [];
     for (const m of res.modules) {
       if (!m?.path || typeof m.code !== 'string') continue;
       // Don't clobber a file that is already fully healed!
@@ -225,7 +239,20 @@ export async function skeletonMountedSite(siteKey, {
       if (existingStatus === 'healed') continue;
       updatedFiles[m.path] = m.code;
       modPaths.push(m.path);
-      allModules.push({ path: m.path, parentAsset: asset.path, summary: m.summary || null, status: 'skeleton', lineCount: m.lineCount || null });
+      lockedEntries.push({
+        id: m.id,
+        path: m.path,
+        summary: m.summary || null,
+        layer: m.layer || null,
+        unitIds: Array.isArray(m.unitIds) ? m.unitIds : [],
+      });
+      modulePlanDoc.byModulePath[m.path] = {
+        moduleId: m.id,
+        parentBundle: asset.path,
+        parentUrl,
+        summary: m.summary || null,
+      };
+      allModules.push({ id: m.id, path: m.path, parentAsset: asset.path, summary: m.summary || null, status: 'skeleton', lineCount: m.lineCount || null });
       collectedManifests[m.path] = {
         virtualPath: m.path,
         parent_asset_url: parentUrl,
@@ -237,6 +264,7 @@ export async function skeletonMountedSite(siteKey, {
       };
     }
     if (modPaths.length) {
+      modulePlanDoc.bundles[asset.path] = lockedEntries;
       healStatus.bundles[asset.path] = {
         ...(healStatus.bundles[asset.path] || {}),
         status: 'skeleton',
@@ -250,7 +278,9 @@ export async function skeletonMountedSite(siteKey, {
     return { ok: true, status: 200, siteKey, rev: prevRev, modules: allModules, filesWritten: [] };
   }
   healStatus.updatedAt = new Date().toISOString();
+  modulePlanDoc.updatedAt = healStatus.updatedAt;
   updatedFiles['.sliverback/heal_status.json'] = JSON.stringify(healStatus, null, 2) + '\n';
+  updatedFiles['.sliverback/module_plan.json'] = JSON.stringify(modulePlanDoc, null, 2) + '\n';
   if (loadSiteHistory(siteKey, storeDir)?.latest_upstream !== prevRev) {
     return { ok: false, status: 409, error: 'snapshot_changed_during_skeleton', siteKey };
   }
@@ -287,6 +317,8 @@ export async function healMountedSite(siteKey, {
   clusterMode = '',
   screenshotDataUrl = '',
   files = null,
+  modulePath = '',
+  priorityModuleId = '',
   requestId = '',
   signal,
   fetch: customFetch,
@@ -310,9 +342,27 @@ export async function healMountedSite(siteKey, {
   }
   const prevRev = hist.latest_upstream;
   const snapFiles = loadSnapshotFiles(siteKey, prevRev, storeDir);
-  const onlySet = Array.isArray(files) && files.length ? new Set(files.map((f) => String(f).replace(/^\/+/, ''))) : null;
+  const modulePlanDoc = readModulePlanDoc(snapFiles);
+  let effectiveFiles = Array.isArray(files) && files.length ? files : null;
+  let effectivePriorityModId = String(priorityModuleId || '').trim();
+  if (modulePath) {
+    const cleanModPath = String(modulePath).replace(/^\/+/, '');
+    const hit = modulePlanDoc.byModulePath[cleanModPath];
+    if (hit?.parentBundle) {
+      if (!effectiveFiles) effectiveFiles = [hit.parentBundle];
+      if (!effectivePriorityModId && hit.moduleId) effectivePriorityModId = hit.moduleId;
+    }
+  }
+  const onlySet = effectiveFiles ? new Set(effectiveFiles.map((f) => String(f).replace(/^\/+/, ''))) : null;
 
-  const assets = selectJsAssetsForHealing(snapFiles, onlySet);
+  const assets = selectJsAssetsForHealing(snapFiles, onlySet).map((a) => {
+    const locked = modulePlanDoc.bundles[a.path];
+    return {
+      ...a,
+      ...(Array.isArray(locked) && locked.length ? { modulePlan: locked } : {}),
+      ...(effectivePriorityModId ? { priorityModuleId: effectivePriorityModId } : {}),
+    };
+  });
   if (!assets.length) {
     return { ok: true, status: 200, siteKey, rev: prevRev, prevRev, healedFiles: [] };
   }

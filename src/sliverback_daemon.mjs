@@ -1494,6 +1494,8 @@ export function createSliverbackDaemon({
       clusterMode: String(body.clusterMode || body.cluster_mode || ''),
       screenshotDataUrl,
       files: body.files || null,
+      modulePath: String(body.modulePath || body.module_path || ''),
+      priorityModuleId: String(body.priorityModuleId || body.priority_module_id || ''),
       requestId: ctx.requestId,
     };
 
