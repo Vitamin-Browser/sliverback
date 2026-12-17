@@ -37,6 +37,8 @@ test('dist_src layout isolates raw capture under dist/ and keeps src/ clean for 
     assert.equal(healStatus.layout, 'dist_src');
     assert.equal(healStatus.bundles['dist/app.js'].status, 'pending');
     assert.ok(healStatus.bundles['dist/app.js'].contentHash.length === 64);
+    assert.match(files['AGENTS.md'], /\.sliverback\/module_plan\.json/, 'AGENTS.md documents locked module_plan.json');
+    assert.match(files['AGENTS.md'], /window\.sliverback/, 'AGENTS.md documents window.sliverback SDK');
   } finally {
     await fs.rm(storeDir, { recursive: true, force: true });
   }
@@ -209,6 +211,33 @@ test('skeletonMountedSite persists .sliverback/module_plan.json and healMountedS
     assert.equal(mapReq.body.priority_module_id, 'mod_beta', 'priority_module_id forwarded from module_plan.json');
     assert.equal(mapReq.body.module_plan.length, 2, 'locked module_plan forwarded to SourceMedic');
     assert.equal(mapReq.body.module_plan[1].path, 'src/counter/double.js');
+
+    // Simulate an upstream site deploy rotating the bundle hash (`app.a1b2c3d4.js` -> `app.99ee88ff.js`):
+    // `skeletonMountedSite` should carry forward `prior_module_plan` by canonical slot key!
+    const snap2 = await captureSiteSnapshot('https://demo.example/', {
+      storeDir,
+      useChrome: false,
+      layout: 'dist_src',
+      privilegedSnapshot: {
+        browser: 'vitamin-wolf',
+        layout: 'dist_src',
+        html: '<!doctype html><html><head><script src="/app.99ee88ff.js"></script></head><body></body></html>',
+        scripts: [{ src: 'https://demo.example/app.99ee88ff.js', code: 'function a(x){return x+2;} function b(y){return y*3;}' }],
+      },
+    });
+    assert.equal(snap2.ok, true);
+    requests.length = 0;
+    const skel2 = await skeletonMountedSite(snap2.siteKey, {
+      storeDir,
+      baseUrl: 'http://mock-sourcemedic.local',
+      useEnv: false,
+      fetch: mockFetch,
+    });
+    assert.equal(skel2.ok, true);
+    const skelReq2 = requests.find((r) => r.url.endsWith('/v1/skeleton'));
+    assert.ok(skelReq2, 'second /v1/skeleton sent');
+    assert.ok(Array.isArray(skelReq2.body.assets[0].prior_module_plan), 'prior_module_plan carried forward across upstream deploy');
+    assert.equal(skelReq2.body.assets[0].prior_module_plan[0].path, 'src/counter/increment.js');
   } finally {
     await fs.rm(storeDir, { recursive: true, force: true });
   }

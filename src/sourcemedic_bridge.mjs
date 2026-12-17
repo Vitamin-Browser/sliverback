@@ -124,16 +124,71 @@ function selectJsAssetsForHealing(snapFiles, onlySet = null) {
   return distAssets.length ? distAssets : legacyAssets;
 }
 
+function canonicalBundleSlotKey(relPath, url = '') {
+  const inlineMatch = /(?:^|\/)inline_(\d+)\.js$/i.exec(String(relPath || ''));
+  if (inlineMatch) return `inline:${inlineMatch[1]}`;
+  if (url) {
+    try {
+      const u = new URL(url);
+      const normPath = u.pathname
+        .replace(/\/[a-f0-9]{8,}(?=\/|$)/gi, '/<hash>')
+        .replace(/[._-][a-f0-9]{7,}(?=\.[a-z0-9]+$|$)/gi, '')
+        .replace(/\/rs=[^/]+/gi, '/rs=<hash>')
+        .replace(/\/k=[^/]+/gi, '/k=<hash>');
+      return `url:${u.origin}${normPath}`;
+    } catch {}
+  }
+  return `path:${String(relPath || '')
+    .replace(/\/[a-f0-9]{8,}(?=\/|$)/gi, '/<hash>')
+    .replace(/[._-][a-f0-9]{7,}(?=\.[a-z0-9]+$|$)/gi, '')}`;
+}
+
 function readModulePlanDoc(snapFiles) {
   try {
     if (typeof snapFiles?.['.sliverback/module_plan.json'] === 'string') {
       const parsed = JSON.parse(snapFiles['.sliverback/module_plan.json']);
       if (parsed && typeof parsed === 'object') {
-        return { bundles: { ...(parsed.bundles || {}) }, byModulePath: { ...(parsed.byModulePath || {}) } };
+        return {
+          bundles: { ...(parsed.bundles || {}) },
+          bundleUrls: { ...(parsed.bundleUrls || {}) },
+          byModulePath: { ...(parsed.byModulePath || {}) },
+        };
       }
     }
   } catch {}
-  return { bundles: {}, byModulePath: {} };
+  return { bundles: {}, bundleUrls: {}, byModulePath: {} };
+}
+
+/**
+ * Look up the newest prior `.sliverback/module_plan.json` entries for an asset across upstream
+ * site deploys (matching exact bundle path OR canonical hash-stripped slot key).
+ */
+function findPriorModulePlanForAsset(siteKey, prevRev, assetPath, assetUrl = '', { storeDir = null } = {}) {
+  const hist = loadSiteHistory(siteKey, storeDir);
+  if (!hist?.snapshots?.length) return null;
+  const snapshotsDir = path.join(getSiteDir(siteKey, storeDir), 'snapshots');
+  const targetSlot = canonicalBundleSlotKey(assetPath, assetUrl);
+  const snaps = [...hist.snapshots].reverse();
+  for (const snap of snaps) {
+    if (!snap?.rev || snap.rev === prevRev) continue;
+    const planPath = path.join(snapshotsDir, snap.rev, '.sliverback', 'module_plan.json');
+    if (!fs.existsSync(planPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+      const bundles = parsed?.bundles && typeof parsed.bundles === 'object' ? parsed.bundles : {};
+      const bundleUrls = parsed?.bundleUrls && typeof parsed.bundleUrls === 'object' ? parsed.bundleUrls : {};
+      if (Array.isArray(bundles[assetPath]) && bundles[assetPath].length) {
+        return bundles[assetPath];
+      }
+      for (const [priorPath, entries] of Object.entries(bundles)) {
+        if (!Array.isArray(entries) || !entries.length) continue;
+        if (canonicalBundleSlotKey(priorPath, bundleUrls[priorPath] || '') === targetSlot) {
+          return entries;
+        }
+      }
+    } catch {}
+  }
+  return null;
 }
 
 function readHealStatusDoc(snapFiles) {
@@ -207,10 +262,21 @@ export async function skeletonMountedSite(siteKey, {
     return { ok: false, status: 501, siteKey, error: 'skeleton_unsupported' };
   }
 
+  const pathToUrl = reverseAssetUrlMap(hist);
+  const skelAssets = assets.map((a) => {
+    const parentUrl = pathToUrl.get(a.path) || '';
+    const priorPlan = findPriorModulePlanForAsset(siteKey, prevRev, a.path, parentUrl, { storeDir });
+    return {
+      filename: a.path,
+      code: a.code,
+      ...(Array.isArray(priorPlan) && priorPlan.length ? { prior_module_plan: priorPlan } : {}),
+    };
+  });
+
   let response;
   try {
     response = await client.skeleton({
-      assets: assets.map((a) => ({ filename: a.path, code: a.code })),
+      assets: skelAssets,
       page,
       architect,
     }, { signal, headers: requestId ? { 'X-Request-Id': requestId } : undefined });
@@ -218,7 +284,6 @@ export async function skeletonMountedSite(siteKey, {
     return { ok: false, status: 502, siteKey, error: String(err?.code || 'skeleton_failed'), detail: String(err?.message || err) };
   }
 
-  const pathToUrl = reverseAssetUrlMap(hist);
   const healStatus = readHealStatusDoc(snapFiles);
   const modulePlanDoc = readModulePlanDoc(snapFiles);
   const updatedFiles = {};
@@ -239,12 +304,23 @@ export async function skeletonMountedSite(siteKey, {
       if (existingStatus === 'healed') continue;
       updatedFiles[m.path] = m.code;
       modPaths.push(m.path);
+      const compactClues = m.clues && typeof m.clues === 'object'
+        ? {
+            ...(Array.isArray(m.clues.endpoints) && m.clues.endpoints.length ? { endpoints: m.clues.endpoints.slice(0, 8) } : {}),
+            ...(Array.isArray(m.clues.componentNames) && m.clues.componentNames.length ? { componentNames: m.clues.componentNames.slice(0, 8) } : {}),
+            ...(Array.isArray(m.clues.domSelectors) && m.clues.domSelectors.length ? { domSelectors: m.clues.domSelectors.slice(0, 8) } : {}),
+            ...(Array.isArray(m.clues.storageKeys) && m.clues.storageKeys.length ? { storageKeys: m.clues.storageKeys.slice(0, 6) } : {}),
+          }
+        : undefined;
       lockedEntries.push({
         id: m.id,
         path: m.path,
         summary: m.summary || null,
         layer: m.layer || null,
         unitIds: Array.isArray(m.unitIds) ? m.unitIds : [],
+        ...(Array.isArray(m.exports) && m.exports.length ? { exports: m.exports.slice(0, 12) } : {}),
+        ...(Array.isArray(m.strings) && m.strings.length ? { strings: m.strings.slice(0, 12) } : {}),
+        ...(compactClues && Object.keys(compactClues).length ? { clues: compactClues } : {}),
       });
       modulePlanDoc.byModulePath[m.path] = {
         moduleId: m.id,
@@ -265,6 +341,7 @@ export async function skeletonMountedSite(siteKey, {
     }
     if (modPaths.length) {
       modulePlanDoc.bundles[asset.path] = lockedEntries;
+      if (parentUrl) modulePlanDoc.bundleUrls[asset.path] = parentUrl;
       healStatus.bundles[asset.path] = {
         ...(healStatus.bundles[asset.path] || {}),
         status: 'skeleton',

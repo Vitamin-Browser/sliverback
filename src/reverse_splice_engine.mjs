@@ -208,9 +208,11 @@ export function buildSymbolTableAndAgentsMd({
     `- **Capture Method**: \`${originMeta.captureMethod || 'http'}\``,
     ...(hasDistLayout ? [
       '- **Directory Layout**:',
-      '  - `src/` — **Healed, modular, editable source code** (JS modules + CSS stylesheets). Edit these files directly and destructively to change behavior, replace components, or add features; `git push origin main` reverse-splices your changes back into the live site bundles.',
-      '  - `dist/` — Raw shipped capture from the network (read-only reference — do not edit `dist/index.html` or minified `dist/` bundles when `src/` modules exist).',
-      '  - `.sliverback/heal_status.json` — Live healing status per bundle (`skeleton` -> `healed` / `skipped_churn`).',
+      '  - `src/` — **Healed, modular, editable source code** (JS modules under `src/<domain>/<name>.js` + CSS under `src/styles/`). Edit these files directly and destructively to change behavior, replace components, or add features; `git push origin main` reverse-splices your changes back into the live site bundles.',
+      '  - `dist/` — Raw shipped capture from the network (**read-only reference** — never edit `dist/index.html` or minified `dist/` bundles when `src/` modules exist).',
+      '  - `.sliverback/module_plan.json` — Locked Phase-1 module paths (carried forward across upstream deploys so filenames stay stable).',
+      '  - `.sliverback/heal_status.json` — Live healing status per bundle (`skeleton` -> `healed` / `skipped_churn`) plus `hydrationSchemas` for pure-data globals.',
+      '- **Built-in Runtime SDK (`window.sliverback`)**: available directly inside edited `src/` JS modules (`sliverback.fetch`, `sliverback.ai.classify`, `sliverback.ai.generate`, `sliverback.ai.summarize`, `sliverback.onRouteChange`, `sliverback.mountPortal`).',
     ] : []),
     `- **Live Metadata**: \`.sliverback/symbol_table.json\`, \`.sliverback/asset_map.json\`, \`.sliverback/origin.json\``,
     ...(landmarks.length ? [`- **UI Landmarks**: ${landmarks.map((x) => `\`${typeof x === 'string' ? x : JSON.stringify(x)}\``).join(', ')}`] : []),
@@ -228,7 +230,9 @@ export function buildSymbolTableAndAgentsMd({
     '- New local variables/helpers you introduce are preserved safely without colliding with existing minified names.',
     '',
     '## How to Test & Deploy Your Edits Live',
-    '1. Edit any file in `src/`, `styles/`, or `index.html` cleanly using the readable names.',
+    ...(hasDistLayout
+      ? ['1. Edit any file directly under `src/` (JS modules or `src/styles/*.css`) using the readable names. Never edit `dist/index.html` or raw `dist/` bundles.']
+      : ['1. Edit any file in `src/`, `styles/`, or `index.html` cleanly using the readable names.']),
     '2. Verify locally before or after pushing (commands auto-detect this workspace):',
     '   ```bash',
     '   sliverback verify                      # headless check: console/page errors + DOM',
