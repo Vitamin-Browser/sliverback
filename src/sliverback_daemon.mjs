@@ -57,7 +57,8 @@ import {
   readJsonBody,
 } from './daemon_plugins.mjs';
 import { extractOriginsFromAssetMap, getHtmlAssets } from './html_assets.mjs';
-import { healMountedSite, resolveSourceMedicConfig } from './sourcemedic_bridge.mjs';
+import { healMountedSite, resolveSourceMedicConfig, skeletonMountedSite } from './sourcemedic_bridge.mjs';
+import { reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
 import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
 import { runHeadlessAgentSession, validateSessionUrl } from './browser_driver.mjs';
 import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
@@ -1333,6 +1334,7 @@ export function createSliverbackDaemon({
         manifestsByPath: body.manifestsByPath || {},
         includeHosts,
         includeSubdomains: firstDefined(body.includeSubdomains, body.include_subdomains) !== false,
+        layout: body.layout || mergedPrivSnap?.layout || 'auto',
       });
     } catch (error) {
       const detail = String(error?.message || error);
@@ -1492,6 +1494,8 @@ export function createSliverbackDaemon({
       clusterMode: String(body.clusterMode || body.cluster_mode || ''),
       screenshotDataUrl,
       files: body.files || null,
+      modulePath: String(body.modulePath || body.module_path || ''),
+      priorityModuleId: String(body.priorityModuleId || body.priority_module_id || ''),
       requestId: ctx.requestId,
     };
 
@@ -1559,6 +1563,30 @@ export function createSliverbackDaemon({
 
     const result = await healMountedSite(siteKey, healArgs);
     if (result.ok) broadcast('site_healed', { siteKey, rev: result.rev, healedFiles: result.healedFiles }, { owner: ctx.owner });
+    return ctx.json(result.status || (result.ok ? 200 : 500), result);
+  }
+
+  async function hSkeletonSite(ctx) {
+    const body = await ctx.readJsonBody();
+    const ownerDir = ctx.ownerDir;
+    const url = String(body.url || '').trim();
+    const siteKey = requireSiteKey(siteKeyFromBody(body, ownerDir));
+    const hist = loadSiteHistory(siteKey, ownerDir);
+    if (!hist || !hist.latest_upstream) throw makeHttpError(404, 'site_not_found');
+    const policy = await checkPageDataPolicy(ctx, { siteKey, url: url || hist.url || '', purpose: 'heal' });
+    if (!policy.allowed) {
+      return ctx.json(403, { ok: false, error: 'page_data_not_allowed', reason: policy.reason, siteKey });
+    }
+    const result = await skeletonMountedSite(siteKey, {
+      storeDir: ownerDir,
+      ...sourcemedicOptions(),
+      files: body.files || null,
+      architect: body.architect !== false,
+      requestId: ctx.requestId,
+    });
+    if (result.ok) {
+      broadcast('site_skeleton_ready', { siteKey, rev: result.rev, modules: result.modules || [] }, { owner: ctx.owner });
+    }
     return ctx.json(result.status || (result.ok ? 200 : 500), result);
   }
 
@@ -1910,7 +1938,22 @@ export function createSliverbackDaemon({
     const prior = body.merge === true ? ephemeralPreviews.get(key) : null;
     const overrides = Object.assign(Object.create(null), prior?.overrides || {});
     const extraFiles = Object.assign(Object.create(null), prior?.extraFiles || {});
+    let symTab = null;
+    try {
+      if (typeof baseFiles['.sliverback/symbol_table.json'] === 'string') {
+        symTab = JSON.parse(baseFiles['.sliverback/symbol_table.json']);
+      }
+    } catch {}
+    const symFiles = symTab?.files || {};
+    const globalRev = symTab?.global_reverse || {};
+    const readRawAsset = (url) => {
+      const rawName = hist.raw_asset_paths?.[url];
+      if (!rawName) return null;
+      const rawPath = path.join(getSiteDir(siteKey, ownerDir), 'raw_assets', rawName);
+      try { return fs.existsSync(rawPath) ? fs.readFileSync(rawPath, 'utf8') : null; } catch { return null; }
+    };
     let unchanged = 0;
+    const splitByParent = new Map();
     for (const [rel, content] of cleaned) {
       const assetUrl = pathToUrl[rel] || (rel === 'index.html' ? hist.url : '');
       if (content === liveContent(rel)) {
@@ -1919,11 +1962,37 @@ export function createSliverbackDaemon({
         delete extraFiles[rel];
         continue;
       }
+      const fMeta = symFiles[rel];
+      const parentUrl = !assetUrl ? (fMeta?.parent_asset_url || (fMeta?.parent_virtual_path ? pathToUrl[fMeta.parent_virtual_path] : '')) : '';
       if (assetUrl) {
         overrides[assetUrl] = { body: content, contentType: guessContentType(rel, assetUrl), virtualPath: rel };
+      } else if (parentUrl && /\.(?:m|c)?js$/i.test(rel)) {
+        const list = splitByParent.get(parentUrl) || [];
+        list.push({ rel, content, base: baseFiles[rel] || '', fMeta });
+        splitByParent.set(parentUrl, list);
       } else if (!(rel in baseFiles) && !rel.startsWith('.sliverback/') && PREVIEW_NEW_FILE_RE.test(rel)) {
         // New in the working tree: served when a request path maps onto it (see previewPathCandidates).
         extraFiles[rel] = { body: content, contentType: guessContentType(rel) };
+      }
+    }
+    for (const [parentUrl, mods] of splitByParent.entries()) {
+      const parentVp = hist.asset_map?.[parentUrl] || mods[0]?.fMeta?.parent_virtual_path || mods[0].rel;
+      let curBundle = overrides[parentUrl]?.body ?? readRawAsset(parentUrl) ?? baseFiles[parentVp];
+      if (typeof curBundle !== 'string') continue;
+      const parentEntry = symFiles[parentVp] || {};
+      let okSplice = true;
+      for (const m of mods) {
+        try {
+          const revEdited = reverseMapEditedJs(m.content, { ...parentEntry, ...m.fMeta }, globalRev, { baseCode: m.base || null, file: m.rel });
+          const revBase = m.base ? reverseMapEditedJs(m.base, { ...parentEntry, ...m.fMeta }, globalRev, { file: m.rel }).code : null;
+          const sp = spliceIntoProductionBundle(curBundle, revEdited.code, { baseReverseMappedCode: revBase });
+          if (sp?.ok && typeof sp.code === 'string') curBundle = sp.code;
+        } catch {
+          okSplice = false;
+        }
+      }
+      if (okSplice) {
+        overrides[parentUrl] = { body: curBundle, contentType: guessContentType(parentVp, parentUrl), virtualPath: parentVp };
       }
     }
     const fileCount = Object.keys(overrides).length + Object.keys(extraFiles).length;
@@ -2099,6 +2168,7 @@ export function createSliverbackDaemon({
     { method: 'GET', path: '/v1/snapshot', handler: hSnapshot },
     { method: 'GET', path: '/v1/site-source', handler: hSiteSource },
     { method: 'POST', path: '/v1/heal-site', handler: hHealSite },
+    { method: 'POST', path: '/v1/skeleton', handler: hSkeletonSite },
     { method: '*', prefix: '/v1/heal-jobs/', maxBodyBytes: 4 * KB, handler: hHealJobs },
     { method: 'POST', path: '/v1/toggle', maxBodyBytes: 16 * KB, handler: hToggle },
     { method: 'POST', path: '/v1/notify-push', maxBodyBytes: 1024 * KB, handler: hNotifyPush },

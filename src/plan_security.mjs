@@ -235,6 +235,18 @@ function collectPlanStrings(plan) {
       codeFields.push({ field: `${pfx}dom_code`, value: p.dom_code });
     }
 
+    if (p.route_condition || p.routeCondition) {
+      codeFields.push({ field: `${pfx}route_condition`, value: String(p.route_condition || p.routeCondition) });
+    }
+    for (const k of ['dom_css_rules', 'network_transforms', 'live_mutators', 'viewport_analyzers', 'action_guards', 'alert_watchers']) {
+      for (let i = 0; i < (p[k] || []).length; i++) {
+        const item = p[k][i];
+        if (item && (item.route_condition || item.routeCondition)) {
+          codeFields.push({ field: `${pfx}${k}[${i}].route_condition`, value: String(item.route_condition || item.routeCondition) });
+        }
+      }
+    }
+
     for (let i = 0; i < (p.dom_css_rules || []).length; i++) {
       const cr = p.dom_css_rules[i];
       if (!cr || typeof cr !== 'object') continue;
@@ -285,6 +297,9 @@ function collectPlanStrings(plan) {
     for (let i = 0; i < (p.viewport_analyzers || []).length; i++) {
       const vw = p.viewport_analyzers[i];
       if (!vw || typeof vw !== 'object') continue;
+      if (vw.match_code || vw.matchCode) {
+        codeFields.push({ field: `${pfx}viewport_analyzers[${i}].match_code`, value: String(vw.match_code || vw.matchCode) });
+      }
       if (vw.extract_code || vw.extractCode) {
         codeFields.push({ field: `${pfx}viewport_analyzers[${i}].extract_code`, value: String(vw.extract_code || vw.extractCode) });
       }
