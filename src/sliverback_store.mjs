@@ -312,9 +312,10 @@ function clampAssetSegment(seg, isLast, suffix) {
 }
 
 function assetVirtualPath(url, base, prefix, claimedPaths) {
-  const rawName = url.pathname.replace(/^\/+/, '').replace(/\.\./g, '_') || (prefix === 'styles' ? 'site.css' : 'script.js');
+  const isStyle = prefix === 'styles' || prefix.endsWith('/styles');
+  const rawName = url.pathname.replace(/^\/+/, '').replace(/\.\./g, '_') || (isStyle ? 'site.css' : 'script.js');
   const rawExt = path.posix.extname(rawName);
-  const normalized = prefix === 'styles'
+  const normalized = isStyle
     ? (rawExt.toLowerCase() === '.css' ? rawName : `${rawName}.css`)
     : (/\.(?:m?js|jsx)$/i.test(rawExt) ? rawName.replace(/\.min\.js$/i, '.js') : `${rawName}.js`);
   const suffix = path.posix.extname(normalized);
@@ -322,7 +323,7 @@ function assetVirtualPath(url, base, prefix, claimedPaths) {
   let clamped = parts.map((seg, i) => clampAssetSegment(seg, i === parts.length - 1, suffix)).join('/');
   const identity = crypto.createHash('sha256').update(url.href).digest('hex').slice(0, 12);
   if (clamped.length > 160) {
-    const leaf = parts[parts.length - 1] || (prefix === 'styles' ? 'site.css' : 'script.js');
+    const leaf = parts[parts.length - 1] || (isStyle ? 'site.css' : 'script.js');
     clamped = `long/${clampAssetSegment(leaf, true, suffix)}`;
   }
   const initial = `${prefix}/${clamped}`;
@@ -456,8 +457,10 @@ export async function captureSiteSnapshot(
     privilegedSnapshot = null,
     includeHosts = undefined,
     includeSubdomains = true,
+    layout = 'auto',
   } = {}
 ) {
+  const distSrcLayout = layout === 'dist_src' || privilegedSnapshot?.layout === 'dist_src';
   const parsed = parseSliverbackUrl(rawUrl, { storeDir });
   const existingHistBefore = loadSiteHistory(parsed.siteKey, storeDir);
   const effectiveIncludeHosts = includeHosts !== undefined
@@ -483,19 +486,21 @@ export async function captureSiteSnapshot(
   if (privilegedSnapshot && typeof privilegedSnapshot === 'object' && (privilegedSnapshot.html || (privilegedSnapshot.scripts || []).length > 0)) {
     captureMethod = privilegedSnapshot.browser === 'vitamin-chromagnon' ? 'vitamin_chromagnon_capture' : 'vitamin_wolf_privileged';
     const base = new URL(parsed.targetUrl);
+    const htmlVp = distSrcLayout ? 'dist/index.html' : 'index.html';
     if (privilegedSnapshot.html) {
-      files['index.html'] = String(privilegedSnapshot.html);
-      assetMap[parsed.targetUrl] = 'index.html';
-      rawByUrl[parsed.targetUrl] = files['index.html'];
+      files[htmlVp] = String(privilegedSnapshot.html);
+      assetMap[parsed.targetUrl] = htmlVp;
+      rawByUrl[parsed.targetUrl] = files[htmlVp];
     }
     const claimedPrivStyles = new Set();
+    const styleRoot = distSrcLayout ? 'src/styles' : 'styles';
     for (const st of privilegedSnapshot.styles || []) {
       const rawHref = st?.url || st?.href || '';
       if (!rawHref || typeof st?.code !== 'string') continue;
       try {
         const absUrl = new URL(rawHref, base).toString();
         if (assetMap[absUrl]) continue;
-        const vp = assetVirtualPath(new URL(absUrl), base, 'styles', claimedPrivStyles);
+        const vp = assetVirtualPath(new URL(absUrl), base, styleRoot, claimedPrivStyles);
         files[vp] = st.code;
         assetMap[absUrl] = vp;
         rawByUrl[absUrl] = st.code;
@@ -530,9 +535,11 @@ export async function captureSiteSnapshot(
     };
     let inlineIdx = 0;
     const inlineSlots = {};
+    const healStatusBundles = {};
+    const scriptRoot = distSrcLayout ? 'dist' : 'src';
     // The actor concatenates top-frame scripts before child-frame scripts and caps
     // individual inline previews. Match against the complete captured top document.
-    const topScripts = files['index.html'] ? getHtmlAssets(files['index.html']).scripts : [];
+    const topScripts = files[htmlVp] ? getHtmlAssets(files[htmlVp]).scripts : [];
     for (let i = 0; i < (privilegedSnapshot.scripts || []).length; i++) {
       const sc = privilegedSnapshot.scripts[i];
       let rawCode = '';
@@ -540,7 +547,7 @@ export async function captureSiteSnapshot(
       let vp = '';
       if (sc && sc.inline && sc.code) {
         rawCode = String(sc.code);
-        vp = `src/inline_${inlineIdx++}.js`;
+        vp = `${scriptRoot}/inline_${inlineIdx++}.js`;
         const expectedLength = Number.isInteger(sc.length) ? sc.length : rawCode.length;
         const slot = topScripts.findIndex((script, ordinal) =>
           script.inlineOrdinal === inlineIdx - 1 && script.src === undefined &&
@@ -553,7 +560,7 @@ export async function captureSiteSnapshot(
         try {
           srcUrl = new URL(sc.src, base).toString();
           if (assetMap[srcUrl]) continue;
-          vp = assetVirtualPath(new URL(srcUrl), base, 'src', claimedScriptPaths);
+          vp = assetVirtualPath(new URL(srcUrl), base, scriptRoot, claimedScriptPaths);
           if (sc.code) {
             rawCode = String(sc.code);
           } else {
@@ -563,6 +570,32 @@ export async function captureSiteSnapshot(
         } catch {}
       }
       if (!rawCode || !vp) continue;
+      if (distSrcLayout) {
+        // In `dist_src` layout, `dist/` holds the untouched raw shipped bundle (never conflated with
+        // healed readable source in `src/`). SourceMedic populates `src/` exclusively with healed modules.
+        files[vp] = rawCode;
+        rawByPath[vp] = rawCode;
+        collectedManifests[vp] = {
+          bindings: {},
+          prop_renames: {},
+          classes: {},
+          provenance: 'raw-dist-capture',
+          formal_score: 1.0,
+        };
+        healStatusBundles[vp] = {
+          status: 'pending',
+          url: srcUrl || null,
+          inline: Boolean(sc?.inline),
+          sizeBytes: Buffer.byteLength(rawCode, 'utf8'),
+          contentHash: crypto.createHash('sha256').update(rawCode).digest('hex'),
+          modules: [],
+        };
+        if (srcUrl) {
+          assetMap[srcUrl] = vp;
+          rawByUrl[srcUrl] = rawCode;
+        }
+        continue;
+      }
       const extMf = manifestsByPath?.[vp];
       let outCode = rawCode;
       let outSm = null;
@@ -606,6 +639,13 @@ export async function captureSiteSnapshot(
     }
     if (Object.keys(inlineSlots).length) {
       files['.sliverback/inline_scripts.json'] = JSON.stringify(inlineSlots, null, 2) + '\n';
+    }
+    if (distSrcLayout && Object.keys(healStatusBundles).length) {
+      files['.sliverback/heal_status.json'] = JSON.stringify({
+        layout: 'dist_src',
+        updatedAt: new Date().toISOString(),
+        bundles: healStatusBundles,
+      }, null, 2) + '\n';
     }
   }
 
@@ -1063,6 +1103,11 @@ export function createImmutableSnapshotRevision(
       provenance: entry?.provenance || 'deterministic-prename',
       formal_score: entry?.formal_score ?? 1.0,
       summary: entry?.summary || '',
+      ...(entry?.parent_asset_url ? { parent_asset_url: entry.parent_asset_url } : {}),
+      ...(entry?.parent_virtual_path ? { parent_virtual_path: entry.parent_virtual_path } : {}),
+      ...(Array.isArray(entry?.slots) ? { slots: entry.slots } : {}),
+      ...(entry?.module_slot ? { module_slot: entry.module_slot } : {}),
+      ...(entry?.heal_status ? { heal_status: entry.heal_status } : {}),
     };
   }
   for (const [vp, mf] of Object.entries(manifestsByPath || {})) {
@@ -1074,6 +1119,11 @@ export function createImmutableSnapshotRevision(
       provenance: mf?.provenance || 'sourcemedic-athelas-26b',
       formal_score: mf?.formal_score ?? 1.0,
       summary: mf?.summary || prevM.summary || '',
+      ...(mf?.parent_asset_url || prevM.parent_asset_url ? { parent_asset_url: mf?.parent_asset_url || prevM.parent_asset_url } : {}),
+      ...(mf?.parent_virtual_path || prevM.parent_virtual_path ? { parent_virtual_path: mf?.parent_virtual_path || prevM.parent_virtual_path } : {}),
+      ...(Array.isArray(mf?.slots) ? { slots: mf.slots } : (Array.isArray(prevM.slots) ? { slots: prevM.slots } : {})),
+      ...(mf?.module_slot || prevM.module_slot ? { module_slot: mf?.module_slot || prevM.module_slot } : {}),
+      ...(mf?.heal_status || prevM.heal_status ? { heal_status: mf?.heal_status || prevM.heal_status } : {}),
     };
   }
 

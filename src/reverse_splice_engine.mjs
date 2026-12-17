@@ -153,8 +153,14 @@ export function buildSymbolTableAndAgentsMd({
       // The forward projection never rewrites class names inside JS strings, so there is nothing
       // to invert there; a projection that does must set this.
       classes_applied: Boolean(mf.classes_applied),
-      assetUrl: pathToUrl[vp] || null,
-      rawAssetFile: pathToUrl[vp] ? (rawAssetPathsByUrl[pathToUrl[vp]] || null) : null,
+      assetUrl: pathToUrl[vp] || mf.parent_asset_url || null,
+      rawAssetFile: pathToUrl[vp]
+        ? (rawAssetPathsByUrl[pathToUrl[vp]] || null)
+        : (mf.parent_asset_url ? (rawAssetPathsByUrl[mf.parent_asset_url] || null) : null),
+      ...(mf.parent_asset_url ? { parent_asset_url: mf.parent_asset_url } : {}),
+      ...(mf.parent_virtual_path ? { parent_virtual_path: mf.parent_virtual_path } : {}),
+      ...(Array.isArray(mf.slots) ? { slots: mf.slots } : {}),
+      ...(mf.heal_status ? { heal_status: mf.heal_status } : {}),
       provenance: mf.provenance || 'deterministic-prename',
       formal_score: mf.formal_score ?? 1.0,
       summary: mf.summary || '',
@@ -179,35 +185,40 @@ export function buildSymbolTableAndAgentsMd({
   };
 
   // Build concise, high-signal `AGENTS.md` automatically read by coding agents
+  const hasDistLayout = Object.keys(files).some((p) => p.startsWith('dist/'));
   const fileRows = Object.keys(files)
-    .filter((p) => !p.startsWith('.sliverback/') && p !== 'AGENTS.md')
+    .filter((p) => !p.startsWith('.sliverback/') && p !== 'AGENTS.md' && !(hasDistLayout && p.startsWith('dist/')))
     .sort()
     .map((p) => {
       const info = perFile[p];
-      const prov = info ? `${info.provenance} (formal=${info.formal_score})` : 'captured';
-      const url = pathToUrl[p] || '—';
-      const mappedCnt = info
-        ? Object.keys(info.forward.bindings).length + Object.keys(info.forward.prop_renames).length + Object.keys(info.forward.classes).length
-        : 0;
-      return `| \`${p}\` | ${prov} | ${mappedCnt} mapped | \`${url}\` |`;
+      const statusTag = info?.heal_status ? ` [${info.heal_status}]` : '';
+      const prov = info ? `${info.provenance}${statusTag}` : 'captured';
+      const summary = info?.summary ? info.summary.replace(/\|/g, '\\|').slice(0, 100) : (pathToUrl[p] || info?.parent_asset_url || '—');
+      return `| \`${p}\` | ${prov} | ${summary} |`;
     });
 
   const landmarks = (uiSummary?.headings || uiSummary?.ax_controls || []).slice(0, 8);
   const agentsMd = [
     `# AGENTS.md — Sliverback Live Workspace (\`${originMeta.siteKey}\`)`,
     '',
-    `This Git repository is a **live bidirectional source-map projection** of \`${originMeta.url}\`, managed by **Sliverback** and healed by **SourceMedic / Athelas 26B**.`,
+    `This Git repository is a **live bidirectional source-map projection** of \`${originMeta.url}\`, managed by **Sliverback** and healed by **SourceMedic / Athelas**.`,
     '',
     '## Visual & Structural Context',
     `- **Origin**: \`${originMeta.url}\``,
     `- **Capture Method**: \`${originMeta.captureMethod || 'http'}\``,
+    ...(hasDistLayout ? [
+      '- **Directory Layout**:',
+      '  - `src/` — **Healed, modular, editable source code** (JS modules + CSS stylesheets). Edit these files directly and destructively to change behavior, replace components, or add features; `git push origin main` reverse-splices your changes back into the live site bundles.',
+      '  - `dist/` — Raw shipped capture from the network (read-only reference — do not edit `dist/index.html` or minified `dist/` bundles when `src/` modules exist).',
+      '  - `.sliverback/heal_status.json` — Live healing status per bundle (`skeleton` -> `healed` / `skipped_churn`).',
+    ] : []),
     `- **Live Metadata**: \`.sliverback/symbol_table.json\`, \`.sliverback/asset_map.json\`, \`.sliverback/origin.json\``,
     ...(landmarks.length ? [`- **UI Landmarks**: ${landmarks.map((x) => `\`${typeof x === 'string' ? x : JSON.stringify(x)}\``).join(', ')}`] : []),
     '',
-    '## Workspace Architecture Map',
-    '| File | Provenance | Imputed Symbols | Live Asset URL |',
-    '|---|---|---|---|',
-    ...(fileRows.length ? fileRows : ['| *(no editable files yet)* | — | 0 | — |']),
+    '## Editable Workspace Modules (`src/`)',
+    '| File | Status / Provenance | Summary / Target |',
+    '|---|---|---|',
+    ...(fileRows.length ? fileRows : ['| *(healing in progress — check `.sliverback/heal_status.json`)* | — | — |']),
     '',
     '## Soundness Guardrails',
     ...(symbolTable.wire_tainted_props.length
@@ -1186,9 +1197,36 @@ export async function integrateAgentPush({
   const addedNewJsFiles = changedPaths.filter((p) => JS_FILE_RE.test(p) && !(p in baseFiles) && !p.startsWith('src/wasm/'));
   const assetPaths = new Set(Object.values(assetMap || {}));
 
-  // Changed assets that newly import workspace modules must be bundled with them.
+  const globalRev = symbolTable?.global_reverse || {};
+  const fileEntries = symbolTable?.files || {};
+  const pathToAssetUrl = {};
+  for (const [assetUrl, vp] of Object.entries(assetMap || {})) pathToAssetUrl[vp] = assetUrl;
+
+  // Split healed `src/` modules map back to their parent shipped bundle URL via `parent_asset_url`
+  // or `parent_virtual_path`. Track them so edits destructively splice straight into the live parent
+  // bundle rather than being treated as orphan appended scripts.
+  const splitModuleParentUrl = (p) => {
+    const entry = fileEntries[p];
+    if (!entry) return '';
+    if (entry.parent_asset_url) return entry.parent_asset_url;
+    if (entry.parent_virtual_path && pathToAssetUrl[entry.parent_virtual_path]) return pathToAssetUrl[entry.parent_virtual_path];
+    return '';
+  };
+  const editedSplitModulesByParent = new Map(); // parentAssetUrl -> [modPath, ...]
+  const splitModulePaths = new Set();
+  for (const p of changedPaths) {
+    if (!BROWSER_JS_RE.test(p) || assetPaths.has(p)) continue;
+    const parentUrl = splitModuleParentUrl(p);
+    if (!parentUrl) continue;
+    splitModulePaths.add(p);
+    const list = editedSplitModulesByParent.get(parentUrl) || [];
+    list.push(p);
+    editedSplitModulesByParent.set(parentUrl, list);
+  }
+
+  // Changed assets (or split modules) that newly import workspace modules must be bundled with them.
   const bundleTargets = new Map(); // vPath -> specifiers the base already imported (stay external)
-  for (const vPath of assetPaths) {
+  for (const vPath of [...assetPaths, ...splitModulePaths]) {
     if (!BROWSER_JS_RE.test(vPath) || typeof editedFiles[vPath] !== 'string' || editedFiles[vPath] === baseFiles[vPath]) continue;
     const before = typeof baseFiles[vPath] === 'string' ? moduleSpecifiers(baseFiles[vPath], vPath) : new Set();
     const after = moduleSpecifiers(editedFiles[vPath], vPath);
@@ -1205,11 +1243,9 @@ export async function integrateAgentPush({
       if (hit) importedByWorkspace.add(hit);
     }
   }
-  const orphanNewModules = addedNewJsFiles.filter((p) => !importedByWorkspace.has(p) && !assetPaths.has(p)).sort();
+  const orphanNewModules = addedNewJsFiles.filter((p) => !importedByWorkspace.has(p) && !assetPaths.has(p) && !splitModulePaths.has(p)).sort();
 
   const needsModeB = addedNewJsFiles.length > 0 || editedWasmFiles.length > 0 || bundleTargets.size > 0;
-  const globalRev = symbolTable?.global_reverse || {};
-  const fileEntries = symbolTable?.files || {};
   let indexHtml;
   try {
     indexHtml = mergeInlineScripts(baseFiles, editedFiles, fileEntries, globalRev);
@@ -1296,6 +1332,107 @@ export async function integrateAgentPush({
       changed: spliced.strategy !== 'unchanged',
       integrationMode: 'mode_a_surgical_splice',
     };
+  }
+
+  // === SPLIT HEALED `src/` MODULE SPLICING INTO PARENT SHIPPED BUNDLE ===
+  for (const [parentUrl, modPaths] of editedSplitModulesByParent.entries()) {
+    const parentVPath = assetMap[parentUrl] || fileEntries[modPaths[0]]?.parent_virtual_path || modPaths[0];
+    const parentEntry = fileEntries[parentVPath] || {};
+    let currentBundle = urlOverrides[parentUrl]?.changed
+      ? urlOverrides[parentUrl].body
+      : (typeof rawAssetsByUrl[parentUrl] === 'string' ? rawAssetsByUrl[parentUrl] : editedFiles[parentVPath]);
+    if (typeof currentBundle !== 'string') continue;
+    let totalSplicedUnits = 0;
+    let totalReverseMapped = 0;
+    for (const modPath of modPaths) {
+      let modEdited = editedFiles[modPath];
+      const modBase = typeof baseFiles[modPath] === 'string' ? baseFiles[modPath] : '';
+      const modEntry = fileEntries[modPath] || {};
+      const mergedEntry = {
+        ...parentEntry,
+        ...modEntry,
+        forward: {
+          bindings: { ...(parentEntry.forward?.bindings || {}), ...(modEntry.forward?.bindings || {}) },
+          prop_renames: { ...(parentEntry.forward?.prop_renames || {}), ...(modEntry.forward?.prop_renames || {}) },
+          classes: { ...(parentEntry.forward?.classes || {}), ...(modEntry.forward?.classes || {}) },
+        },
+        reverse: {
+          bindings: { ...(parentEntry.reverse?.bindings || {}), ...(modEntry.reverse?.bindings || {}) },
+          prop_renames: { ...(parentEntry.reverse?.prop_renames || {}), ...(modEntry.reverse?.prop_renames || {}) },
+          classes: { ...(parentEntry.reverse?.classes || {}), ...(modEntry.reverse?.classes || {}) },
+        },
+      };
+      if (bundleTargets.has(modPath)) {
+        const bundled = await bundleEntrySource({
+          contents: modEdited,
+          resolveDir: path.join(wsDir, path.posix.dirname(modPath)),
+          sourcefile: path.posix.basename(modPath),
+          keepExternal: [...bundleTargets.get(modPath)],
+        });
+        if (!bundled.ok) {
+          return rejection('mode_b_rebundle_failed', modPath, new SourcePositionError(bundled.error, { kind: 'esbuild_error' }));
+        }
+        modEdited = bundled.code;
+        rebundleBytes += Buffer.byteLength(bundled.code, 'utf8');
+      }
+      let result;
+      try {
+        result = spliceChangedJsAsset({ vPath: modPath, base: modBase, edited: modEdited, raw: currentBundle, fEntry: mergedEntry, globalRev });
+      } catch (err) {
+        return rejection('mode_a_reverse_map_failed', modPath, err);
+      }
+      currentBundle = result.spliced.code;
+      totalSplicedUnits += result.spliced.splicedUnits || 0;
+      totalReverseMapped += result.revRes.reverseMappedCount || 0;
+    }
+    spliceReports.push({
+      assetUrl: parentUrl,
+      virtualPath: parentVPath,
+      modules: modPaths,
+      strategy: 'split_module_splice',
+      reverseMappedCount: totalReverseMapped,
+      splicedUnits: totalSplicedUnits,
+    });
+    urlOverrides[parentUrl] = {
+      virtualPath: parentVPath,
+      body: currentBundle,
+      contentType: contentTypeFor(parentVPath),
+      changed: true,
+      integrationMode: 'mode_a_split_module_splice',
+    };
+  }
+
+  // New standalone CSS files added under `src/` (e.g. `src/styles/custom.css` not already in assetMap):
+  // append to an existing captured stylesheet override (or inject via a tiny style script into the last JS/HTML asset).
+  const addedNewCssFiles = changedPaths.filter((p) => /\.css$/i.test(p) && !(p in baseFiles) && !assetPaths.has(p)).sort();
+  if (addedNewCssFiles.length) {
+    const combinedCss = addedNewCssFiles.map((p) => `/* ${p} */\n${editedFiles[p]}`).join('\n\n');
+    const firstCssAsset = Object.entries(assetMap || {}).find(([, vp]) => /\.css$/i.test(vp));
+    if (firstCssAsset) {
+      const [cssUrl, cssVp] = firstCssAsset;
+      const curBody = urlOverrides[cssUrl]?.body ?? rawAssetsByUrl[cssUrl] ?? editedFiles[cssVp] ?? '';
+      urlOverrides[cssUrl] = {
+        virtualPath: cssVp,
+        body: `${curBody}\n\n${combinedCss}`,
+        contentType: 'text/css; charset=utf-8',
+        changed: true,
+        integrationMode: 'mode_b_css_append',
+      };
+    } else {
+      const styleJs = `(()=>{const id="sliverback-src-css";let s=document.getElementById(id);if(!s){s=document.createElement("style");s.id=id;(document.head||document.documentElement).appendChild(s);}s.textContent=${JSON.stringify(combinedCss)};})();`;
+      const host = jsAssetsInLoadOrder(assetMap, indexHtml).at(-1);
+      if (host) {
+        const [hostUrl, hostPath] = host;
+        const curBody = urlOverrides[hostUrl]?.changed ? urlOverrides[hostUrl].body : (rawAssetsByUrl[hostUrl] ?? editedFiles[hostPath] ?? '');
+        urlOverrides[hostUrl] = {
+          virtualPath: hostPath,
+          body: `${curBody}\n;\n${styleJs}`,
+          contentType: contentTypeFor(hostPath),
+          changed: true,
+          integrationMode: 'mode_b_css_append',
+        };
+      }
+    }
   }
 
   // New modules nothing imports run after the page's own scripts: bundle them once and append

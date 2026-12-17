@@ -110,6 +110,169 @@ export function createSnapshotPriorLookup(siteKey, prevRev, { storeDir = null } 
   };
 }
 
+function selectJsAssetsForHealing(snapFiles, onlySet = null) {
+  const distAssets = [];
+  const legacyAssets = [];
+  for (const [rel, content] of Object.entries(snapFiles || {})) {
+    if (rel.startsWith('.sliverback/')) continue;
+    if (!/\.(?:m?js|cjs|jsx|ts|tsx)$/i.test(rel)) continue;
+    if (onlySet && !onlySet.has(rel)) continue;
+    if (typeof content !== 'string' || !content.trim()) continue;
+    if (rel.startsWith('dist/')) distAssets.push({ path: rel, code: content });
+    else legacyAssets.push({ path: rel, code: content });
+  }
+  return distAssets.length ? distAssets : legacyAssets;
+}
+
+function readHealStatusDoc(snapFiles) {
+  try {
+    if (typeof snapFiles?.['.sliverback/heal_status.json'] === 'string') {
+      const parsed = JSON.parse(snapFiles['.sliverback/heal_status.json']);
+      if (parsed && typeof parsed === 'object') {
+        return { layout: parsed.layout || 'dist_src', bundles: { ...(parsed.bundles || {}) } };
+      }
+    }
+  } catch {}
+  return { layout: 'dist_src', bundles: {} };
+}
+
+function reverseAssetUrlMap(hist) {
+  const map = new Map();
+  for (const [assetUrl, vp] of Object.entries(hist?.asset_map || {})) {
+    map.set(String(vp).replace(/^\/+/, ''), assetUrl);
+  }
+  return map;
+}
+
+/**
+ * Fast Phase-1 skeleton for a mounted site (`POST /v1/skeleton`): lifts, partitions, size-balances,
+ * and names modules so the target `src/` directory structure is materialized immediately while full
+ * semantic healing runs concurrently.
+ */
+export async function skeletonMountedSite(siteKey, {
+  storeDir = null,
+  baseUrl,
+  apiKey,
+  timeoutMs,
+  useEnv = true,
+  files = null,
+  architect = true,
+  requestId = '',
+  signal,
+  fetch: customFetch,
+} = {}) {
+  const cfg = resolveSourceMedicConfig({ baseUrl, apiKey, timeoutMs }, { useEnv });
+  if (!cfg.baseUrl) {
+    return { ok: false, status: 503, error: 'sourcemedic_not_configured', siteKey, modules: [] };
+  }
+  const hist = loadSiteHistory(siteKey, storeDir);
+  if (!hist || !hist.latest_upstream) {
+    return { ok: false, status: 404, error: 'site_not_found', siteKey, modules: [] };
+  }
+  const prevRev = hist.latest_upstream;
+  const snapFiles = loadSnapshotFiles(siteKey, prevRev, storeDir);
+  const onlySet = Array.isArray(files) && files.length ? new Set(files.map((f) => String(f).replace(/^\/+/, ''))) : null;
+  const assets = selectJsAssetsForHealing(snapFiles, onlySet);
+  if (!assets.length) {
+    return { ok: true, status: 200, siteKey, rev: prevRev, modules: [], filesWritten: [] };
+  }
+
+  const html = snapFiles['dist/index.html'] || snapFiles['index.html'] || '';
+  const page = (html || hist.url) ? { ...(html ? { html } : {}), ...(hist.url ? { url: hist.url } : {}) } : undefined;
+  let sm;
+  try {
+    sm = await loadSourceMedic();
+  } catch (error) {
+    return { ok: false, status: 501, siteKey, error: 'sourcemedic_unavailable', detail: error.message };
+  }
+  const client = sm.createClient({
+    baseUrl: cfg.baseUrl,
+    apiKey: cfg.apiKey || undefined,
+    timeoutMs: cfg.timeoutMs,
+    ...(customFetch ? { fetch: customFetch } : {}),
+  });
+  if (typeof client.skeleton !== 'function') {
+    return { ok: false, status: 501, siteKey, error: 'skeleton_unsupported' };
+  }
+
+  let response;
+  try {
+    response = await client.skeleton({
+      assets: assets.map((a) => ({ filename: a.path, code: a.code })),
+      page,
+      architect,
+    }, { signal, headers: requestId ? { 'X-Request-Id': requestId } : undefined });
+  } catch (err) {
+    return { ok: false, status: 502, siteKey, error: String(err?.code || 'skeleton_failed'), detail: String(err?.message || err) };
+  }
+
+  const pathToUrl = reverseAssetUrlMap(hist);
+  const healStatus = readHealStatusDoc(snapFiles);
+  const updatedFiles = {};
+  const collectedManifests = {};
+  const allModules = [];
+  const results = Array.isArray(response?.results) ? response.results : [response];
+  for (let i = 0; i < Math.min(assets.length, results.length); i++) {
+    const asset = assets[i];
+    const res = results[i];
+    if (!res?.ok || !Array.isArray(res.modules)) continue;
+    const parentUrl = pathToUrl.get(asset.path) || null;
+    const modPaths = [];
+    for (const m of res.modules) {
+      if (!m?.path || typeof m.code !== 'string') continue;
+      // Don't clobber a file that is already fully healed!
+      const existingStatus = healStatus.bundles[asset.path]?.status;
+      if (existingStatus === 'healed') continue;
+      updatedFiles[m.path] = m.code;
+      modPaths.push(m.path);
+      allModules.push({ path: m.path, parentAsset: asset.path, summary: m.summary || null, status: 'skeleton', lineCount: m.lineCount || null });
+      collectedManifests[m.path] = {
+        virtualPath: m.path,
+        parent_asset_url: parentUrl,
+        parent_virtual_path: asset.path,
+        slots: Array.isArray(m.slots) ? m.slots : [],
+        summary: m.summary || '',
+        heal_status: 'skeleton',
+        provenance: 'sourcemedic-skeleton',
+      };
+    }
+    if (modPaths.length) {
+      healStatus.bundles[asset.path] = {
+        ...(healStatus.bundles[asset.path] || {}),
+        status: 'skeleton',
+        url: parentUrl,
+        modules: modPaths,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+  if (!Object.keys(updatedFiles).length) {
+    return { ok: true, status: 200, siteKey, rev: prevRev, modules: allModules, filesWritten: [] };
+  }
+  healStatus.updatedAt = new Date().toISOString();
+  updatedFiles['.sliverback/heal_status.json'] = JSON.stringify(healStatus, null, 2) + '\n';
+  if (loadSiteHistory(siteKey, storeDir)?.latest_upstream !== prevRev) {
+    return { ok: false, status: 409, error: 'snapshot_changed_during_skeleton', siteKey };
+  }
+  const revRes = createImmutableSnapshotRevision(siteKey, updatedFiles, {
+    storeDir,
+    manifestsByPath: collectedManifests,
+    captureMethod: 'sourcemedic_skeleton',
+  });
+  if (!revRes.ok) {
+    return { ok: false, status: 500, siteKey, error: revRes.error || 'revision_commit_failed' };
+  }
+  return {
+    ok: true,
+    status: 200,
+    siteKey,
+    rev: revRes.rev,
+    prevRev,
+    modules: allModules,
+    filesWritten: revRes.writtenFiles,
+  };
+}
+
 /**
  * Heal all JavaScript assets in a mounted site's latest snapshot using `@vitamin-browser/sourcemedic`,
  * committing a new immutable snapshot revision with verified `.map` files and updated `AGENTS.md`.
@@ -149,20 +312,14 @@ export async function healMountedSite(siteKey, {
   const snapFiles = loadSnapshotFiles(siteKey, prevRev, storeDir);
   const onlySet = Array.isArray(files) && files.length ? new Set(files.map((f) => String(f).replace(/^\/+/, ''))) : null;
 
-  const assets = [];
-  for (const [rel, content] of Object.entries(snapFiles)) {
-    if (rel.startsWith('.sliverback/')) continue;
-    if (!/\.(?:m?js|cjs|jsx|ts|tsx)$/i.test(rel)) continue;
-    if (onlySet && !onlySet.has(rel)) continue;
-    if (typeof content === 'string' && content.trim()) {
-      assets.push({ path: rel, code: content });
-    }
-  }
+  const assets = selectJsAssetsForHealing(snapFiles, onlySet);
   if (!assets.length) {
     return { ok: true, status: 200, siteKey, rev: prevRev, prevRev, healedFiles: [] };
   }
 
-  let pageHtml = typeof snapFiles['index.html'] === 'string' ? snapFiles['index.html'] : '';
+  let pageHtml = typeof snapFiles['dist/index.html'] === 'string'
+    ? snapFiles['dist/index.html']
+    : (typeof snapFiles['index.html'] === 'string' ? snapFiles['index.html'] : '');
   if (!pageHtml) {
     const htmlEntry = Object.entries(snapFiles).find(
       ([rel, val]) => !rel.startsWith('.sliverback/') && /\.html?$/i.test(rel) && typeof val === 'string' && val.trim()
@@ -188,6 +345,8 @@ export async function healMountedSite(siteKey, {
   });
 
   const prior = createSnapshotPriorLookup(siteKey, prevRev, { storeDir });
+  const pathToUrl = reverseAssetUrlMap(hist);
+  const healStatus = readHealStatusDoc(snapFiles);
   const updatedJsFiles = {};
   const collectedManifests = {};
   const collectedSourcemaps = {};
@@ -212,19 +371,77 @@ export async function healMountedSite(siteKey, {
         completedFiles++;
         const extracted = extractSources(result, asset.path);
         if (extracted) {
-          updatedJsFiles[asset.path] = extracted.primaryCode;
+          const isDistAsset = asset.path.startsWith('dist/');
+          const parentUrl = pathToUrl.get(asset.path) || null;
+          const richModules = Array.isArray(result?.modules)
+            ? result.modules.filter((m) => m && typeof m.virtualPath === 'string' && typeof m.code === 'string' && m.code.trim())
+            : [];
           collectedSourcemaps[asset.path] = extracted.sourceMap;
           collectedSourcemaps[`${asset.path}.shipped`] = extracted.sourceMap;
-          if (extracted.sources.length > 1) {
-            for (const [sPath, sCode] of Object.entries(extracted.files)) {
-              updatedJsFiles[sPath] = sCode;
+
+          if (richModules.length > 0 && (isDistAsset || richModules.length > 1)) {
+            // Write ONLY clean split healed modules into `src/` (never overwriting `dist/` or duplicating a monolith).
+            const writtenModPaths = [];
+            for (const mod of richModules) {
+              const targetPath = mod.virtualPath.startsWith('src/') ? mod.virtualPath : `src/${mod.virtualPath.replace(/^dist\//, '')}`;
+              updatedJsFiles[targetPath] = mod.code;
+              writtenModPaths.push(targetPath);
+              collectedManifests[targetPath] = {
+                virtualPath: targetPath,
+                parent_asset_url: parentUrl,
+                parent_virtual_path: asset.path,
+                slots: Array.isArray(mod.slots) ? mod.slots : [],
+                summary: mod.summary || '',
+                heal_status: 'healed',
+                origin: extracted.origin,
+                provenance: extracted.provenance,
+              };
             }
+            healStatus.bundles[asset.path] = {
+              ...(healStatus.bundles[asset.path] || {}),
+              status: 'healed',
+              url: parentUrl,
+              modules: writtenModPaths,
+              origin: extracted.origin,
+              updatedAt: new Date().toISOString(),
+            };
+          } else if (isDistAsset) {
+            // Single-file healed output for a `dist/` bundle -> write to `src/` leaving `dist/` raw.
+            const targetPath = extracted.virtualPath.startsWith('src/')
+              ? extracted.virtualPath
+              : `src/${asset.path.slice('dist/'.length)}`;
+            updatedJsFiles[targetPath] = extracted.primaryCode;
+            collectedManifests[targetPath] = {
+              virtualPath: targetPath,
+              parent_asset_url: parentUrl,
+              parent_virtual_path: asset.path,
+              heal_status: 'healed',
+              origin: extracted.origin,
+              provenance: extracted.provenance,
+            };
+            healStatus.bundles[asset.path] = {
+              ...(healStatus.bundles[asset.path] || {}),
+              status: 'healed',
+              url: parentUrl,
+              modules: [targetPath],
+              origin: extracted.origin,
+              updatedAt: new Date().toISOString(),
+            };
+          } else {
+            // Legacy `src/` capture layout (backwards compatible with standalone Sliverback tests)
+            updatedJsFiles[asset.path] = extracted.primaryCode;
+            if (extracted.sources.length > 1) {
+              for (const [sPath, sCode] of Object.entries(extracted.files)) {
+                updatedJsFiles[sPath] = sCode;
+              }
+            }
+            collectedManifests[asset.path] = {
+              virtualPath: extracted.virtualPath,
+              heal_status: 'healed',
+              origin: extracted.origin,
+              provenance: extracted.provenance,
+            };
           }
-          collectedManifests[asset.path] = {
-            virtualPath: extracted.virtualPath,
-            origin: extracted.origin,
-            provenance: extracted.provenance,
-          };
         } else {
           fileErrors.push({
             file: asset.path,
@@ -283,6 +500,11 @@ export async function healMountedSite(siteKey, {
 
   if (loadSiteHistory(siteKey, storeDir)?.latest_upstream !== prevRev) {
     return { ok: false, status: 409, error: 'snapshot_changed_during_heal', siteKey };
+  }
+
+  if (Object.keys(healStatus.bundles).length) {
+    healStatus.updatedAt = new Date().toISOString();
+    updatedJsFiles['.sliverback/heal_status.json'] = JSON.stringify(healStatus, null, 2) + '\n';
   }
 
   const revRes = createImmutableSnapshotRevision(siteKey, updatedJsFiles, {
