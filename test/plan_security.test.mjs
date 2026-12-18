@@ -250,3 +250,43 @@ test('Flow type annotations and type casts skip compile-time types while auditin
   );
   assert.equal(evilNewFn.safe, false);
 });
+
+test('readonly source_hooks preserve existing app .click()/delete code while blocking newly added destructive clicks', () => {
+  const allowedOrigin = 'https://audio.example.com';
+  const origFile = [
+    'function setupMarkers(ui) {',
+    '  const delBtn = ui.querySelector(".delete-marker");',
+    '  ui.querySelector(".jump").click();',
+    '  return delBtn;',
+    '}',
+  ].join('\n');
+
+  const benignEdit = verifyPlanSecurity(
+    {
+      action: 'apply_plan',
+      policy: 'readonly',
+      source_hooks: [{
+        virtualPath: 'src/mrk.js',
+        find: origFile,
+        replace: origFile + '\nfunction renderLegend(list) { return list.slice().sort((a, b) => a - b); }\n',
+      }],
+    },
+    { allowedOrigin, policy: 'readonly' }
+  );
+  assert.equal(benignEdit.safe, true, JSON.stringify(benignEdit.violations));
+
+  const smuggledClick = verifyPlanSecurity(
+    {
+      action: 'apply_plan',
+      policy: 'readonly',
+      source_hooks: [{
+        virtualPath: 'src/mrk.js',
+        find: origFile,
+        replace: origFile + '\ndocument.querySelector("#delete-account").click();\n',
+      }],
+    },
+    { allowedOrigin, policy: 'readonly' }
+  );
+  assert.equal(smuggledClick.safe, false);
+  assert.ok(smuggledClick.violations.some((v) => v.code === 'readonly_destructive_click'));
+});

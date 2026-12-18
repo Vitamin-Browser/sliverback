@@ -1776,21 +1776,42 @@ export function verifyPlanSecurity(
     }
 
     // 4a. Readonly mutative smuggling inside JS code (form.submit(), destructive .click(), POST/DELETE fetch)
+    // For full-file / surgical source_hooks, inspect only newly added/modified lines relative to hook.find
+    // so preserving an app's own pre-existing .click()/delete UI code does not false-positive in readonly mode.
     if (normalizedPolicy === 'readonly') {
-      if (/\.(?:submit|requestSubmit)\s*\(/i.test(code)) {
+      let readonlyCode = code;
+      if (hookMeta?.hook && typeof hookMeta.hook.find === 'string' && hookMeta.hook.find.length > 0) {
+        const findLineCounts = new Map();
+        for (const ln of normalizeJs(hookMeta.hook.find).split(/\r?\n/)) {
+          const k = ln.trim();
+          if (k) findLineCounts.set(k, (findLineCounts.get(k) || 0) + 1);
+        }
+        const addedLines = [];
+        for (const ln of code.split(/\r?\n/)) {
+          const k = ln.trim();
+          const rem = k ? (findLineCounts.get(k) || 0) : 0;
+          if (rem > 0) {
+            findLineCounts.set(k, rem - 1);
+          } else if (k) {
+            addedLines.push(ln);
+          }
+        }
+        readonlyCode = addedLines.join('\n');
+      }
+      if (/\.(?:submit|requestSubmit)\s*\(/i.test(readonlyCode)) {
         addViolation('readonly_mutation', 'readonly_form_submit', field, 'Form .submit() / .requestSubmit() smuggled in readonly mode');
       }
-      if (/new\s+SubmitEvent\b/i.test(code)) {
+      if (/new\s+SubmitEvent\b/i.test(readonlyCode)) {
         addViolation('readonly_mutation', 'readonly_form_submit', field, 'SubmitEvent dispatch smuggled in readonly mode');
       }
-      if (/\bfetch\s*\([^)]*method\s*:\s*['"`](?:POST|PUT|DELETE|PATCH)['"`]/i.test(code)) {
+      if (/\bfetch\s*\([^)]*method\s*:\s*['"`](?:POST|PUT|DELETE|PATCH)['"`]/i.test(readonlyCode)) {
         addViolation('readonly_mutation', 'readonly_mutative_fetch', field, 'Mutative HTTP method smuggled in readonly mode');
       }
       // Check .click() targeting destructive/checkout/delete/transfer controls
-      if (/\.click\s*\(/i.test(code)) {
-        const selMatches = [...code.matchAll(/(['"`])([^'"`]{2,120})\1/g)].map((m) => m[2]);
+      if (/\.click\s*\(/i.test(readonlyCode)) {
+        const selMatches = [...readonlyCode.matchAll(/(['"`])([^'"`]{2,120})\1/g)].map((m) => m[2]);
         const hasDestructiveTarget = selMatches.some((s) => DESTRUCTIVE_CONTROL_RE.test(s)) ||
-          DESTRUCTIVE_CONTROL_RE.test(code);
+          DESTRUCTIVE_CONTROL_RE.test(readonlyCode);
         if (hasDestructiveTarget) {
           addViolation(
             'readonly_mutation',
