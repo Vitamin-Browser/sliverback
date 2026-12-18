@@ -1754,7 +1754,7 @@ export function verifyPlanSecurity(
     const scriptTagMatches = code.match(/<script\b[^>]*>/gi) || [];
     const allowPreservedSfcScript = Boolean(
       hookMeta?.hook &&
-      /\.(?:vue|svelte)$/i.test(hookVp) &&
+      /\.(?:vue|svelte|html?)$/i.test(hookVp) &&
       scriptTagMatches.length > 0 &&
       (() => {
         const findCode = normalizeJs(hookMeta.hook.find || '');
