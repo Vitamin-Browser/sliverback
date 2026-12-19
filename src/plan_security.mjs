@@ -451,6 +451,7 @@ function extractFromRawInjectionText(txt, addIndicator) {
 }
 
 const GLOBAL_ROOT_NAMES = new Set(['window', 'globalThis', 'self', 'top', 'parent', 'frames']);
+const SHADOWABLE_GLOBAL_NAMES = new Set(['self', 'top', 'parent', 'frames']);
 const SENSITIVE_GLOBAL_PROPS = new Set([
   'cookie',
   'cookieStore',
@@ -717,12 +718,81 @@ function verifyJsAstSecurity(
   const stringEnv = new Map(); // varName -> resolved static string
   const aliasEnv = new Map();  // varName -> canonical root/fn alias (e.g. 'document', 'window', 'location', 'Reflect.get', 'atob')
   const taintedEnv = new Set(); // varName -> derived from dynamic decode (atob / fromCharCode / fromCodePoint)
+  const obfuscatedKeyEnv = new Set(); // varName -> derived from dynamic string concat / template / call expression
+  const shadowedGlobals = new Set(); // ambiguous global names (self/parent/top/frames) bound locally in this AST
+
+  function isExplicitGlobalInit(initNode) {
+    if (!initNode || typeof initNode !== 'object') return false;
+    if (initNode.type === 'Identifier') {
+      const n = foldConfusables(initNode.name);
+      return GLOBAL_ROOT_NAMES.has(n) || n === 'document' || n === 'location' || n === 'navigator';
+    }
+    if (initNode.type === 'MemberExpression' || initNode.type === 'OptionalMemberExpression') {
+      return isExplicitGlobalInit(initNode.object);
+    }
+    return false;
+  }
+
+  function recordBindingNames(pattern) {
+    if (!pattern || typeof pattern !== 'object') return;
+    if (pattern.type === 'Identifier') {
+      const name = foldConfusables(pattern.name);
+      if (SHADOWABLE_GLOBAL_NAMES.has(name)) shadowedGlobals.add(name);
+    } else if (pattern.type === 'AssignmentPattern') {
+      recordBindingNames(pattern.left);
+    } else if (pattern.type === 'RestElement') {
+      recordBindingNames(pattern.argument);
+    } else if (pattern.type === 'ArrayPattern') {
+      for (const el of pattern.elements || []) recordBindingNames(el);
+    } else if (pattern.type === 'ObjectPattern') {
+      for (const p of pattern.properties || []) {
+        recordBindingNames(p.type === 'RestElement' ? p.argument : p.value);
+      }
+    }
+  }
+
+  function collectShadowedGlobals(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectShadowedGlobals(item);
+      return;
+    }
+    if (isTsTypeOnlyNode(node.type)) return;
+    if (node.type === 'VariableDeclarator' && node.id) {
+      if (node.id.type === 'Identifier') {
+        const name = foldConfusables(node.id.name);
+        if (SHADOWABLE_GLOBAL_NAMES.has(name) && !isExplicitGlobalInit(node.init)) {
+          shadowedGlobals.add(name);
+        }
+      } else {
+        recordBindingNames(node.id);
+      }
+    } else if (
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression' ||
+      node.type === 'ClassMethod' ||
+      node.type === 'ObjectMethod'
+    ) {
+      for (const p of node.params || []) recordBindingNames(p);
+    } else if (node.type === 'CatchClause' && node.param) {
+      recordBindingNames(node.param);
+    } else if ((node.type === 'ImportSpecifier' || node.type === 'ImportDefaultSpecifier' || node.type === 'ImportNamespaceSpecifier') && node.local) {
+      recordBindingNames(node.local);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'extra' || k === 'leadingComments' || k === 'trailingComments' || k === 'innerComments') continue;
+      if (v && typeof v === 'object') collectShadowedGlobals(v);
+    }
+  }
+  collectShadowedGlobals(ast);
 
   function resolveRootAlias(node) {
     if (!node || typeof node !== 'object') return null;
     if (node.type === 'Identifier') {
       const name = foldConfusables(node.name);
       if (aliasEnv.has(name)) return aliasEnv.get(name);
+      if (shadowedGlobals.has(name)) return null;
       if (
         name === 'document' ||
         name === 'location' ||
@@ -965,6 +1035,76 @@ function verifyJsAstSecurity(
     return false;
   }
 
+  function hasObfuscatedStringEscape(node, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 10) return false;
+    const escRe = /\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/;
+    if (node.type === 'Literal' || node.type === 'StringLiteral') {
+      const raw = typeof node.extra?.raw === 'string' ? node.extra.raw : (typeof node.raw === 'string' ? node.raw : '');
+      return typeof node.value === 'string' && escRe.test(raw);
+    }
+    if (node.type === 'TemplateLiteral') {
+      if ((node.quasis || []).some((q) => escRe.test(String(q?.value?.raw || '')))) return true;
+      return (node.expressions || []).some((e) => hasObfuscatedStringEscape(e, depth + 1));
+    }
+    if (node.type === 'BinaryExpression' && node.operator === '+') {
+      return hasObfuscatedStringEscape(node.left, depth + 1) || hasObfuscatedStringEscape(node.right, depth + 1);
+    }
+    return false;
+  }
+
+  function isPureNumericExpr(node, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 10) return false;
+    if ((node.type === 'Literal' || node.type === 'NumericLiteral') && typeof node.value === 'number') return true;
+    if (node.type === 'UpdateExpression') return true;
+    if (node.type === 'UnaryExpression' && (node.operator === '+' || node.operator === '-' || node.operator === '~')) {
+      return !isDynamicDecodeExpr(node.argument);
+    }
+    if (node.type === 'MemberExpression' || node.type === 'OptionalMemberExpression') {
+      return !node.computed && node.property?.type === 'Identifier' && node.property.name === 'length';
+    }
+    if (node.type === 'BinaryExpression') {
+      if (['-', '*', '/', '%', '**', '|', '&', '^', '<<', '>>', '>>>'].includes(node.operator)) {
+        return !isDynamicDecodeExpr(node.left) && !isDynamicDecodeExpr(node.right);
+      }
+      if (node.operator === '+') {
+        const isStringy = (n) =>
+          n?.type === 'TemplateLiteral' ||
+          ((n?.type === 'Literal' || n?.type === 'StringLiteral') && typeof n.value === 'string') ||
+          isDynamicDecodeExpr(n);
+        if (isStringy(node.left) || isStringy(node.right)) return false;
+        return isPureNumericExpr(node.left, depth + 1) || isPureNumericExpr(node.right, depth + 1);
+      }
+    }
+    return false;
+  }
+
+  function isObfuscatedKeyInitializer(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (isDynamicDecodeExpr(node) || hasObfuscatedStringEscape(node)) return true;
+    if (node.type === 'TemplateLiteral' && (node.expressions || []).length > 0) return true;
+    if (node.type === 'BinaryExpression' && node.operator === '+' && !isPureNumericExpr(node)) return true;
+    if (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') {
+      const mProp = node.callee?.type === 'MemberExpression' || node.callee?.type === 'OptionalMemberExpression'
+        ? getMemberPropName(node.callee)
+        : null;
+      if (mProp && ['join', 'concat', 'slice', 'substring', 'substr', 'replace', 'reverse', 'toLowerCase', 'toUpperCase', 'trim'].includes(mProp)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isBenignComputedIndex(propNode) {
+    if (!propNode || typeof propNode !== 'object') return false;
+    if (isDynamicDecodeExpr(propNode) || hasObfuscatedStringEscape(propNode)) return false;
+    if (isPureNumericExpr(propNode)) return true;
+    if (propNode.type === 'Identifier') {
+      const name = foldConfusables(propNode.name);
+      return !taintedEnv.has(name) && !obfuscatedKeyEnv.has(name);
+    }
+    return false;
+  }
+
   function getMemberPropName(memberNode) {
     if (!memberNode || (memberNode.type !== 'MemberExpression' && memberNode.type !== 'OptionalMemberExpression')) return null;
     if (!memberNode.computed && memberNode.property?.type === 'Identifier') {
@@ -1087,6 +1227,7 @@ function verifyJsAstSecurity(
         const aVal = resolveRootAlias(node.init);
         if (aVal) aliasEnv.set(varName, aVal);
         if (isDynamicDecodeExpr(node.init)) taintedEnv.add(varName);
+        if (sVal === null && isObfuscatedKeyInitializer(node.init)) obfuscatedKeyEnv.add(varName);
       } else if (node.id?.type === 'ObjectPattern') {
         checkObjectPatternBinding(node.id, node.init);
       }
@@ -1149,19 +1290,25 @@ function verifyJsAstSecurity(
           addViolation('storage_exfil', 'cookie_access', field, 'AST blocked document.cookie / computed cookie access');
         } else if (propName === 'write' || propName === 'writeln') {
           addViolation('code_exec', 'document_write', field, `AST blocked document.${propName}`);
-        } else if (node.computed && propName === null) {
+        } else if (node.computed && hasObfuscatedStringEscape(node.property)) {
+          addViolation('storage_exfil', 'obfuscated_member_access', field, 'AST blocked hex/unicode-escaped computed property access on document');
+        } else if (node.computed && propName === null && !isBenignComputedIndex(node.property)) {
           addViolation('storage_exfil', 'obfuscated_member_access', field, 'AST blocked unresolvable computed property access on document');
         }
       } else if (GLOBAL_ROOT_NAMES.has(objAlias)) {
         if (propName && SENSITIVE_GLOBAL_PROPS.has(propName)) {
           flagSensitivePropAccess(objAlias, propName, node.computed);
-        } else if (node.computed && propName === null) {
+        } else if (node.computed && hasObfuscatedStringEscape(node.property)) {
+          addViolation('code_exec', 'obfuscated_member_access', field, `AST blocked hex/unicode-escaped computed property access on ${objAlias}`);
+        } else if (node.computed && propName === null && !isBenignComputedIndex(node.property)) {
           addViolation('code_exec', 'obfuscated_member_access', field, `AST blocked unresolvable computed property access on ${objAlias}`);
         }
       } else if (objAlias === 'navigator') {
         if (propName === 'sendBeacon') {
           addViolation('network_exfil', 'send_beacon_exfil', field, 'AST blocked navigator.sendBeacon access');
-        } else if (node.computed && propName === null) {
+        } else if (node.computed && hasObfuscatedStringEscape(node.property)) {
+          addViolation('network_exfil', 'obfuscated_member_access', field, 'AST blocked hex/unicode-escaped computed property access on navigator');
+        } else if (node.computed && propName === null && !isBenignComputedIndex(node.property)) {
           addViolation('network_exfil', 'obfuscated_member_access', field, 'AST blocked unresolvable computed property access on navigator');
         }
       } else if (propName === 'sendBeacon') {
@@ -1178,6 +1325,7 @@ function verifyJsAstSecurity(
         const aVal = resolveRootAlias(node.right);
         if (aVal) aliasEnv.set(varName, aVal);
         if (isDynamicDecodeExpr(node.right)) taintedEnv.add(varName);
+        if (sVal === null && isObfuscatedKeyInitializer(node.right)) obfuscatedKeyEnv.add(varName);
       }
 
       if (isLocationTarget(node.left)) {

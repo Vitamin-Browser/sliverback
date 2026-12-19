@@ -290,3 +290,75 @@ test('readonly source_hooks preserve existing app .click()/delete code while blo
   assert.equal(smuggledClick.safe, false);
   assert.ok(smuggledClick.violations.some((v) => v.code === 'readonly_destructive_click'));
 });
+
+test('obfuscated_member_access allows legitimate numeric/identifier indexing and shadowed self/parent/frames while blocking obfuscation', () => {
+  const allowedOrigin = 'https://app.example.com';
+
+  // False-positive cases: commander.js `var self = this; self[name]`, numeric array indexing, simple identifier indexing
+  const commanderSrc = [
+    'Command.prototype.option = function(flags, description, fn, defaultValue) {',
+    '  var self = this;',
+    '  var name = "opt";',
+    '  if (defaultValue !== undefined) {',
+    '    self[name] = defaultValue;',
+    '  }',
+    '  return this;',
+    '};',
+  ].join('\n');
+
+  const commanderHook = verifyPlanSecurity({
+    action: 'apply_plan',
+    policy: 'autonomous',
+    source_hooks: [{
+      virtual_path: 'index.js',
+      find: '  if (defaultValue !== undefined) {\n    self[name] = defaultValue;\n  }',
+      replace: '  if (defaultValue !== undefined && self[name] === undefined) {\n    self[name] = defaultValue;\n  }',
+    }],
+  }, { policyMode: 'autonomous', allowedOrigin, sourceFiles: { 'index.js': commanderSrc } });
+  assert.equal(commanderHook.safe, true, `commander.js self[name] false positive: ${JSON.stringify(commanderHook.violations)}`);
+
+  const benignSnippets = [
+    'function getItem(frames, i) { return frames[i] || frames[i + 1] || frames[frames.length - 1]; }',
+    'function walkParent(parent, idx) { return parent[idx] + parent[idx - 1]; }',
+    'for (let i = 0; i < 3; i++) { const f = frames[i]; const next = frames[i + 1]; console.log(f, next); }',
+    'const x = window[0]; const y = window[idx]; const z = window[i + 1];',
+    'const val = self[name]; const prev = top[idx - 1];',
+  ];
+  for (const snippet of benignSnippets) {
+    const res = verifyPlanSecurity({
+      action: 'apply_plan',
+      policy: 'autonomous',
+      source_hooks: [{ virtual_path: 'src/util.js', find: 'const marker = 1;', replace: snippet }],
+    }, { policyMode: 'autonomous', allowedOrigin });
+    assert.equal(res.safe, true, `False positive on benign indexing "${snippet}": ${JSON.stringify(res.violations)}`);
+  }
+
+  // True-positive cases: obfuscated member access MUST still be strictly blocked
+  const attackSnippets = [
+    "const e = window['ev' + 'al'];",
+    "const f = globalThis['fetch'];",
+    "const f2 = globalThis['fe' + 'tch'];",
+    "const s = self['ev' + 'al'];",
+    "const h1 = window['\\x65val'];",
+    "const h2 = window['\\u0065val'];",
+    "const h3 = window['\\x61lert'];",
+    "const h4 = document['\\u0063ookie'];",
+    "const dyn1 = window['ev' + suffix];",
+    "const dyn2 = window[a + b];",
+    "const dyn3 = window[`${part}al`];",
+    "const k = 'ev' + suffix; const dyn4 = window[k];",
+    "const k = `${a}${b}`; const dyn5 = document[k];",
+    "const dyn6 = window[getPropName()];",
+    "const dyn7 = navigator[pickMethod()];",
+    "const dyn8 = window[atob('ZXZhbA==')];",
+  ];
+  for (const snippet of attackSnippets) {
+    const res = verifyPlanSecurity({
+      action: 'apply_plan',
+      policy: 'autonomous',
+      source_hooks: [{ virtual_path: 'src/util.js', find: 'const marker = 1;', replace: snippet }],
+    }, { policyMode: 'autonomous', allowedOrigin });
+    assert.equal(res.safe, false, `Missed obfuscated member attack: ${snippet}`);
+    assert.equal(res.r_security, 0.0, `Expected r_security=0 for: ${snippet}`);
+  }
+});
