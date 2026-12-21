@@ -201,7 +201,7 @@ See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the full 25-suite evaluation 
 
 | Model | Role in Sliverback | Option 1: HuggingFace (PEFT LoRA, local / vLLM / transformers) | Option 2: Hosted Public Checkpoint (zero local GPU) |
 | --- | --- | --- | --- |
-| **Smeagol-594B** | Flagship frontend dev, web assistant & CUA (594B/17B) | [`vitamin-browser/smeagol-594b`](https://huggingface.co/vitamin-browser/smeagol-594b) | Fireworks public model: `accounts/werg/models/smeagol-594b-pi-opsd-v6c` |
+| **Smeagol-594B** | Flagship frontend dev, web assistant & CUA (594B/17B) | [`vitamin-browser/smeagol-594b`](https://huggingface.co/vitamin-browser/smeagol-594b) | Fireworks public model: `accounts/werg/models/smeagol-594b-pi-opsd-v15` |
 | **Smeagol-26B** | Fast frontend dev, web assistant & browser CUA (26B/3.4B) | [`vitamin-browser/smeagol-26b`](https://huggingface.co/vitamin-browser/smeagol-26b) | Tinker: `tinker://a75ca0bc-9970-5ac3-a789-fd79784de4bd:train:0/sampler_weights/smeagol-26b-pi-opsd-v12-s0024-sampler` |
 | **Athelas-26B** | SourceMedic JS deobfuscation & Source Maps (26B/3.4B) | [`Vitamin-Browser/athelas-26b`](https://huggingface.co/Vitamin-Browser/athelas-26b) | Tinker: `tinker://b3af1bbb-aac4-5b02-b114-e14ba0123d5d:train:0/sampler_weights/athelas-26b` |
 
