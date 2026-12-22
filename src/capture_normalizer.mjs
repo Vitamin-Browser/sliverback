@@ -33,7 +33,9 @@ function failAll(w, error) {
 
 function getWorker() {
   if (worker) return worker;
-  const w = new Worker(WORKER_URL, workerOptions());
+  // At its heap limit V8 lets a worker grow a little more so it can stop cleanly. A larger young
+  // generation (Node 24's default) can overshoot that at once, which aborts the whole process.
+  const w = new Worker(WORKER_URL, { ...workerOptions(), resourceLimits: { maxYoungGenerationSizeMb: 8 } });
   w.on('message', ({ id, ok, result, error }) => {
     const job = pending.get(id);
     if (!job) return;
