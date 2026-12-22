@@ -231,6 +231,41 @@ test('launchAgentHandoff dry runs: agentId alias, staged reuse, extraArgs, promp
   assert.equal(missing.error, 'agent_not_installed:aider');
 });
 
+test('opening a terminal runs the script on macOS and Linux, and reports a failure', async () => {
+  const bin = mockBins(['claude']);
+  const fake = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const log = path.join(bin, 'log');
+  const record = `printf '%s\\n' "$(basename "$0")" "$@" >> '${log}'`;
+  const calls = () => { const out = fs.readFileSync(log, 'utf8').trim().split('\n'); fs.rmSync(log); return out; };
+  const env = { PATH: bin + ':/bin:/usr/bin', HOME: tmp('sb-handoff-home-'), DISPLAY: ':9' };
+  const dir = tmp("sb-handoff-it's-");
+  const staged = prepareAgentHandoffWorkspace({ workspaceDir: dir, siteKey: 'ex', url: 'https://ex.test/', task: 'Fix it', stagingDir: true });
+  const launch = (platform, extra) => launchAgentHandoff({ agent: 'claude', prefer: 'cli', staged, task: 'Fix it', env: { ...env, ...extra }, platform, openTerminal: true });
+
+  fake('xattr', record);
+  fake('open', record);
+  const mac = await launch('darwin');
+  assert.equal(mac.terminalLaunched, true, JSON.stringify(mac));
+  assert.deepEqual(calls(), ['xattr', '-d', 'com.apple.quarantine', mac.scriptPath, 'open', '-a', 'Terminal', mac.scriptPath]);
+  assert.match(fs.readFileSync(mac.scriptPath, 'utf8'), /exec .*claude/);
+  fake('open', 'exit 1');
+  const failed = await launch('darwin');
+  assert.equal(failed.launched, false);
+  assert.match(failed.hint, /Start it with/);
+  calls();
+
+  fake('myterm', record);
+  const linux = await launch('linux', { TERMINAL: 'myterm' });
+  assert.equal(linux.terminalLaunched, true, JSON.stringify(linux));
+  assert.deepEqual(calls(), ['myterm', '-e', '/bin/sh', linux.scriptPath], "the person's own terminal comes first");
+  fake('xdg-terminal-exec', record);
+  assert.equal((await launch('linux')).terminalLaunched, true);
+  assert.deepEqual(calls(), ['xdg-terminal-exec', '/bin/sh', linux.scriptPath]);
+  assert.equal(detectInstalledAgents({ env, platform: 'linux' }).agents[0].supportsTerminalLaunch, true);
+  const headless = await launch('linux', { DISPLAY: '' });
+  assert.equal(headless.launched, false, 'no desktop, no terminal window');
+});
+
 test('satisfiesNodeRange handles engines-style ranges', () => {
   const vitaminRange = '^22.22.2 || ^24.15.0 || >=26.0.0';
   assert.equal(satisfiesNodeRange('22.22.1', vitaminRange), false);

@@ -18,7 +18,7 @@
  * of the workspace root, and `extraArgs` / `env` customise the launched process.
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -335,7 +335,7 @@ export function detectInstalledAgents({ env = process.env, platform = process.pl
       configPath: firstExistingPath(spec.configDirs),
       kind: cliPath && desktopPath ? 'both' : cliPath ? 'cli' : desktopPath ? 'desktop' : null,
       modes,
-      supportsTerminalLaunch: platform === 'darwin',
+      supportsTerminalLaunch: platform === 'darwin' || (platform === 'linux' && Boolean(findLinuxTerminal(env))),
       recommendedCommand: cliPath ? path.basename(cliPath) : desktopPath || spec.defaultCommand,
       launchSupported: installed,
     };
@@ -718,6 +718,52 @@ export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform
 }
 
 const TERMINAL_AGENTS = new Set(['claude-code', 'codex', 'gemini-cli', 'opencode', 'pi', 'aider']);
+// Terminals that can run a command, and what goes before it. The person's own choice comes first.
+const LINUX_TERMINALS = [
+  ['xdg-terminal-exec', []], ['x-terminal-emulator', ['-e']], ['ptyxis', ['--']], ['gnome-terminal', ['--']],
+  ['konsole', ['-e']], ['xfce4-terminal', ['-x']], ['mate-terminal', ['-x']], ['kitty', []], ['ghostty', ['-e']],
+  ['alacritty', ['-e']], ['wezterm', ['start', '--']], ['foot', []], ['xterm', ['-e']],
+];
+
+function findLinuxTerminal(env) {
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return null;
+  const own = String(env.TERMINAL || '').trim();
+  if (own) {
+    const command = path.isAbsolute(own) ? (isExecutableFile(own, 'linux') ? own : null) : findBinaryInPath(own, { env, platform: 'linux' });
+    const known = LINUX_TERMINALS.find(([name]) => name === path.basename(own));
+    if (command) return { command, args: known ? known[1] : ['-e'] };
+  }
+  for (const [name, args] of LINUX_TERMINALS) {
+    const command = findBinaryInPath(name, { env, platform: 'linux' });
+    if (command) return { command, args };
+  }
+  return null;
+}
+
+/** Run the handoff's script in a new terminal window. Rejects if the window clearly didn't open. */
+async function runInTerminal(scriptPath, { cwd, env, platform }) {
+  let command = 'open';
+  let args = ['-a', 'Terminal', scriptPath];
+  if (platform === 'darwin') {
+    // macOS labels files written by a browser's processes as downloads and won't open them. This one
+    // is ours, written just now for the person's click. Without a label xattr fails, which is fine.
+    await new Promise((resolve) => execFile('xattr', ['-d', 'com.apple.quarantine', scriptPath], { env }, () => resolve()));
+  } else {
+    const terminal = findLinuxTerminal(env);
+    if (!terminal) throw new Error('no_terminal_found');
+    command = terminal.command;
+    args = [...terminal.args, '/bin/sh', scriptPath];
+  }
+  const child = spawn(command, args, { cwd, env, detached: true, stdio: 'ignore', shell: false });
+  // Some terminals return at once, others stay until the window closes: only an early failure counts.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, 1500);
+    child.once('error', (err) => { clearTimeout(timer); reject(err); });
+    child.once('exit', (code) => { clearTimeout(timer); if (code) reject(new Error(`terminal_exit_${code}`)); else resolve(); });
+  });
+  child.unref();
+}
+
 function isTerminalCliLaunch(agent, spec) {
   if (spec.launchMode !== 'cli') return false;
   if (TERMINAL_AGENTS.has(agent.id)) return true;
@@ -851,10 +897,10 @@ export async function launchAgentHandoff(options = {}) {
   };
 
   // Terminal agents (Claude Code, Codex, Antigravity `agy`, Gemini CLI, OpenCode, Pi, Aider) are
-  // interactive TUIs. When requested from a desktop UI on macOS (`openTerminal: true`), launch a
-  // self-contained `.command` script in Terminal; otherwise run interactively or return `shellCommand`.
+  // interactive TUIs. When requested from a desktop UI on macOS or Linux (`openTerminal: true`), a terminal runs a
+  // self-contained script; otherwise run interactively or return `shellCommand`.
   if (isTerminalCliLaunch(chosen, spec)) {
-    if (openTerminal && platform === 'darwin' && !interactive) {
+    if (openTerminal && platform !== 'win32' && !interactive) {
       try {
         const scriptDir = staged.handoffDir || workspaceDir;
         fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
@@ -872,9 +918,7 @@ export async function launchAgentHandoff(options = {}) {
           '',
         ].filter(Boolean).join('\n');
         fs.writeFileSync(scriptPath, script, { mode: 0o700 });
-        const child = spawn('open', ['-a', 'Terminal', scriptPath], { cwd: spec.cwd, env: childEnv, detached: true, stdio: 'ignore', shell: false });
-        await once(child, 'spawn');
-        child.unref();
+        await runInTerminal(scriptPath, { cwd: spec.cwd, env: childEnv, platform });
         return { ok: true, ...base, launched: true, terminalLaunched: true, scriptPath };
       } catch (err) {
         return {
