@@ -371,7 +371,7 @@ function renderSections(sections) {
  */
 export function buildClaudeMd({ siteKey, url, cloneUrl, daemonUrl, task = '', sections = [] }) {
   return [
-    `# CLAUDE.md — Sliverback Live Website Workspace (\`${siteKey}\`)`,
+    `${CLAUDE_MD_TITLE} (\`${siteKey}\`)`,
     '',
     `You are editing a **live website** (\`${url || cloneUrl}\`) cloned as a local Git repository via **Sliverback**.`,
     'Every commit pushed to `origin main` is reverse-mapped into the production bundle and live-reloaded in the user\'s browser.',
@@ -459,6 +459,11 @@ function resolveWorkspaceRelative(workspaceDir, relPath) {
     throw Object.assign(new Error(`extraFiles path must stay inside the workspace: ${rel}`), { code: 'invalid_extra_file_path' });
   }
   return abs;
+}
+
+const CLAUDE_MD_TITLE = '# CLAUDE.md — Sliverback Live Website Workspace';
+function hasOwnClaudeMd(dir) {
+  try { return !fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8').startsWith(CLAUDE_MD_TITLE); } catch { return false; }
 }
 
 function addGitExclude(workspaceDir, pattern) {
@@ -549,7 +554,8 @@ export function prepareAgentHandoffWorkspace({
     return { ok: false, error: 'missing_workspace_dir', detail: 'Pass workspaceDir (or siteKey to use the default workspace root).' };
   }
   const dir = path.resolve(explicitDir || path.join(workspaceRoot || path.join(getSliverbackHome(env.SLIVERBACK_HOME || null), 'workspaces'), safeKey));
-  const stagingName = resolveStagingName(stagingDir);
+  // Someone's own CLAUDE.md in the workspace stays as it is: the notes go to a staging directory instead.
+  const stagingName = resolveStagingName(stagingDir || hasOwnClaudeMd(dir));
   const handoffDir = stagingName ? path.join(dir, stagingName, randomUUID()) : null;
   const outDir = handoffDir || dir;
   const claudeMdPath = path.join(outDir, 'CLAUDE.md');
@@ -648,6 +654,23 @@ function parseDesktopEntryExec(desktopFile) {
   }
 }
 
+const isAgyCommand = (command) => /^agy(?:\.exe)?$/i.test(path.basename(String(command || '')));
+
+/**
+ * The documented link that opens an agent's desktop app on `workspaceDir` with `prompt` waiting in the
+ * composer (never sent by itself), or '' for apps without one.
+ *   Claude: https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link
+ *   Codex:  https://learn.chatgpt.com/docs/reference/commands (Deep links)
+ */
+export function buildAgentDeepLink({ agentId, workspaceDir, prompt = '' }) {
+  const query = (params) => Object.entries(params).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+  const dir = path.resolve(workspaceDir);
+  const id = normalizeAgentId(agentId);
+  if (id === 'claude-code') return `claude://code/new?${query({ q: String(prompt).slice(0, 14_000), folder: dir })}`;
+  if (id === 'codex') return `codex://threads/new?${query({ prompt: String(prompt), path: dir })}`;
+  return '';
+}
+
 /**
  * Build the argv used to launch `agent` (a `detectInstalledAgents()` entry) in `workspaceDir`.
  * Always `{ command, args, cwd, launchMode }` for `spawn(command, args)`: never a shell string.
@@ -662,9 +685,13 @@ export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform
   if (useCli) {
     const command = agent.cliPath || agent.recommendedCommand || id;
     const withPrompt = (args) => (prompt ? [...args, ...extra, prompt] : [...args, ...extra]);
-    if (id === 'claude-code') return { command, args: withPrompt(['--add-dir', cwd]), cwd, launchMode: 'cli' };
+    // No `--add-dir`: cwd already is the workspace, and that flag takes every following argument, prompt included.
+    if (id === 'claude-code') return { command, args: withPrompt([]), cwd, launchMode: 'cli' };
     if (id === 'codex') return { command, args: withPrompt(['--cd', cwd]), cwd, launchMode: 'cli' };
-    if (id === 'antigravity') return { command, args: [cwd, ...(prompt ? ['--prompt', prompt] : []), ...extra], cwd, launchMode: 'cli' };
+    // `agy --prompt` is `--print`: it answers once and exits. `--prompt-interactive` keeps the session.
+    if (id === 'antigravity' && isAgyCommand(command)) {
+      return { command, args: ['--add-dir', cwd, ...extra, ...(prompt ? ['--prompt-interactive', prompt] : [])], cwd, launchMode: 'cli' };
+    }
     if (id === 'gemini-cli') return { command, args: [...extra, ...(prompt ? ['-i', prompt] : [])], cwd, launchMode: 'cli' };
     if (id === 'opencode') return { command, args: [cwd, ...(prompt ? ['--prompt', prompt] : []), ...extra], cwd, launchMode: 'cli' };
     if (id === 'pi') return { command, args: withPrompt([]), cwd, launchMode: 'cli' };
@@ -672,6 +699,13 @@ export function buildSafeLaunchSpec({ agent, workspaceDir, prompt = '', platform
     return { command, args: [cwd, ...extra], cwd, launchMode: 'cli' }; // cursor / windsurf / vscode / zed CLIs
   }
 
+  const deepLink = buildAgentDeepLink({ agentId: id, workspaceDir: cwd, prompt });
+  if (deepLink) {
+    const link = { cwd, launchMode: 'desktop', deepLink };
+    if (platform === 'darwin') return { command: 'open', args: ['-a', agent.desktopPath, deepLink], ...link };
+    if (platform === 'win32') return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', deepLink], ...link };
+    return { command: 'xdg-open', args: [deepLink], ...link };
+  }
   if (platform === 'darwin') {
     return { command: 'open', args: ['-a', agent.desktopPath, cwd, ...(extra.length ? ['--args', ...extra] : [])], cwd, launchMode: 'desktop' };
   }
@@ -687,7 +721,7 @@ const TERMINAL_AGENTS = new Set(['claude-code', 'codex', 'gemini-cli', 'opencode
 function isTerminalCliLaunch(agent, spec) {
   if (spec.launchMode !== 'cli') return false;
   if (TERMINAL_AGENTS.has(agent.id)) return true;
-  if (agent.id === 'antigravity' && path.basename(String(spec.command || '')).toLowerCase() === 'agy') return true;
+  if (agent.id === 'antigravity' && isAgyCommand(spec.command)) return true;
   return false;
 }
 
@@ -772,10 +806,11 @@ export async function launchAgentHandoff(options = {}) {
   }
 
   const pageUrl = url || siteUrl;
+  const agentPrompt = prompt || defaultPrompt({ staged, task, url: pageUrl, siteKey });
   const spec = buildSafeLaunchSpec({
     agent: chosen,
     workspaceDir,
-    prompt: prompt || defaultPrompt({ staged, task, url: pageUrl, siteKey }),
+    prompt: agentPrompt,
     platform,
     prefer,
     extraArgs: Array.isArray(extraArgs) ? extraArgs : (extraArgs?.[chosen.id] || []),
@@ -799,6 +834,10 @@ export async function launchAgentHandoff(options = {}) {
     cwd: spec.cwd,
     launchMode: spec.launchMode,
     shellCommand,
+    prompt: agentPrompt,
+    deepLink: spec.deepLink || null,
+    // 'sent': the agent starts on it. 'composer': waiting for the person to press Enter. 'none': they paste it.
+    promptDelivery: spec.deepLink ? 'composer' : isTerminalCliLaunch(chosen, spec) ? 'sent' : 'none',
     workspaceDir,
     dryRun: Boolean(dryRun),
   };
@@ -820,11 +859,14 @@ export async function launchAgentHandoff(options = {}) {
         const scriptDir = staged.handoffDir || workspaceDir;
         fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
         const scriptPath = path.join(scriptDir, 'launch.command');
+        if (!staged.handoffDir) addGitExclude(workspaceDir, '/launch.command');
         const pathPrefix = helperDirs.length ? `export PATH=${shellQuote(helperDirs.join(path.delimiter))}:"$PATH"\n` : '';
         const script = [
           '#!/bin/sh',
           pathPrefix.trimEnd(),
-          `export SLIVERBACK_DAEMON_URL=${shellQuote(childEnv.SLIVERBACK_DAEMON_URL)}`,
+          // Terminal starts with the person's own environment: carry over the daemon, store and owner.
+          ...['DAEMON_URL', 'HOME', 'AUTH_HOME', 'CONTAINER', 'PROFILE'].map((name) => `SLIVERBACK_${name}`)
+            .filter((name) => childEnv[name]).map((name) => `export ${name}=${shellQuote(childEnv[name])}`),
           `cd ${shellQuote(spec.cwd)} || exit 1`,
           `exec ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`,
           '',

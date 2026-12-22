@@ -68,14 +68,19 @@ test('detectInstalledAgents keeps { agents, installed, recommended } and adds vi
 
 test('buildSafeLaunchSpec builds plain argv for CLI and desktop agents', () => {
   const ws = tmp('sb-handoff-ws-');
-  const cli = (id) => buildSafeLaunchSpec({ agent: { id, cliPath: `/bin/${id}` }, workspaceDir: ws, prompt: 'do it; rm -rf /', extraArgs: ['--x'] });
-  assert.deepEqual(cli('claude-code').args, ['--add-dir', ws, '--x', 'do it; rm -rf /']);
+  const cli = (id, bin = id) => buildSafeLaunchSpec({ agent: { id, cliPath: `/bin/${bin}` }, workspaceDir: ws, prompt: 'do it; rm -rf /', extraArgs: ['--x'] });
+  assert.deepEqual(cli('claude-code').args, ['--x', 'do it; rm -rf /'], 'no --add-dir: it would swallow the prompt');
   assert.deepEqual(cli('codex').args, ['--cd', ws, '--x', 'do it; rm -rf /']);
-  assert.deepEqual(cli('antigravity').args, [ws, '--prompt', 'do it; rm -rf /', '--x']);
+  assert.deepEqual(cli('antigravity', 'agy').args, ['--add-dir', ws, '--x', '--prompt-interactive', 'do it; rm -rf /']);
   assert.deepEqual(cli('aider').args, ['--x', '--message', 'do it; rm -rf /']);
   assert.deepEqual(cli('cursor').args, [ws, '--x']);
   const mac = buildSafeLaunchSpec({ agent: { id: 'claude-code', desktopPath: '/Applications/Claude.app' }, workspaceDir: ws, platform: 'darwin' });
-  assert.deepEqual([mac.command, ...mac.args, mac.launchMode], ['open', '-a', '/Applications/Claude.app', ws, 'desktop']);
+  assert.deepEqual([mac.command, ...mac.args, mac.launchMode],
+    ['open', '-a', '/Applications/Claude.app', `claude://code/new?folder=${encodeURIComponent(ws)}`, 'desktop']);
+  const codexApp = buildSafeLaunchSpec({ agent: { id: 'codex', desktopPath: '/usr/bin/codex-desktop' }, workspaceDir: ws, platform: 'linux', prompt: 'a & b' });
+  assert.deepEqual([codexApp.command, ...codexApp.args], ['xdg-open', `codex://threads/new?prompt=a%20%26%20b&path=${encodeURIComponent(ws)}`]);
+  const other = buildSafeLaunchSpec({ agent: { id: 'antigravity', desktopPath: '/Applications/Antigravity.app' }, workspaceDir: ws, platform: 'darwin', prompt: 'x' });
+  assert.deepEqual([other.args, other.deepLink], [['-a', '/Applications/Antigravity.app', ws], undefined], 'no documented link: open the folder');
   const entry = path.join(ws, 'x.desktop');
   fs.writeFileSync(entry, '[Desktop Entry]\nExec="/opt/X App/x" --flag %U\n');
   const linux = buildSafeLaunchSpec({ agent: { id: 'cursor', desktopPath: entry }, workspaceDir: ws, platform: 'linux' });
@@ -111,6 +116,12 @@ test('prepareAgentHandoffWorkspace: root mode keeps the legacy shape; targetDir/
   assert.deepEqual(noTask.plannedFiles, ['CLAUDE.md']);
   assert.equal(noTask.taskPath, null);
   assert.equal(fs.existsSync(path.join(dir, 'b')), false);
+
+  assert.equal(prepareAgentHandoffWorkspace({ targetDir: dir, siteKey: 'ex' }).handoffDir, null, 'generated notes are replaced in place');
+  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '# Mine\n');
+  const own = prepareAgentHandoffWorkspace({ targetDir: dir, siteKey: 'ex', task: 'T' });
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), '# Mine\n', 'a person’s own CLAUDE.md is kept');
+  assert.ok(own.claudeMdPath.includes('.sliverback-handoff') && fs.existsSync(own.claudeMdPath));
 
   assert.equal(prepareAgentHandoffWorkspace({}).error, 'missing_workspace_dir');
   const root = tmp('sb-handoff-root-');
