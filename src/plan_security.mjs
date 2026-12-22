@@ -852,6 +852,7 @@ function verifyJsAstSecurity(
       // Any node leads back to the document and window: `el.ownerDocument.cookie`.
       if (prop === 'ownerDocument' || prop === 'contentDocument') return 'document';
       if (prop === 'defaultView' || prop === 'contentWindow') return 'window';
+      if (prop === 'constructor') return 'constructor';
       if (!obj || !prop) return null;
       if (GLOBAL_ROOT_NAMES.has(obj)) {
         if (prop === 'document') return 'document';
@@ -884,7 +885,15 @@ function verifyJsAstSecurity(
       return resolveRootAlias(node.expression);
     }
     if (node.type === 'CallExpression' && fetchIndirection(node) === 'bind') return 'fetch';
+    if (node.type === 'CallExpression' && constructorIndirection(node) === 'bind') return 'constructor';
     return null;
+  }
+
+  // 'call' / 'apply' / 'bind' on some value's `.constructor`; else null.
+  function constructorIndirection(node) {
+    if (node.callee?.type !== 'MemberExpression' && node.callee?.type !== 'OptionalMemberExpression') return null;
+    const prop = getMemberPropName(node.callee);
+    return ['call', 'apply', 'bind'].includes(prop) && resolveRootAlias(node.callee.object) === 'constructor' ? prop : null;
   }
 
   // 'call' / 'apply' / 'bind' for `fetch.call(...)`, `window.fetch.apply(...)`, ...; else null.
@@ -1219,6 +1228,7 @@ function verifyJsAstSecurity(
         keyName = foldConfusables(String(prop.key.value));
       }
       const localName = prop.value?.type === 'Identifier' ? foldConfusables(prop.value.name) : null;
+      if (keyName === 'constructor' && localName) aliasEnv.set(localName, 'constructor');
 
       if (initAlias === 'document' && (keyName === 'cookie' || keyName === 'cookieStore' || keyName === 'write' || keyName === 'writeln')) {
         flagSensitivePropAccess('document', keyName, true);
@@ -1483,6 +1493,14 @@ function verifyJsAstSecurity(
         if (mProp === 'eval') {
           addViolation('code_exec', 'eval_gadget', field, 'AST blocked .eval() call');
         }
+      }
+
+      // A class cannot be called without `new`, so calling a stored `.constructor` is the Function gadget:
+      // `const K = f.constructor; K('code')()`. Comparing it or `new K(...)` is ordinary code.
+      const indirect = node.type !== 'NewExpression' && constructorIndirection(node);
+      const direct = node.callee?.type === 'MemberExpression' || node.callee?.type === 'OptionalMemberExpression';
+      if (node.type !== 'NewExpression' && ((calleeAlias === 'constructor' && !direct) || indirect === 'call' || indirect === 'apply')) {
+        addViolation('code_exec', 'new_function_gadget', field, 'AST blocked calling a stored .constructor (dynamic code execution gadget)');
       }
 
       // 5d. setTimeout / setInterval with string / template / dynamic decode first arg

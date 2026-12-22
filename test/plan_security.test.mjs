@@ -415,3 +415,17 @@ test('code nested too deeply to analyze is refused, not skipped', () => {
     assert.ok(res.violations.some((v) => v.code === 'unanalyzable_js_depth'), `${n} terms: ${res.summary}`);
   }
 });
+
+test('calling a stored .constructor is refused; ordinary uses of .constructor are not', () => {
+  const hook = (replace) => verifyPlanSecurity({
+    action: 'apply_plan', policy: 'readonly', source_hooks: [{ virtual_path: 'src/a.js', find: 'x', replace }],
+  }, {});
+  for (const code of ["const K=f.constructor;K('a')();", "let K;K=f.constructor;K('a')();", "const {constructor:K}=f;K('a')();",
+    "f.constructor.call(null,'a')();", "f.constructor.apply(null,['a'])();", "f.constructor.bind(null)('a')();", "(0,f.constructor)('a')();"]) {
+    assert.ok(hook(code).violations.some((v) => v.code === 'new_function_gadget'), code);
+  }
+  for (const code of ['log(x.constructor.name);', 'if(o.constructor===Object){}', 'const C=this.constructor;C.count++;const y=new C(1);',
+    'class B extends A{constructor(){super()}}', 'const {constructor}=this;constructor.count++;', 'this.constructor.create(1);']) {
+    assert.equal(hook(code).safe, true, `${code} ${hook(code).summary}`);
+  }
+});
