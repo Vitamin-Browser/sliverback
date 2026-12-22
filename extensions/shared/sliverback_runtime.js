@@ -2907,6 +2907,28 @@
     };
   }
 
+  const UX_OVERLAY_HOST = ':not(html):not(body):not(article):not(main):not([role="main"])';
+  const UX_OVERLAY_SELECTOR = [
+    'ghcc-consent', 'cookie-consent', 'cookie-consent-link',
+    '#ghcc', '#global-cookie-message', '#moz-consent-banner', '#siteNotice',
+    '#onetrust-consent-sdk', '#onetrust-banner-sdk', '#onetrust-pc-sdk', '.onetrust-pc-dark-filter',
+    '#CybotCookiebotDialog', '#CybotCookiebotDialogBodyUnderlay', '#cookie-law-info-bar', '#cookie-law-info-again',
+    '[id^="sp_message_container"]', '#qc-cmp2-container', '.qc-cmp2-container',
+    '#truste-consent-track', '#consent_blackbar', '#didomi-host', '#usercentrics-root', '#iubenda-cs-banner',
+    '.osano-cm-window', '#osano-cm-dialog',
+    '.govuk-cookie-banner', '.gem-c-cookie-banner', '.moz-consent-banner', '.consent-banner',
+    '#cookie-banner', '.cookie-banner', '#cookieBanner', '.cc-banner', '#cc-banner', '.cc-window',
+    '.artdeco-global-alert--cookie_consent',
+    '[data-module="cookie-banner"]', '[data-testid="consent-banner"]', '[aria-label="Cookie Banner"]',
+    '[data-component="ad-slot"]', '[data-testid="ad-unit"]', '[data-testid="dotcom-interstitial"]',
+    '.adsbygoogle', 'ins.adsbygoogle', '[id^="div-gpt-ad"]', '[id^="google_ads_"]',
+    '.ad-slot', '[class*="ad-slot"]', '[class*="AdSlot"]', '.ds-ad-slot', '.dfp-slot',
+    '#intercom-container', '.intercom-lightweight-app', '#hubspot-messages-iframe-container',
+    '#credential_picker_container', '#dux-privacy',
+    `[class*="cookie-banner" i]${UX_OVERLAY_HOST}`, `[id*="cookie-banner" i]${UX_OVERLAY_HOST}`,
+    `[class*="consent-banner" i]${UX_OVERLAY_HOST}`, `[id*="consent-banner" i]${UX_OVERLAY_HOST}`,
+  ].join(',');
+
   function runVisualHealthAudit(opts = {}) {
     const maxSamples = Math.max(10, Math.min(120, Number(opts.maxSamples) || 60));
     const parseRgba = (str) => {
@@ -2976,7 +2998,27 @@
     const zeroMatchSelectors = Object.keys(state.diagnostics.selectorMatches)
       .filter((s) => state.diagnostics.selectorMatches[s] === 0);
     const errors = (state.diagnostics.errors || []).slice(-6);
-    const ok = horizontalOverflowPx <= 4 && !invertHackDetected && contrastFailures.length === 0 && errors.length === 0;
+    const htmlStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+    const scrollLocked = htmlStyle.overflow === 'hidden' || htmlStyle.overflowY === 'hidden'
+      || Boolean(bodyStyle && (bodyStyle.overflow === 'hidden' || bodyStyle.overflowY === 'hidden'
+        || (document.body && document.body.style.height === '100vh')));
+    const contentRoot = document.querySelector('article, main, [role="main"]');
+    const contentRootHidden = Boolean(contentRoot && (getComputedStyle(contentRoot).display === 'none'
+      || getComputedStyle(contentRoot).visibility === 'hidden'));
+    const visibleOverlays = [];
+    try {
+      for (const el of document.querySelectorAll(UX_OVERLAY_SELECTOR)) {
+        if (visibleOverlays.length >= 8) break;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        visibleOverlays.push(el.id ? `#${el.id}` : (el.getAttribute('data-testid') || el.tagName.toLowerCase()));
+      }
+    } catch {}
+    const ok = horizontalOverflowPx <= 4 && !invertHackDetected && contrastFailures.length === 0 && errors.length === 0
+      && !contentRootHidden && !(scrollLocked && visibleOverlays.length);
     return {
       ok,
       needs_visual_repair: !ok,
@@ -2985,6 +3027,9 @@
       contrast_failure_count: contrastFailures.length,
       contrast_failures: contrastFailures,
       zero_match_selectors: zeroMatchSelectors.slice(0, 8),
+      scroll_locked: scrollLocked,
+      content_root_hidden: contentRootHidden,
+      visible_overlays: visibleOverlays,
       errors,
     };
   }
@@ -3002,6 +3047,7 @@
       'rule_removal',
       'selector_telemetry',
       'visual_health_audit',
+      'ux_hygiene',
       'navigation_wait_for',
     ],
     state,
@@ -3118,5 +3164,118 @@
     }
   }
 
+  function installUxHygiene() {
+    const cfg = global.__SLIVERBACK_CONFIG__ || {};
+    if (cfg.uxDiet === false) return;
+    if (typeof document === 'undefined') return;
+    if (typeof document.addEventListener !== 'function' || typeof document.createElement !== 'function') return;
+    if (typeof document.querySelector !== 'function') return;
+
+    const hideOne = (node) => {
+      if (!(node instanceof Element)) return;
+      const tag = String(node.tagName || '').toLowerCase();
+      if (tag === 'html' || tag === 'body' || tag === 'article' || tag === 'main' || node.getAttribute('role') === 'main') return;
+      let match = false;
+      try { match = node.matches(UX_OVERLAY_SELECTOR); } catch { match = false; }
+      if (!match) return;
+      node.setAttribute('hidden', '');
+      node.setAttribute('data-sliverback-ux-hidden', '1');
+      if (node.style && typeof node.style.setProperty === 'function') node.style.setProperty('display', 'none', 'important');
+    };
+
+    const overlayNodes = () => {
+      try { return Array.from(document.querySelectorAll(UX_OVERLAY_SELECTOR)); } catch { return []; }
+    };
+
+    const overlayPresent = () => overlayNodes().length > 0;
+
+    const overlayVisible = () => overlayNodes().some((el) => {
+      try {
+        const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05)) return false;
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 1, height: 1 };
+        return rect.width >= 2 && rect.height >= 2;
+      } catch { return false; }
+    });
+
+    const scrollLocked = () => {
+      try {
+        const html = document.documentElement;
+        const body = document.body;
+        const computed = typeof getComputedStyle === 'function' ? getComputedStyle : null;
+        return Boolean(
+          (html && (html.style?.overflow === 'hidden' || (computed && computed(html).overflowY === 'hidden')))
+          || (body && (body.style?.overflow === 'hidden' || (computed && computed(body).overflowY === 'hidden') || body.style?.height === '100vh'))
+        );
+      } catch { return false; }
+    };
+
+    const unlockScroll = () => {
+      try {
+        if (!document.body || !overlayPresent()) return;
+        const html = document.documentElement;
+        const body = document.body;
+        const computed = typeof getComputedStyle === 'function' ? getComputedStyle : null;
+        if (html && html.style && (html.style.overflow === 'hidden' || (computed && computed(html).overflowY === 'hidden'))) {
+          html.style.setProperty('overflow', 'auto', 'important');
+        }
+        if (body.style && (body.style.overflow === 'hidden' || (computed && computed(body).overflowY === 'hidden'))) {
+          body.style.setProperty('overflow', 'auto', 'important');
+        }
+        if (body.style && body.style.height === '100vh') {
+          body.style.removeProperty('height');
+          if (body.style.position === 'static') body.style.removeProperty('position');
+        }
+      } catch {}
+    };
+
+    const hideOverlays = (root) => {
+      if (!root) return;
+      if (root instanceof Element) hideOne(root);
+      if (root.querySelectorAll) {
+        try {
+          for (const node of root.querySelectorAll(UX_OVERLAY_SELECTOR)) hideOne(node);
+        } catch {}
+      }
+      unlockScroll();
+    };
+
+    const keepScroll = (event) => { if (overlayVisible() || (overlayPresent() && scrollLocked())) event.stopImmediatePropagation(); };
+
+    const ensureStyle = () => {
+      const host = document.head || document.documentElement;
+      if (!host || typeof host.appendChild !== 'function') return;
+      if (typeof document.getElementById === 'function' && document.getElementById('sliverback-ux-hygiene')) return;
+      const style = document.createElement('style');
+      style.id = 'sliverback-ux-hygiene';
+      style.textContent = `${UX_OVERLAY_SELECTOR}{display:none!important;visibility:hidden!important;pointer-events:none!important}`;
+      host.appendChild(style);
+    };
+
+    const start = () => {
+      try {
+        ensureStyle();
+        hideOverlays(document);
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+          const obs = new MutationObserver((records) => {
+            for (const rec of records) {
+              if (rec.type === 'attributes') unlockScroll();
+              for (const node of rec.addedNodes || []) hideOverlays(node);
+            }
+          });
+          obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+        }
+      } catch {}
+    };
+
+    try {
+      document.addEventListener('wheel', keepScroll, true);
+      document.addEventListener('touchmove', keepScroll, true);
+      if (document.documentElement) start();
+      else document.addEventListener('DOMContentLoaded', start, { once: true });
+    } catch {}
+  }
+
   bootstrapPrePlan();
+  try { installUxHygiene(); } catch {}
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -60,6 +60,9 @@ test('1. Cross-origin CDN asset subdomain matching, capture, live Chrome overrid
   assert.equal(isAllowedAssetOrigin('https://cdn.example.com/bundle.js', 'https://app.example.com/'), true);
   assert.equal(isAllowedAssetOrigin('https://static.example.co.uk/app.css', 'https://shop.example.co.uk/'), true);
   assert.equal(isAllowedAssetOrigin('https://www.googletagmanager.com/gtag/js', 'https://app.example.com/'), false);
+  assert.equal(isAllowedAssetOrigin('https://www.tiktok.com/app.js', 'https://shop.tiktok.com/'), true);
+  assert.equal(isAllowedAssetOrigin('https://js.hubspot.com/forms.js', 'https://app.hubspot.com/'), true);
+  assert.equal(isAllowedAssetOrigin('https://www.tiktok.com/analytics.js', 'https://app.example.com/'), false);
   assert.equal(isAllowedAssetOrigin('https://evil.attacker.org/x.js', 'https://app.example.com/'), false);
   assert.equal(isAllowedAssetOrigin('https://d123.cloudfront.net/main.js', 'https://app.example.com/', {
     includeHosts: ['*.cloudfront.net'],

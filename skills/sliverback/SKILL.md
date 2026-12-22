@@ -35,9 +35,10 @@ sliverback push -m "Describe the change"
 2. **Keep edits surgical when possible**: Editing existing functions/modules triggers **Mode A (Surgical Reverse-Mapped Splice)**, leaving untouched production code byte-for-byte identical. Creating new files or adding imports triggers **Mode B (ESM Rebundle + WASM Hot-Swap)**.
 3. **Prefer CSS or `src/inline_*.js` edits on SSR apps**: CSS-only pushes hot-swap `<link rel="stylesheet">` tags in place with zero reload (preserving SPA state). Editing `src/inline_*.js` without modifying `index.html` splices into fresh live server HTML, keeping fresh per-request CSP nonces and `__NEXT_DATA__` intact.
 4. **Never ignore Mode C pre-push rejections**: Every push runs strict `@babel/parser` syntax checks, cross-chunk collision checks, and a static AST security scan (blocking newly introduced `document.cookie` exfiltration, unknown remote `<script>` injection, or `eval`). Read the exact `file:line:col` diagnostic, fix it, and push again.
-5. **Verify visually & check console logs**: Run `sliverback verify` (inspect `consoleErrors` / `pageErrors`), `sliverback diff --out-dir ./diff` (inspect `before.png`, `after.png`, `diff.png`), and `sliverback logs --json` after pushing.
-6. **Sync upstream deploys when drift appears**: If `sliverback status` reports `REDEPLOYED` drift, run `sliverback pull` to fetch the latest live deploy and 3-way AST rebase your commits.
-7. **Reverting is instant**:
+5. **Verify visually & check console logs**: Run `sliverback verify` (inspect `consoleErrors` / `pageErrors`), `sliverback diff --out-dir ./diff` (inspect `before.png`, `after.png`, `diff.png`), and `sliverback logs --json` after pushing. Confirm the content root stays visible and the page can still scroll.
+6. **Look at the live page, then edit**: Ground selectors in the settled DOM and screenshot. Keep mixed first-party modules; hide overlays, stub missing vendor APIs, and undo scroll lock. Spare `article`/`main`. Keep boot-critical SDKs. A rewrite cannot restore HTML the server omitted.
+7. **Sync upstream deploys when drift appears**: If `sliverback status` reports `REDEPLOYED` drift, run `sliverback pull` to fetch the latest live deploy and 3-way AST rebase your commits.
+8. **Reverting is instant**:
    - `sliverback rollback-publication` steps back through the publication stack (up to upstream).
    - `sliverback toggle --off` pauses all overrides for the current site without losing commits.
    - `git revert HEAD && git push origin main` reverts cleanly via Git history.

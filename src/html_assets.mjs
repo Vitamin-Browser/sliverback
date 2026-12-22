@@ -55,9 +55,23 @@ export function getRegistrableDomain(hostname) {
   return lastTwo;
 }
 
-function isKnownTrackerHost(hostname) {
+export function isKnownTrackerHost(hostname) {
   const h = String(hostname || '').toLowerCase();
   return KNOWN_TRACKER_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
+}
+
+/** True when `assetUrl` is a third-party tracker relative to `pageUrl`. */
+export function isThirdPartyTracker(assetUrl, pageUrl) {
+  try {
+    const asset = new URL(assetUrl, pageUrl);
+    const page = new URL(pageUrl);
+    if (!isKnownTrackerHost(asset.hostname)) return false;
+    const pageSite = getRegistrableDomain(page.hostname);
+    const assetSite = getRegistrableDomain(asset.hostname);
+    return Boolean(pageSite && assetSite && pageSite !== assetSite);
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeHostPattern(raw) {
@@ -95,8 +109,8 @@ export function matchesHostPattern(urlObj, rawPattern) {
  * Allows:
  *   1. Exact same origin (`asset.origin === page.origin`)
  *   2. Explicit `--include-hosts` entries (supports exact host, `host:port`, `*.cdn.example.com`, or full origin)
- *   3. Same-site sibling subdomains (e.g. `app.example.com` <-> `cdn.example.com`) when `includeSubdomains` is true,
- *      excluding common third-party analytics/ad tracker domains.
+ *   3. Same-site sibling subdomains (e.g. `app.example.com` <-> `cdn.example.com`) when `includeSubdomains` is true.
+ *      A site's own registrable domain stays even when that domain is also on the tracker list.
  */
 export function isAllowedAssetOrigin(assetUrl, pageUrl, { includeHosts = [], includeSubdomains = true } = {}) {
   let asset;
@@ -115,9 +129,11 @@ export function isAllowedAssetOrigin(assetUrl, pageUrl, { includeHosts = [], inc
     if (matchesHostPattern(asset, pat)) return true;
   }
 
-  if (includeSubdomains && !isKnownTrackerHost(asset.hostname)) {
+  if (includeSubdomains) {
     const pageSite = getRegistrableDomain(page.hostname);
     const assetSite = getRegistrableDomain(asset.hostname);
+    // A site's own sibling hosts stay, even when that registrable domain is also on the tracker list
+    // (`tiktok.com`, `hubspot.com`). Tracker skipping applies only to third-party hosts.
     if (pageSite && assetSite && pageSite === assetSite) return true;
   }
 

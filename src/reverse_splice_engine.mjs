@@ -229,6 +229,13 @@ export function buildSymbolTableAndAgentsMd({
     '- Do **not** manually edit `.sliverback/symbol_table.json` — Sliverback uses it automatically to reverse-map your edits back into the production bundle.',
     '- **Preserve existing function arity & positional parameters**: Athelas may infer placeholder names for previously unused minified parameters (e.g., `_arg2`, `opt`, `flag`). Use the existing positional parameter directly — never append extra positional parameters or stall asking to rename it.',
     '- New local variables/helpers you introduce are preserved safely without colliding with existing minified names.',
+    '- Look at the live page first (`sliverback screenshot`, `sliverback verify`, console logs). Captured HTML and healed `src/` can miss overlays that scripts insert after load.',
+    '- Keep mixed first-party modules the page needs to boot. Hide the overlay, stub a missing vendor API, and restore scrolling instead of deleting a module that also contains overlay or flag logic.',
+    '- When hiding an overlay, leave `article`, `main`, and `[role="main"]` visible. A hide selector that matches a content root will hide the page itself.',
+    '- After hiding an overlay, check that `html`/`body` can scroll. CSS hide alone can leave overflow locked and wheel events blocked.',
+    '- Keep maps, players, visible embeds, and boot-critical SDKs such as `flags-*.js`, `secsdk_runtime_bundler`, and `webmssdk`. Drop remote flag-config fetches and third-party trackers.',
+    '- A client edit cannot restore HTML the server omitted. If the live page only has a lede, say so.',
+    '- Verify behavior after reload: content still visible, scrolling works, and a later script insertion did not put the overlay back.',
     '',
     '## How to Test & Deploy Your Edits Live',
     ...(hasDistLayout

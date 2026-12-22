@@ -29,4 +29,5 @@ export * from './plan_security.mjs';
 export * from './plan_contract.mjs';
 export * from './rule_store.mjs';
 export * from './runtime_bridge.mjs';
+export * from './ux_hygiene.mjs';
 export * from './source_hooks.mjs';

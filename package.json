@@ -37,6 +37,7 @@
     "./merge": "./src/ast_three_way_merge.mjs",
     "./prenamer": "./src/deterministic_prenamer.mjs",
     "./html": "./src/html_assets.mjs",
+    "./ux-hygiene": "./src/ux_hygiene.mjs",
     "./source-hooks": "./src/source_hooks.mjs",
     "./plan-contract": "./src/plan_contract.mjs",
     "./plan-security": "./src/plan_security.mjs",
