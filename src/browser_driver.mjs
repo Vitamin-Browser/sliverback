@@ -497,7 +497,7 @@ function createWorkspaceFileReader(workspaceDir) {
     const candidates = [];
     if (mappedRel) candidates.push(mappedRel);
     if (pathname === '/' || pathname === '') {
-      candidates.push('index.html');
+      candidates.push('dist/index.html', 'index.html');
     } else {
       const trimmed = pathname.replace(/^\/+/, '');
       candidates.push(trimmed);

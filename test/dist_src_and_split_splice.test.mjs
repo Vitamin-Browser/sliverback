@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { captureSiteSnapshot, loadSnapshotFiles } from '../src/sliverback_store.mjs';
+import { captureSiteSnapshot, createImmutableSnapshotRevision, loadSnapshotFiles, materializeAndPublishPush } from '../src/sliverback_store.mjs';
+import { createSliverbackDaemon, spliceInlineScriptsIntoLiveHtml } from '../src/sliverback_daemon.mjs';
 import { integrateAgentPush } from '../src/reverse_splice_engine.mjs';
 import { skeletonMountedSite, healMountedSite } from '../src/sourcemedic_bridge.mjs';
 
@@ -270,4 +271,77 @@ test('skeletonMountedSite persists .sliverback/module_plan.json and healMountedS
   } finally {
     await fs.rm(storeDir, { recursive: true, force: true });
   }
+});
+
+// Inline scripts have no URL of their own: an edit is delivered in the page they came in.
+async function inlineSite(t) {
+  const storeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sliverback-inline-dist-'));
+  t.after(() => fs.rm(storeDir, { recursive: true, force: true }));
+  const url = 'https://inline.example/';
+  const body = 'function a(x){return x+1;}function b(y){return y*2;}window.original=true;';
+  const snap = await captureSiteSnapshot(url, {
+    storeDir, useChrome: false, layout: 'dist_src',
+    privilegedSnapshot: {
+      browser: 'vitamin-chromagnon', layout: 'dist_src',
+      html: `<!doctype html><html><head><title>t</title></head><body><script>window.first=1;</script><script nonce="old">${body}</script></body></html>`,
+      scripts: [{ inline: true, code: 'window.first=1;' }, { inline: true, code: body }],
+    },
+  });
+  assert.equal(snap.ok, true);
+  const daemon = createSliverbackDaemon({ port: 0, storeDir });
+  t.after(() => daemon.stop());
+  const { port, token } = await daemon.start();
+  // What the browser shows: today's page, with the edits the daemon hands it for this address.
+  const served = async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/override?url=${encodeURIComponent(url)}`, { headers: { 'X-Sliverback-Token': token } });
+    const override = await res.json();
+    assert.equal(override.inlinePatches?.length, 1, `delivered as a splice, not as a frozen page: ${JSON.stringify(override)}`);
+    return spliceInlineScriptsIntoLiveHtml(`<!doctype html><title>today</title><script>window.first=1;</script><script nonce="fresh">${body}</script>`, override.inlinePatches);
+  };
+  const override = async () => (await fetch(`http://127.0.0.1:${port}/v1/override?url=${encodeURIComponent(url)}`, { headers: { 'X-Sliverback-Token': token } })).text();
+  return { storeDir, url, body, siteKey: snap.siteKey, rev: snap.rev, served, override };
+}
+
+test('dist_src layout: an edited inline script is published as a splice into the live page', async (t) => {
+  const s = await inlineSite(t);
+  const files = loadSnapshotFiles(s.siteKey, s.rev, s.storeDir);
+  const push = await materializeAndPublishPush(s.siteKey,
+    { ...files, 'dist/inline_1.js': files['dist/inline_1.js'].replace('window.original', 'window.edited') }, { storeDir: s.storeDir, baseRev: s.rev });
+  assert.equal(push.ok, true, JSON.stringify(push));
+  assert.deepEqual(push.changed_urls, [s.url]);
+  const manifest = JSON.parse(await fs.readFile(push.override_file, 'utf8'));
+  assert.match(manifest.overrides[s.url].body, /window\.edited=true/);
+  assert.match(manifest.overrides[s.url].body, /window\.first=1/);
+  const text = await s.served();
+  assert.match(text, /window\.edited=true/);
+  assert.match(text, /<title>today<\/title>.*nonce="fresh"/);
+});
+
+test('dist_src layout: an edit to a module recovered from an inline script reaches the page', async (t) => {
+  const s = await inlineSite(t);
+  const mod = 'function b(y) {\n  return y * 2;\n}\n';
+  const next = createImmutableSnapshotRevision(s.siteKey, { 'src/a.js': 'function a(x) {\n  return x + 1;\n}\n', 'src/b.js': mod }, {
+    storeDir: s.storeDir,
+    manifestsByPath: Object.fromEntries(['src/a.js', 'src/b.js'].map((p) => [p, { bindings: {}, parent_virtual_path: 'dist/inline_1.js', heal_status: 'healed' }])),
+  });
+  assert.equal(next.ok, true, JSON.stringify(next));
+  const files = loadSnapshotFiles(s.siteKey, next.rev, s.storeDir);
+  const push = await materializeAndPublishPush(s.siteKey, { ...files, 'src/b.js': mod.replace('* 2', '* 50') }, { storeDir: s.storeDir, baseRev: next.rev });
+  assert.equal(push.ok, true, JSON.stringify(push));
+  assert.deepEqual(push.changed_urls, [s.url]);
+  const text = await s.served();
+  assert.match(text, /y\s*\*\s*50/);
+  assert.match(text, /window\.original\s*=\s*true/, 'the rest of the script is kept');
+});
+
+test('dist_src layout: a new module and an inline edit published together both reach the page', async (t) => {
+  const s = await inlineSite(t);
+  const files = loadSnapshotFiles(s.siteKey, s.rev, s.storeDir);
+  const push = await materializeAndPublishPush(s.siteKey, { ...files,
+    'dist/inline_1.js': files['dist/inline_1.js'].replace('window.original', 'window.edited'),
+    'src/extra.js': 'window.extraModule = "added";\n' }, { storeDir: s.storeDir, baseRev: s.rev });
+  assert.equal(push.ok, true, JSON.stringify(push));
+  const served = await s.override();
+  assert.match(served, /window\.edited/);
+  assert.match(served, /extraModule/);
 });

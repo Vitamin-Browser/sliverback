@@ -1043,32 +1043,73 @@ export function runPrePushVerificationGate({ baseFiles = {}, editedFiles = {}, a
   };
 }
 
-function mergeInlineScripts(baseFiles, editedFiles, fileEntries, globalRev) {
-  const index = JSON.parse(baseFiles['.sliverback/inline_scripts.json'] || '{}');
-  for (const [file, text] of Object.entries(editedFiles)) {
-    if (/^src\/inline_\d+\.js$/.test(file) && text !== baseFiles[file] && !Object.hasOwn(index, file)) {
-      throw new Error(`The captured top document has no matching inline slot for ${file}.`);
+/** Where a snapshot keeps the captured page: `dist/index.html` in the dist/src layout, else `index.html`. */
+export function pageDocumentPath(files) {
+  return typeof files?.['dist/index.html'] === 'string' ? 'dist/index.html' : 'index.html';
+}
+
+const isPageDocument = (vp) => vp === 'index.html' || vp === 'dist/index.html';
+
+// A module recovered from a bundle is renamed by its own entry on top of the bundle's.
+function splitModuleEntry(parentEntry, modEntry) {
+  const merged = { ...parentEntry, ...modEntry };
+  for (const side of ['forward', 'reverse']) {
+    merged[side] = {};
+    for (const kind of ['bindings', 'prop_renames', 'classes']) {
+      merged[side][kind] = { ...(parentEntry[side]?.[kind] || {}), ...(modEntry[side]?.[kind] || {}) };
     }
   }
-  const edits = Object.entries(index).filter(([file]) => editedFiles[file] !== baseFiles[file]);
-  const html = editedFiles['index.html'];
+  return merged;
+}
+
+/** The captured page with every edited inline script, or edited module recovered from one, put back in its slot. */
+function mergeInlineScripts(baseFiles, editedFiles, fileEntries, globalRev) {
+  const index = JSON.parse(baseFiles['.sliverback/inline_scripts.json'] || '{}');
+  const modulesByScript = new Map(); // inline script -> edited modules recovered from it
+  for (const [file, text] of Object.entries(editedFiles)) {
+    if (text === baseFiles[file]) continue;
+    if (/^(?:src|dist)\/inline_\d+\.js$/.test(file) && !Object.hasOwn(index, file) && !fileEntries[file]?.parent_virtual_path) {
+      throw new Error(`The captured top document has no matching inline slot for ${file}.`);
+    }
+    const parent = fileEntries[file]?.parent_virtual_path;
+    if (parent && Object.hasOwn(index, parent) && BROWSER_JS_RE.test(file)) {
+      modulesByScript.set(parent, [...(modulesByScript.get(parent) || []), file]);
+    }
+  }
+  const doc = pageDocumentPath(baseFiles);
+  const edits = Object.entries(index).filter(([file]) => editedFiles[file] !== baseFiles[file] || modulesByScript.has(file));
+  const html = editedFiles[doc];
   if (!edits.length) return html;
-  if (typeof html !== 'string') throw new Error('Inline edits require index.html.');
-  const original = getHtmlAssets(baseFiles['index.html']).scripts;
+  if (typeof html !== 'string') throw new Error(`Inline edits require ${doc}.`);
+  const original = getHtmlAssets(baseFiles[doc]).scripts;
   const current = getHtmlAssets(html).scripts;
   const replacements = edits.map(([file, ordinal]) => {
     const slot = current[ordinal];
     if (!slot || slot.src !== undefined || slot.code !== original[ordinal]?.code) {
-      throw new Error(`The inline script slot for ${file} changed in index.html. Resolve the overlapping edits before pushing.`);
+      throw new Error(`The inline script slot for ${file} changed in ${doc}. Resolve the overlapping edits before pushing.`);
     }
-    let code;
+    let code = slot.code;
+    let at = file;
     try {
-      code = reverseMapEditedJs(editedFiles[file] || '', fileEntries[file] || {}, globalRev, {
-        baseCode: typeof baseFiles[file] === 'string' ? baseFiles[file] : null, file,
-      }).code;
+      if (editedFiles[file] !== baseFiles[file]) {
+        code = reverseMapEditedJs(editedFiles[file] || '', fileEntries[file] || {}, globalRev, {
+          baseCode: typeof baseFiles[file] === 'string' ? baseFiles[file] : null, file,
+        }).code;
+      }
+      for (const mod of modulesByScript.get(file) || []) {
+        at = mod;
+        const { spliced } = spliceChangedJsAsset({
+          vPath: mod, base: baseFiles[mod] || '', edited: editedFiles[mod], raw: code,
+          fEntry: splitModuleEntry(fileEntries[file] || {}, fileEntries[mod]), globalRev,
+        });
+        if (spliced.strategy === 'whole_asset_reverse_mapped' && !isOnlySplitModule(fileEntries, mod)) {
+          throw new SourcePositionError(splitSpliceHint(mod, file), { kind: 'split_module_not_spliceable' });
+        }
+        code = spliced.code;
+      }
     } catch (err) {
       const e = asPositionError(err, 'reverse_map_error');
-      throw Object.assign(new Error(`${file}:${e.line}:${e.col}: ${e.message}`), { file, line: e.line, col: e.col, kind: e.kind });
+      throw Object.assign(new Error(`${at}:${e.line}:${e.col}: ${e.message}`), { file: at, line: e.line, col: e.col, kind: e.kind });
     }
     return { ...slot, replacement: code.replace(/<\/script/gi, '<\\/script') };
   });
@@ -1110,7 +1151,7 @@ function resolveWorkspaceImport(fromFile, spec, files) {
 function jsAssetsInLoadOrder(assetMap, html) {
   const entries = Object.entries(assetMap || {});
   const js = entries.filter(([, vp]) => BROWSER_JS_RE.test(vp));
-  const pageUrl = entries.find(([, vp]) => vp === 'index.html')?.[0] || '';
+  const pageUrl = entries.find(([, vp]) => isPageDocument(vp))?.[0] || '';
   const ordered = [];
   if (typeof html === 'string') {
     let scripts = [];
@@ -1270,6 +1311,7 @@ export async function integrateAgentPush({
   const orphanNewModules = addedNewJsFiles.filter((p) => !importedByWorkspace.has(p) && !assetPaths.has(p) && !splitModulePaths.has(p)).sort();
 
   const needsModeB = addedNewJsFiles.length > 0 || editedWasmFiles.length > 0 || bundleTargets.size > 0;
+  const doc = pageDocumentPath(baseFiles);
   let indexHtml;
   try {
     indexHtml = mergeInlineScripts(baseFiles, editedFiles, fileEntries, globalRev);
@@ -1278,7 +1320,7 @@ export async function integrateAgentPush({
       ok: false,
       rejected: true,
       mode: 'inline_script_conflict',
-      gate: { diagnostics: [{ file: error.file || 'index.html', kind: error.kind || 'inline_script_conflict', line: error.line || 0, col: error.col || 0, message: error.message }] },
+      gate: { diagnostics: [{ file: error.file || doc, kind: error.kind || 'inline_script_conflict', line: error.line || 0, col: error.col || 0, message: error.message }] },
     };
   }
 
@@ -1298,7 +1340,7 @@ export async function integrateAgentPush({
   const mode = needsModeB ? 'mode_b_esm_rebundle' : 'mode_a_surgical_splice';
 
   for (const [assetUrl, vPath] of Object.entries(assetMap || {})) {
-    const editedContent = vPath === 'index.html' ? indexHtml : editedFiles[vPath];
+    const editedContent = vPath === doc ? indexHtml : editedFiles[vPath];
     if (typeof editedContent !== 'string') continue;
     const isChanged = editedContent !== baseFiles[vPath];
     const contentType = contentTypeFor(vPath);
@@ -1372,20 +1414,7 @@ export async function integrateAgentPush({
       let modEdited = editedFiles[modPath];
       const modBase = typeof baseFiles[modPath] === 'string' ? baseFiles[modPath] : '';
       const modEntry = fileEntries[modPath] || {};
-      const mergedEntry = {
-        ...parentEntry,
-        ...modEntry,
-        forward: {
-          bindings: { ...(parentEntry.forward?.bindings || {}), ...(modEntry.forward?.bindings || {}) },
-          prop_renames: { ...(parentEntry.forward?.prop_renames || {}), ...(modEntry.forward?.prop_renames || {}) },
-          classes: { ...(parentEntry.forward?.classes || {}), ...(modEntry.forward?.classes || {}) },
-        },
-        reverse: {
-          bindings: { ...(parentEntry.reverse?.bindings || {}), ...(modEntry.reverse?.bindings || {}) },
-          prop_renames: { ...(parentEntry.reverse?.prop_renames || {}), ...(modEntry.reverse?.prop_renames || {}) },
-          classes: { ...(parentEntry.reverse?.classes || {}), ...(modEntry.reverse?.classes || {}) },
-        },
-      };
+      const mergedEntry = splitModuleEntry(parentEntry, modEntry);
       if (bundleTargets.has(modPath)) {
         const bundled = await bundleEntrySource({
           contents: modEdited,
@@ -1493,11 +1522,11 @@ export async function integrateAgentPush({
       };
       spliceReports.push({ assetUrl: hostUrl, virtualPath: hostPath, strategy: 'append_new_modules', modules: orphanNewModules, splicedUnits: orphanNewModules.length });
     } else {
-      const pageEntry = Object.entries(assetMap || {}).find(([, vp]) => vp === 'index.html');
+      const pageEntry = Object.entries(assetMap || {}).find(([, vp]) => vp === doc);
       if (pageEntry && typeof indexHtml === 'string') {
         const tag = `<script>${bundled.code.replace(/<\/script/gi, '<\\/script')}</script>`;
         const body = /<\/body>/i.test(indexHtml) ? indexHtml.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${tag}</body>`) : indexHtml + tag;
-        urlOverrides[pageEntry[0]] = { virtualPath: 'index.html', body, contentType: contentTypeFor('index.html'), changed: true, integrationMode: 'mode_b_esm_rebundle' };
+        urlOverrides[pageEntry[0]] = { virtualPath: doc, body, contentType: contentTypeFor(doc), changed: true, integrationMode: 'mode_b_esm_rebundle' };
       }
     }
   }

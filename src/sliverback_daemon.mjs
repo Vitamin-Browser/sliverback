@@ -58,7 +58,7 @@ import {
 } from './daemon_plugins.mjs';
 import { extractOriginsFromAssetMap, getHtmlAssets } from './html_assets.mjs';
 import { healMountedSite, resolveSourceMedicConfig, skeletonMountedSite } from './sourcemedic_bridge.mjs';
-import { isOnlySplitModule, reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
+import { isOnlySplitModule, pageDocumentPath, reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
 import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
 import { runHeadlessAgentSession, validateSessionUrl } from './browser_driver.mjs';
 import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
@@ -207,7 +207,7 @@ export function validatePreviewRelPath(rawPath) {
 /** Candidate workspace paths for a request URL that has no `asset_map` entry (files new in a preview). */
 function previewPathCandidates(target, siteUrl) {
   const clean = target.pathname.replace(/^\/+/, '');
-  if (!clean || target.href === siteUrl) return ['index.html'];
+  if (!clean || target.href === siteUrl) return ['index.html', 'dist/index.html'];
   const out = [clean];
   if (clean.endsWith('/')) out.push(`${clean}index.html`);
   if (/\.css$/i.test(clean)) out.push(`styles/${clean}`, path.posix.basename(clean));
@@ -649,9 +649,10 @@ export function createSliverbackDaemon({
         // Compare with the snapshot the publication was made from: after a later re-capture, the newest
         // upstream HTML differs from the published workspace without any user edit.
         let baseSnapFiles = hist.last_push_base_rev ? loadSnapshotFiles(siteKey, hist.last_push_base_rev, ownerDir) : {};
-        if (typeof baseSnapFiles['index.html'] !== 'string' && hist.latest_upstream) {
+        if (typeof baseSnapFiles[pageDocumentPath(baseSnapFiles)] !== 'string' && hist.latest_upstream) {
           baseSnapFiles = loadSnapshotFiles(siteKey, hist.latest_upstream, ownerDir);
         }
+        const doc = pageDocumentPath(baseSnapFiles);
         try { capturedAssetMap = JSON.parse(baseSnapFiles['.sliverback/asset_map.json']) || capturedAssetMap; } catch {}
         const inlineSlotsPath = pubWs ? path.join(pubWs, '.sliverback', 'inline_scripts.json') : '';
         let inlineSlots = null;
@@ -663,23 +664,29 @@ export function createSliverbackDaemon({
         let hasDirectHtmlEdit = false;
         const editedInlineIndices = [];
         if (pubWs && inlineSlots && typeof inlineSlots === 'object') {
-          const wsHtmlPath = path.join(pubWs, 'index.html');
+          const wsHtmlPath = path.join(pubWs, doc);
           const wsHtml = fs.existsSync(wsHtmlPath) ? fs.readFileSync(wsHtmlPath, 'utf8') : null;
-          hasDirectHtmlEdit = wsHtml !== null && typeof baseSnapFiles['index.html'] === 'string' && wsHtml !== baseSnapFiles['index.html'];
+          hasDirectHtmlEdit = wsHtml !== null && typeof baseSnapFiles[doc] === 'string' && wsHtml !== baseSnapFiles[doc];
           if (!hasDirectHtmlEdit) {
             // The integrated HTML override holds the reverse-mapped (production-named)
             // inline bodies at the same slot positions as the captured document.
             const docEntry = ovMap?.[hist.url];
             const integratedScripts = typeof docEntry?.body === 'string' ? getHtmlAssets(docEntry.body).scripts : [];
+            // A new module added to the page as its own tag has no slot in the live page: serve the document.
+            if (integratedScripts.length > getHtmlAssets(baseSnapFiles[doc] || '').scripts.length) hasDirectHtmlEdit = true;
             for (const [relPath, slotMeta] of Object.entries(inlineSlots)) {
               const wsFile = path.join(pubWs, relPath);
               if (!fs.existsSync(wsFile)) continue;
               const wsBody = fs.readFileSync(wsFile, 'utf8');
               const slotIdx = Number.isInteger(slotMeta) ? slotMeta : slotMeta?.index;
-              if (wsBody === baseSnapFiles[relPath] || !Number.isInteger(slotIdx)) continue;
-              const wire = inlineSlotToOrdinal(baseSnapFiles['index.html'], slotIdx);
+              if (!Number.isInteger(slotIdx)) continue;
+              const wire = inlineSlotToOrdinal(baseSnapFiles[doc], slotIdx);
               if (!wire) continue;
               const integrated = integratedScripts[slotIdx];
+              // Also changed when the edit was made in a module recovered from this script.
+              const viaModule = docEntry?.changed !== false && integrated?.src === undefined &&
+                typeof integrated?.code === 'string' && integrated.code !== wire.originalBody;
+              if (wsBody === baseSnapFiles[relPath] && !viaModule) continue;
               const body = integrated && integrated.src === undefined ? integrated.code : wsBody;
               editedInlineIndices.push({ index: wire.ordinal, body, originalBody: wire.originalBody });
             }
@@ -694,7 +701,7 @@ export function createSliverbackDaemon({
           if (entry.changed === false && !(isHtml && wasmShim)) continue;
           // If this HTML override was synthesized ONLY from edited inline scripts, deliver it as a
           // nonce-preserving, SSR-hydration-safe live splice instead of freezing stale HTML!
-          const isDocUrl = assetUrl === hist.url && virtualPath === 'index.html';
+          const isDocUrl = assetUrl === hist.url && virtualPath === doc;
           if (isDocUrl && !hasDirectHtmlEdit && editedInlineIndices.length > 0 && siteOrigin) {
             for (const patch of editedInlineIndices) addInlinePatch(siteOrigin, patch.index, patch.body, patch.originalBody);
             continue;
@@ -2007,7 +2014,7 @@ export function createSliverbackDaemon({
     const splitByParent = new Map();
     const notPreviewable = []; // split modules whose edit can't be spliced into their bundle
     for (const [rel, content] of cleaned) {
-      const assetUrl = pathToUrl[rel] || (rel === 'index.html' ? hist.url : '');
+      const assetUrl = pathToUrl[rel] || (rel === pageDocumentPath(baseFiles) ? hist.url : '');
       if (content === liveContent(rel)) {
         unchanged++;
         if (assetUrl) delete overrides[assetUrl];

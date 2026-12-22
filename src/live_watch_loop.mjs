@@ -89,10 +89,11 @@ export function workspaceScriptOrder(root) {
   let assetMap = {};
   try { assetMap = JSON.parse(fs.readFileSync(path.join(root, '.sliverback', 'asset_map.json'), 'utf8')); } catch {}
   const entries = Object.entries(assetMap || {});
-  const pageUrl = entries.find(([, vp]) => vp === 'index.html')?.[0] || '';
+  const doc = fs.existsSync(path.join(root, 'dist', 'index.html')) ? 'dist/index.html' : 'index.html';
+  const pageUrl = entries.find(([, vp]) => vp === doc)?.[0] || '';
   const byUrl = new Map(entries);
   try {
-    const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    const html = fs.readFileSync(path.join(root, doc), 'utf8');
     for (const m of html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
       const src = m[1] ?? m[2] ?? m[3];
       let vp = byUrl.get(src);
