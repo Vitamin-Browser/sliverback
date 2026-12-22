@@ -1156,6 +1156,18 @@ function spliceChangedJsAsset({ vPath, base, edited, raw, fEntry, globalRev }) {
   return { revRes, spliced };
 }
 
+/** True when `modPath` is the only source file recovered from its parent bundle, i.e. it is the whole bundle. */
+export function isOnlySplitModule(fileEntries, modPath) {
+  const self = fileEntries?.[modPath];
+  return !Object.entries(fileEntries || {}).some(([rel, entry]) => rel !== modPath && entry && (
+    (self?.parent_asset_url && entry.parent_asset_url === self.parent_asset_url) ||
+    (self?.parent_virtual_path && entry.parent_virtual_path === self.parent_virtual_path)));
+}
+
+function splitSpliceHint(modPath, parentVPath) {
+  return `This edit to ${modPath} can't be located inside the shipped bundle ${parentVPath} (its code is nested in a wrapper, or top-level statements were removed, moved or changed). Edit ${parentVPath} directly instead.`;
+}
+
 function rejection(mode, file, err) {
   const e = asPositionError(err, 'reverse_map_error');
   return {
@@ -1392,6 +1404,10 @@ export async function integrateAgentPush({
         result = spliceChangedJsAsset({ vPath: modPath, base: modBase, edited: modEdited, raw: currentBundle, fEntry: mergedEntry, globalRev });
       } catch (err) {
         return rejection('mode_a_reverse_map_failed', modPath, err);
+      }
+      if (result.spliced.strategy === 'whole_asset_reverse_mapped' && !isOnlySplitModule(fileEntries, modPath)) {
+        // `code` is this module alone here: serving it as the bundle would drop every other module.
+        return rejection('mode_a_split_splice_failed', modPath, new SourcePositionError(splitSpliceHint(modPath, parentVPath), { kind: 'split_module_not_spliceable' }));
       }
       currentBundle = result.spliced.code;
       totalSplicedUnits += result.spliced.splicedUnits || 0;

@@ -281,7 +281,7 @@
    * Splice edited inline `<script>` bodies into live server HTML. `inlinePatches[i].index` is the
    * 0-based inline ordinal (see `findInlineScriptSlots`); when `originalBody` is a string the script
    * whose body === originalBody wins (robust against SSR pages that add/remove inline scripts per
-   * request) and the ordinal is the fallback. Only script bodies change: every tag attribute
+   * request) and the ordinal is the fallback (none for a patch marked `exactOnly`). Only script bodies change: every tag attribute
    * (per-request CSP `nonce`, `id`, `type`) and the rest of the live page (SSR payloads, CSRF meta
    * tags) stay as served. `findInlineScripts(html)` may supply the slots from a real HTML parser.
    */
@@ -293,14 +293,20 @@
     const slots = findInlineScripts(src);
     const used = new Set();
     const edits = [];
-    for (const p of patches) {
-      let slot = -1;
-      if (typeof p.originalBody === 'string') slot = slots.findIndex((sc, i) => !used.has(i) && sc.code === p.originalBody);
-      if (slot < 0 && p.index < slots.length && !used.has(p.index)) slot = p.index;
-      if (slot < 0) continue;
+    const apply = (p, slot) => {
       used.add(slot);
       // `</script` inside the new body would end the element early.
       edits.push({ start: slots[slot].start, end: slots[slot].end, body: p.body.replace(/<\/script/gi, '<\\/script') });
+    };
+    // Exact matches first, so one patch's ordinal fallback can't take another patch's script.
+    const unmatched = patches.filter((p) => {
+      const slot = typeof p.originalBody === 'string'
+        ? slots.findIndex((sc, i) => !used.has(i) && sc.code === p.originalBody) : -1;
+      if (slot >= 0) apply(p, slot);
+      return slot < 0;
+    });
+    for (const p of unmatched) {
+      if (!p.exactOnly && p.index < slots.length && !used.has(p.index)) apply(p, p.index);
     }
     let out = src;
     for (const e of edits.sort((a, b) => b.start - a.start)) out = out.slice(0, e.start) + e.body + out.slice(e.end);
@@ -315,19 +321,23 @@
   const META_CSP_RE = /<meta\b[^>]*\bhttp-equiv\s*=\s*(["']?)content-security-policy(?:-report-only)?\1[^>]*>/gi;
   const SRI_TAG_RE = new RegExp(`<(script|link)\\b(${ATTRS})>`, 'gi');
 
-  // Does the `src`/`href` of a tag refer to one of the overridden URLs (directly, by path, or by
-  // bundler-hash stem after an upstream redeploy)?
-  function refMatchesUrls(ref, targets, hashStems) {
+  // Does the `src`/`href` of a tag refer to one of the overridden URLs (by path, ignoring the query, or
+  // by bundler-hash stem after an upstream redeploy)? The page URL is unknown here, so a relative ref
+  // matches on whole trailing path segments.
+  const REF_BASE = 'https://ref.invalid';
+  function refMatchesUrls(ref, targets) {
+    const raw = ref.trim().replace(/&amp;/gi, '&');
+    let parsed;
+    try { parsed = new URL(raw, REF_BASE); } catch { return targets.includes(raw); }
+    const absolute = parsed.origin !== REF_BASE;
+    const rooted = raw.startsWith('/');
+    const refPath = normalizeBundlerHashPath(parsed.pathname);
     return targets.some((u) => {
-      if (ref === u || u.endsWith(ref) || ref.endsWith(u)) return true;
-      try {
-        const refPath = ref.split('?')[0].split('#')[0];
-        if (new URL(u).pathname === refPath) return true;
-        const stem = normalizeBundlerHashPath(refPath);
-        return stem !== refPath && hashStems.some((t) => t.endsWith(stem));
-      } catch {
-        return false;
-      }
+      let target;
+      try { target = new URL(u); } catch { return raw === u || raw.endsWith(u) || u.endsWith(raw); }
+      const path = normalizeBundlerHashPath(target.pathname);
+      if (absolute) return parsed.host === target.host && path === refPath;
+      return rooted ? path === refPath : refPath !== '/' && path.endsWith(refPath);
     });
   }
 
@@ -348,11 +358,10 @@
     }
     const targets = [...(modifiedUrls || [])].filter(Boolean).map(String);
     if (!targets.length) return out;
-    const hashStems = targets.map(normalizeBundlerHashUrl).filter(Boolean);
     return out.replace(SRI_TAG_RE, (full, tag, attrText) => {
       const attrs = parseTagAttrs(attrText);
       const ref = attrs.get('src') || attrs.get('href');
-      if (!ref || !refMatchesUrls(ref, targets, hashStems)) return full;
+      if (!ref || !refMatchesUrls(ref, targets)) return full;
       return `<${tag}${stripIntegrityAttributes(attrText)}>`;
     });
   }

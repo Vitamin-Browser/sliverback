@@ -58,7 +58,7 @@ import {
 } from './daemon_plugins.mjs';
 import { extractOriginsFromAssetMap, getHtmlAssets } from './html_assets.mjs';
 import { healMountedSite, resolveSourceMedicConfig, skeletonMountedSite } from './sourcemedic_bridge.mjs';
-import { reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
+import { isOnlySplitModule, reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
 import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
 import { runHeadlessAgentSession, validateSessionUrl } from './browser_driver.mjs';
 import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
@@ -589,7 +589,7 @@ export function createSliverbackDaemon({
   }
 
   function emptyIndex() {
-    return { overridesByUrl: new Map(), modifiedOrigins: new Map(), inlinePatchesByOrigin: new Map(), previewFiles: [] };
+    return { overridesByUrl: new Map(), modifiedOrigins: new Map(), inlinePatchesByOrigin: new Map(), previewFiles: [], capturedAssets: new Set() };
   }
 
   function mergeIndexes(indexes) {
@@ -604,12 +604,13 @@ export function createSliverbackDaemon({
         if (!out.inlinePatchesByOrigin.has(o)) out.inlinePatchesByOrigin.set(o, []);
         const list = out.inlinePatchesByOrigin.get(o);
         for (const p of patches) {
-          const i = list.findIndex((x) => x.index === p.index);
+          const i = list.findIndex((x) => x.index === p.index && x.pageUrl === p.pageUrl);
           if (i >= 0) list[i] = p;
           else list.push(p);
         }
       }
       out.previewFiles.push(...idx.previewFiles);
+      for (const u of idx.capturedAssets) out.capturedAssets.add(u);
     }
     return out;
   }
@@ -631,12 +632,13 @@ export function createSliverbackDaemon({
       if (!originStr || !Number.isInteger(index) || typeof body !== 'string') return;
       if (!idx.inlinePatchesByOrigin.has(originStr)) idx.inlinePatchesByOrigin.set(originStr, []);
       const list = idx.inlinePatchesByOrigin.get(originStr);
-      const patch = typeof originalBody === 'string' ? { index, body, originalBody } : { index, body };
+      const patch = { index, body, ...(typeof originalBody === 'string' ? { originalBody } : {}), pageUrl: hist.url || '' };
       const existingIdx = list.findIndex((p) => p.index === index);
       if (existingIdx >= 0) list[existingIdx] = patch;
       else list.push(patch);
     };
 
+    let capturedAssetMap = hist.asset_map || {};
     try {
       const manifest = readPublicationManifest(siteDir, hist);
       if (manifest) {
@@ -644,7 +646,13 @@ export function createSliverbackDaemon({
         const rev = manifest.rev || hist.latest_live_push || null;
         const wasmShim = typeof manifest.wasm_hotswap === 'string' && manifest.wasm_hotswap ? manifest.wasm_hotswap : null;
         const pubWs = pubPaths?.workspace;
-        const baseSnapFiles = hist.latest_upstream ? loadSnapshotFiles(siteKey, hist.latest_upstream, ownerDir) : {};
+        // Compare with the snapshot the publication was made from: after a later re-capture, the newest
+        // upstream HTML differs from the published workspace without any user edit.
+        let baseSnapFiles = hist.last_push_base_rev ? loadSnapshotFiles(siteKey, hist.last_push_base_rev, ownerDir) : {};
+        if (typeof baseSnapFiles['index.html'] !== 'string' && hist.latest_upstream) {
+          baseSnapFiles = loadSnapshotFiles(siteKey, hist.latest_upstream, ownerDir);
+        }
+        try { capturedAssetMap = JSON.parse(baseSnapFiles['.sliverback/asset_map.json']) || capturedAssetMap; } catch {}
         const inlineSlotsPath = pubWs ? path.join(pubWs, '.sliverback', 'inline_scripts.json') : '';
         let inlineSlots = null;
         try {
@@ -710,6 +718,8 @@ export function createSliverbackDaemon({
       }
     } catch {}
 
+    for (const u of Object.keys(capturedAssetMap)) idx.capturedAssets.add(u.split(/[?#]/)[0]);
+
     // Overlay ephemeral working-tree preview (`sliverback watch`) on top of committed overrides
     const preview = ephemeralPreviews.get(siteKeyOf(ownerDir, siteKey));
     if (preview) {
@@ -762,8 +772,15 @@ export function createSliverbackDaemon({
     return { ...merged, sourcemapsByUrl, sites };
   }
 
+  function isSamePage(pageUrl, target) {
+    try {
+      const page = new URL(pageUrl);
+      return page.origin === target.origin && page.pathname.replace(/\/+$/, '') === target.pathname.replace(/\/+$/, '');
+    } catch { return false; }
+  }
+
   function lookupInIndex(index, targetUrl) {
-    const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin, previewFiles } = index;
+    const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin, previewFiles, capturedAssets } = index;
     if (overridesByUrl.has(targetUrl)) return overridesByUrl.get(targetUrl);
 
     // Tier 2: Match ignoring query string / fragment (for cache-busted JS/CSS assets only —
@@ -802,7 +819,10 @@ export function createSliverbackDaemon({
 
     // Tier 4: Content-hash-resilient stem match (survives upstream bundler hash rotations!)
     const targetHashStem = normalizeBundlerHashUrl(targetUrl);
-    if (targetHashStem) {
+    // ...but not onto another captured asset (`chunk-1a2b3c4d.js` / `chunk-9e8f7a6b.js` share a stem), nor
+    // when several captured assets share the stem and the renamed file could be any of them.
+    const sameStem = targetHashStem ? [...capturedAssets].filter((u) => normalizeBundlerHashUrl(u) === targetHashStem) : [];
+    if (targetHashStem && sameStem.length <= 1 && !capturedAssets.has(noQuery)) {
       for (const [u, entry] of overridesByUrl.entries()) {
         if (normalizeBundlerHashUrl(u) === targetHashStem) {
           return { ...entry, hashFallback: true, matchedFromUrl: u };
@@ -813,7 +833,11 @@ export function createSliverbackDaemon({
     // HTML document on a modified origin (needs SRI strip / nonce-safe inline splice)
     if (target) {
       const mods = modifiedOrigins.get(target.origin);
-      const inlinePatches = inlinePatchesByOrigin?.get(target.origin) || [];
+      // On other pages of the origin only a script identical to the captured one is patched: the ordinal
+      // fallback would replace whatever unrelated script sits at that position.
+      const inlinePatches = (inlinePatchesByOrigin?.get(target.origin) || [])
+        .filter((p) => typeof p.originalBody === 'string' || isSamePage(p.pageUrl, target))
+        .map(({ pageUrl, ...p }) => (isSamePage(pageUrl, target) ? p : { ...p, exactOnly: true }));
       if ((mods && mods.size) || inlinePatches.length) {
         return {
           passthroughHtmlSriStrip: true,
@@ -1292,11 +1316,18 @@ export function createSliverbackDaemon({
     // When `mergeDynamic: true` and the site already exists, retain previously captured scripts/styles
     // while adding any newly discovered lazy chunks from this route!
     let mergedPrivSnap = privSnap;
+    let prevSymbols = {};
+    const carriedManifests = {};
+    const readRawAsset = (hist, assetUrl) => {
+      const name = hist.raw_asset_paths?.[assetUrl];
+      try { return name ? fs.readFileSync(path.join(getSiteDir(parsed.siteKey, ownerDir), 'raw_assets', name), 'utf8') : null; } catch { return null; }
+    };
     if ((body.mergeDynamic || body.merge_dynamic) && privSnap) {
       const existingHist = loadSiteHistory(parsed.siteKey, ownerDir);
       if (existingHist?.latest_upstream) {
         const prevFiles = loadSnapshotFiles(parsed.siteKey, existingHist.latest_upstream, ownerDir);
         const prevAssetMap = existingHist.asset_map || {};
+        try { prevSymbols = JSON.parse(prevFiles['.sliverback/symbol_table.json']).files || {}; } catch {}
         const seenScriptUrls = new Set((privSnap.scripts || []).map((s) => s?.src || s?.url).filter(Boolean));
         const seenStyleUrls = new Set((privSnap.styles || []).map((s) => s?.url || s?.href).filter(Boolean));
         const extraScripts = [];
@@ -1305,7 +1336,13 @@ export function createSliverbackDaemon({
           const code = prevFiles[vp];
           if (typeof code !== 'string') continue;
           if (/\.(?:m|c)?js$/i.test(vp) && !seenScriptUrls.has(assetUrl)) {
-            extraScripts.push({ src: assetUrl, code });
+            // Capture from the shipped bytes (the workspace file is normalized / healed), keeping its names.
+            const raw = readRawAsset(existingHist, assetUrl);
+            extraScripts.push({ src: assetUrl, code: raw ?? code });
+            const known = prevSymbols[vp]?.forward;
+            if (raw !== null && known) {
+              carriedManifests[vp] = { ...known, provenance: prevSymbols[vp].provenance, formal_score: prevSymbols[vp].formal_score };
+            }
             seenScriptUrls.add(assetUrl);
           } else if (/\.css$/i.test(vp) && !seenStyleUrls.has(assetUrl)) {
             extraStyles.push({ url: assetUrl, code });
@@ -1320,6 +1357,20 @@ export function createSliverbackDaemon({
       }
     }
 
+    // A page captured from a patched browser reports the override bodies it ran. Those are the user's own
+    // edits, not a new upstream: put the shipped bytes back.
+    const patchedHist = mergedPrivSnap ? loadSiteHistory(parsed.siteKey, ownerDir) : null;
+    if (patchedHist) {
+      const active = loadAllActiveOverrides(ownerDir).sites.get(parsed.siteKey)?.index.overridesByUrl;
+      const unpatch = (list) => (list || []).map((asset) => {
+        const assetUrl = asset?.src || asset?.url || asset?.href;
+        const ov = assetUrl && typeof asset.code === 'string' ? active?.get(assetUrl) : null;
+        const raw = ov && ov.body === asset.code ? readRawAsset(patchedHist, assetUrl) : null;
+        return raw === null ? asset : { ...asset, code: raw };
+      });
+      mergedPrivSnap = { ...mergedPrivSnap, scripts: unpatch(mergedPrivSnap.scripts), styles: unpatch(mergedPrivSnap.styles) };
+    }
+
     const rawHosts = firstDefined(body.includeHosts, body.include_hosts);
     const includeHosts = Array.isArray(rawHosts)
       ? rawHosts.map((h) => String(h || '').trim()).filter(Boolean)
@@ -1331,7 +1382,7 @@ export function createSliverbackDaemon({
         useChrome,
         exploreLazy,
         privilegedSnapshot: mergedPrivSnap,
-        manifestsByPath: body.manifestsByPath || {},
+        manifestsByPath: { ...carriedManifests, ...(body.manifestsByPath || {}) },
         includeHosts,
         includeSubdomains: firstDefined(body.includeSubdomains, body.include_subdomains) !== false,
         layout: body.layout || mergedPrivSnap?.layout || 'auto',
@@ -1954,6 +2005,7 @@ export function createSliverbackDaemon({
     };
     let unchanged = 0;
     const splitByParent = new Map();
+    const notPreviewable = []; // split modules whose edit can't be spliced into their bundle
     for (const [rel, content] of cleaned) {
       const assetUrl = pathToUrl[rel] || (rel === 'index.html' ? hist.url : '');
       if (content === liveContent(rel)) {
@@ -1986,12 +2038,16 @@ export function createSliverbackDaemon({
           const revEdited = reverseMapEditedJs(m.content, { ...parentEntry, ...m.fMeta }, globalRev, { baseCode: m.base || null, file: m.rel });
           const revBase = m.base ? reverseMapEditedJs(m.base, { ...parentEntry, ...m.fMeta }, globalRev, { file: m.rel }).code : null;
           const sp = spliceIntoProductionBundle(curBundle, revEdited.code, { baseReverseMappedCode: revBase });
-          if (sp?.ok && typeof sp.code === 'string') curBundle = sp.code;
+          // A whole-asset result is this one module's code, not the bundle (see `integrateAgentPush`).
+          if (!sp?.ok || typeof sp.code !== 'string' ||
+              (sp.strategy === 'whole_asset_reverse_mapped' && !isOnlySplitModule(symFiles, m.rel))) okSplice = false;
+          else curBundle = sp.code;
         } catch {
           okSplice = false;
         }
       }
-      if (okSplice) {
+      if (!okSplice) notPreviewable.push(...mods.map((m) => m.rel));
+      else {
         overrides[parentUrl] = { body: curBundle, contentType: guessContentType(parentVp, parentUrl), virtualPath: parentVp };
       }
     }
@@ -2014,7 +2070,7 @@ export function createSliverbackDaemon({
       fileCount,
       updatedAt,
     }, { owner: ctx.owner });
-    return ctx.json(200, { ok: true, siteKey, overrideCount: previewUrls.length, fileCount, paths: preview.paths, unchanged, updatedAt });
+    return ctx.json(200, { ok: true, siteKey, overrideCount: previewUrls.length, fileCount, paths: preview.paths, unchanged, updatedAt, ...(notPreviewable.length ? { notPreviewable } : {}) });
   }
 
   async function hPreviewDelete(ctx) {
@@ -2133,7 +2189,7 @@ export function createSliverbackDaemon({
       includeSubdomains: body.includeSubdomains !== false,
     });
     if (result.ok) {
-      broadcast('site_captured', { siteKey, url: result.routeUrl, rev: result.rev, routeAdded: true });
+      broadcast('site_captured', { siteKey, url: result.routeUrl, rev: result.rev, routeAdded: true }, { owner: ctx.owner });
     }
     return ctx.json(result.ok ? 200 : 400, result);
   }

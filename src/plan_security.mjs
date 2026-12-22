@@ -90,18 +90,41 @@ export function foldConfusables(input) {
   return out;
 }
 
+// One pass over CSS tokens in which `/*` is not a comment (strings, unquoted `url(...)`), then comments.
+// An identifier may spell `url` with escapes, so it is matched as a whole and compared decoded.
+const CSS_COMMENT_SCAN_RE =
+  /"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?|\/\*[\s\S]*?(?:\*\/|$)|((?:[-\w\u0080-\uffff]|\\(?:[0-9a-fA-F]{1,6}\s?|[^\n0-9a-fA-F]))+)(\(\s*(?!["'\s])(?:\\[\s\S]|[^)\\])*\)?)?/g;
+
+function stripCssComments(css) {
+  let out = '';
+  let pos = 0;
+  CSS_COMMENT_SCAN_RE.lastIndex = 0;
+  for (let m; (m = CSS_COMMENT_SCAN_RE.exec(css));) {
+    let end = CSS_COMMENT_SCAN_RE.lastIndex;
+    if (m[2] !== undefined && decodeCssEscapes(m[1]).toLowerCase() !== 'url') {
+      end = m.index + m[1].length; // any other function: scan its arguments normally
+      CSS_COMMENT_SCAN_RE.lastIndex = end;
+    }
+    out += css.slice(pos, m.index);
+    if (!m[0].startsWith('/*')) out += css.slice(m.index, end);
+    pos = end;
+  }
+  return out + css.slice(pos);
+}
+
 /**
  * Decode CSS backslash hex escapes (e.g. `\75 rl(...)` -> `url(...)`) and strip CSS comments.
  */
 function normalizeCss(css) {
-  let s = String(css || '');
-  // Remove CSS block comments
-  s = s.replace(/\/\*[\s\S]*?\*\//g, '');
+  return foldConfusables(decodeCssEscapes(stripCssComments(String(css || ''))));
+}
+
+function decodeCssEscapes(s) {
   // Decode CSS escapes in one pass (CSS Syntax 4.3.7): `\HHHHHH` plus one optional whitespace, a
   // backslash-newline line continuation (dropped), and any other escaped character (`\/`, `\:`), which
   // the browser reads as the character itself. Decoding only hex escapes would let
   // `url("\/\/evil.example/")` pass as a same-origin path.
-  s = s.replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|([\s\S]))/g, (_, hex, newline, ch) => {
+  return s.replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|([\s\S]))/g, (_, hex, newline, ch) => {
     if (hex) {
       try {
         const cp = parseInt(hex, 16);
@@ -112,7 +135,6 @@ function normalizeCss(css) {
     if (newline) return '';
     return ch;
   });
-  return foldConfusables(s);
 }
 
 /**
@@ -617,6 +639,7 @@ function parseJsSnippetToAst(rawCode, { allowFragment = false, extraPlugins = []
         };
       }
     } catch (err) {
+      if (err instanceof RangeError) throw err; // Nested too deeply to read, which is not a syntax error.
       lastErr = String(err?.message || 'syntax_error');
     }
   }
@@ -634,6 +657,7 @@ function verifyJsAstSecurity(
     splicedSource = null,
     allowNonJsSyntax = false,
     syntaxPlugins = [],
+    preservedText = '',
   }
 ) {
   const allowFragment = /\.replace$/.test(String(field || '')) && String(field || '').includes('source_hooks');
@@ -712,6 +736,13 @@ function verifyJsAstSecurity(
       );
     }
     return;
+  }
+
+  // The `url` when it leaves the site and the hook didn't merely keep it from the code it replaces, else ''.
+  function newExternalUrl(url, opts = {}) {
+    const target = String(url || '').trim();
+    if (!target || (preservedText && preservedText.includes(target))) return '';
+    return isUrlAllowedForOrigin(target, allowedOrigin, opts).allowed ? '' : target;
   }
 
   const normalizedPolicy = String(policyMode || 'readonly').toLowerCase();
@@ -818,6 +849,9 @@ function verifyJsAstSecurity(
     if (node.type === 'MemberExpression' || node.type === 'OptionalMemberExpression') {
       const obj = resolveRootAlias(node.object);
       const prop = getMemberPropName(node);
+      // Any node leads back to the document and window: `el.ownerDocument.cookie`.
+      if (prop === 'ownerDocument' || prop === 'contentDocument') return 'document';
+      if (prop === 'defaultView' || prop === 'contentWindow') return 'window';
       if (!obj || !prop) return null;
       if (GLOBAL_ROOT_NAMES.has(obj)) {
         if (prop === 'document') return 'document';
@@ -849,7 +883,15 @@ function verifyJsAstSecurity(
     if (node.type === 'ChainExpression') {
       return resolveRootAlias(node.expression);
     }
+    if (node.type === 'CallExpression' && fetchIndirection(node) === 'bind') return 'fetch';
     return null;
+  }
+
+  // 'call' / 'apply' / 'bind' for `fetch.call(...)`, `window.fetch.apply(...)`, ...; else null.
+  function fetchIndirection(node) {
+    if (node.callee?.type !== 'MemberExpression' && node.callee?.type !== 'OptionalMemberExpression') return null;
+    const prop = getMemberPropName(node.callee);
+    return ['call', 'apply', 'bind'].includes(prop) && resolveRootAlias(node.callee.object) === 'fetch' ? prop : null;
   }
 
   function evalStaticNumber(node) {
@@ -1238,6 +1280,25 @@ function verifyJsAstSecurity(
       addViolation('code_exec', 'dynamic_import', field, 'AST blocked dynamic import() expression');
     }
 
+    // 1b. Static `import ... from 'https://...'` / `export ... from` run remote code just like import()
+    if (node.source && (node.type === 'ImportDeclaration' || node.type === 'ExportAllDeclaration' || node.type === 'ExportNamedDeclaration')) {
+      const spec = evalStaticString(node.source);
+      if (spec && /^\s*(?:https?:|data:|blob:|[\\/]{2})/i.test(spec) && newExternalUrl(spec)) {
+        addViolation('code_exec', 'external_static_import', field, `AST blocked import from ${spec.slice(0, 80)}`);
+      }
+    }
+
+    // 1c. CSS `url(https://...)` built in JS (`el.style.background = ...`, `insertRule(...)`) fetches like plan CSS does
+    if (node.type === 'TemplateLiteral' || node.type === 'BinaryExpression' ||
+        ((node.type === 'Literal' || node.type === 'StringLiteral') && typeof node.value === 'string')) {
+      const text = evalPartialStringPrefix(node);
+      for (const m of String(text || '').matchAll(/(?<![\w-])url\(\s*['"]?\s*((?:https?:|[\\/]{2})[^'")\s]*)/gi)) {
+        if (!newExternalUrl(m[1])) continue;
+        addViolation('css_exfil', 'css_external_url', field, `AST blocked external CSS url(${m[1].slice(0, 80)}) in code`);
+        break;
+      }
+    }
+
     // 2. Direct Identifier references to forbidden globals (skip declaration names & non-computed property keys)
     if (node.type === 'Identifier') {
       const isPropKey =
@@ -1334,6 +1395,13 @@ function verifyJsAstSecurity(
 
       if (node.left?.type === 'MemberExpression' || node.left?.type === 'OptionalMemberExpression') {
         const prop = getMemberPropName(node.left);
+        // Property counterparts of the setAttribute() check in 5g'
+        if (prop === 'srcset' || prop === 'poster' || prop === 'action' || prop === 'formAction') {
+          const urlPref = evalPartialStringPrefix(node.right) || '';
+          const candidates = prop === 'srcset' ? urlPref.split(',').map((part) => part.trim().split(/\s+/)[0]) : [urlPref];
+          const external = isDynamicDecodeExpr(node.right) ? '<decoded>' : candidates.find((c) => newExternalUrl(c, { allowDataSvg: true, allowBlob: true }));
+          if (external) addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external .${prop} assignment (${external.slice(0, 80)})`);
+        }
         if (prop === 'src' || prop === 'srcdoc') {
           if (isDynamicDecodeExpr(node.right)) {
             addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked dynamic-decoded .${prop} assignment`);
@@ -1443,8 +1511,10 @@ function verifyJsAstSecurity(
       }
 
       // 5f. fetch(...)
-      if (calleeAlias === 'fetch') {
-        const urlArg = args[0];
+      const viaFetch = fetchIndirection(node);
+      if (calleeAlias === 'fetch' || viaFetch) {
+        const fetchArgs = !viaFetch ? args : (viaFetch === 'apply' ? args[1]?.elements || [] : args.slice(1));
+        const urlArg = fetchArgs[0];
         if (urlArg) {
           if (isDynamicDecodeExpr(urlArg)) {
             addViolation('network_exfil', 'external_fetch', field, 'AST blocked fetch() with dynamic decoded URL');
@@ -1458,8 +1528,8 @@ function verifyJsAstSecurity(
             }
           }
         }
-        if (normalizedPolicy === 'readonly' && args[1]?.type === 'ObjectExpression') {
-          for (const prop of args[1].properties || []) {
+        if (normalizedPolicy === 'readonly' && fetchArgs[1]?.type === 'ObjectExpression') {
+          for (const prop of fetchArgs[1].properties || []) {
             if (prop.type !== 'Property' && prop.type !== 'ObjectProperty') continue;
             const k = !prop.computed && prop.key?.type === 'Identifier'
               ? prop.key.name.toLowerCase()
@@ -1625,7 +1695,7 @@ export function verifyPlanSecurity(
     }
 
     // Check @import rules
-    const importRe = /@import\s+(?:url\(\s*([^)]+?)\s*\)|(['"])([^'"]+)\2)/gi;
+    const importRe = /@import\s*(?:url\(\s*([^)]+?)\s*(?:\)|$)|(['"])([^'"]+)\2)/gi;
     let im;
     while ((im = importRe.exec(css)) !== null) {
       const target = (im[1] || im[3] || '').trim();
@@ -1636,7 +1706,8 @@ export function verifyPlanSecurity(
     }
 
     // Check all url(...) occurrences in CSS (background, background-image, mask-image, cursor, content, src, etc.)
-    const urlRe = /url\(\s*([^)]+?)\s*\)/gi;
+    // (the browser closes an unterminated `url(` at the end of the sheet and still fetches it)
+    const urlRe = /url\(\s*([^)]+?)\s*(?:\)|$)/gi;
     let um;
     const hasAttrExfilSelector = /\[(?:value|data-[a-z0-9_-]*token|data-[a-z0-9_-]*secret|csrf|nonce|auth)[*^$~|]?=/i.test(css);
     while ((um = urlRe.exec(css)) !== null) {
@@ -1662,10 +1733,10 @@ export function verifyPlanSecurity(
     }
 
     // Check image-set("https://...")
-    const imgSetRe = /image-set\(\s*([^)]+)\)/gi;
+    const imgSetRe = /image-set\(((?:"[^"]*"?|'[^']*'?|\([^)]*\)?|[^"'()])*)/gi;
     let ism;
     while ((ism = imgSetRe.exec(css)) !== null) {
-      for (const sm of ism[1].matchAll(/(['"])([^'"]+)\1/g)) {
+      for (const sm of ism[1].replace(/\btype\(\s*(?:"[^"]*"|'[^']*')\s*\)/gi, '').matchAll(/(['"])([^'"]+)\1/g)) {
         const check = isUrlAllowedForOrigin(sm[2], allowedOrigin, { allowDataSvg: true });
         if (!check.allowed) {
           addViolation('css_exfil', 'css_external_url', field, `External image-set(${sm[2]}) (${check.reason})`);
@@ -1782,16 +1853,24 @@ export function verifyPlanSecurity(
     const allowNonJsSyntax = Boolean(
       hookVp && /\.(?:html?|vue|svelte|scss|less|hbs|svg)$/i.test(hookVp)
     );
-    const astRes = verifyJsAstSecurity(value, {
-      field,
-      policyMode: normalizedPolicy,
-      allowedOrigin,
-      addViolation,
-      allowExistingStorage,
-      splicedSource,
-      allowNonJsSyntax,
-      syntaxPlugins,
-    });
+    let astRes = null;
+    try {
+      astRes = verifyJsAstSecurity(value, {
+        field,
+        policyMode: normalizedPolicy,
+        allowedOrigin,
+        addViolation,
+        allowExistingStorage,
+        splicedSource,
+        allowNonJsSyntax,
+        syntaxPlugins,
+        preservedText: typeof hookMeta?.hook?.find === 'string' ? hookMeta.hook.find : '',
+      });
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err;
+      // Nesting deep enough to exhaust the stack would otherwise be a way around the checks above.
+      addViolation('code_exec', 'unanalyzable_js_depth', field, 'JS is nested too deeply to verify');
+    }
 
     const code = normalizeJs(astRes?.commentFreeCode ?? value);
 
@@ -1868,6 +1947,19 @@ export function verifyPlanSecurity(
       if (!check.allowed) {
         addViolation('network_exfil', 'external_element_src', field, `External media/iframe URL ${im[1]}`);
       }
+    }
+
+    const preserved = typeof hookMeta?.hook?.find === 'string' ? hookMeta.hook.find : '';
+    for (const im of code.matchAll(/<(?:img|image|use|source|video|audio|track|input|form|button|object)\b[^>]*?[\s"'](?:src|srcset|href|xlink:href|poster|data|action|formaction)\s*=\s*\\?['"]?((?:https?:|\/\/)[^'">\s\\]+)/gi)) {
+      if (preserved.includes(im[1])) continue;
+      const check = isUrlAllowedForOrigin(im[1], allowedOrigin, { allowDataSvg: false });
+      if (!check.allowed) addViolation('network_exfil', 'external_element_src', field, `External media/form URL ${im[1]}`);
+    }
+    for (const [tag] of code.matchAll(/<meta\b[^>]*/gi)) {
+      const target = /\bhttp-equiv\s*=\s*\\?['"]?refresh\b/i.test(tag) && /\burl\s*=\s*['"]?((?:https?:|\/\/)[^'">\s\\]+)/i.exec(tag)?.[1];
+      if (!target || preserved.includes(target)) continue;
+      const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
+      if (!check.allowed) addViolation('network_exfil', 'navigation_exfil', field, `Meta refresh to external URL ${target}`);
     }
 
     // 2f. WebSocket('ws://...' / 'wss://...')

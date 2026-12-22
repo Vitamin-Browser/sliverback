@@ -5,7 +5,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createSliverbackDaemon } from '../src/sliverback_daemon.mjs';
-import { loadSiteHistory, loadSnapshotFiles, materializeAndPublishPush, resolveOwnerStoreDir } from '../src/sliverback_store.mjs';
+import {
+  captureAdditionalRoute, createImmutableSnapshotRevision, loadSiteHistory, loadSnapshotFiles, materializeAndPublishPush, resolveOwnerStoreDir, withSiteHistoryLock,
+} from '../src/sliverback_store.mjs';
+import { startWorkspaceWatch } from '../src/workspace_watcher.mjs';
 import { recordChange } from '../src/change_history.mjs';
 import { loadSourceMedic } from '../src/sourcemedic_bridge.mjs';
 
@@ -726,4 +729,175 @@ test('heal maps the whole page in ONE SourceMedic request (all scripts + page), 
   for (const f of ['src/app.js', 'src/vendor.js', 'src/chunk-3.js']) {
     assert.ok(healed.json.healedFiles.includes(f), `${f} healed (got ${healed.json.healedFiles})`);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Override lookup and capture correctness
+// ---------------------------------------------------------------------------------------------
+
+/** Capture `html` + `scripts` ({path: code}) of a page the way a browser would hand them over. */
+async function captureSnapshot(d, pageUrl, html, scripts = {}, extra = {}) {
+  const r = await d.call('/v1/capture', {
+    method: 'POST',
+    body: {
+      url: pageUrl,
+      privilegedSnapshot: { html, scripts: Object.entries(scripts).map(([p, code]) => ({ src: new URL(p, pageUrl).href, code })) },
+      ...extra,
+    },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  return r.json;
+}
+
+async function publishFiles(d, siteKey, edit) {
+  const files = loadSnapshotFiles(siteKey, loadSiteHistory(siteKey, d.storeDir).latest_upstream, d.storeDir);
+  edit(files);
+  const pub = await materializeAndPublishPush(siteKey, files, { storeDir: d.storeDir, daemonUrl: d.base, daemonToken: d.info.token });
+  assert.equal(pub.ok, true, JSON.stringify(pub));
+  return pub;
+}
+
+const lookup = (d, url) => d.call(`/v1/override?url=${encodeURIComponent(url)}`);
+const rawAsset = (d, siteKey, url) => fs.readFileSync(
+  path.join(d.storeDir, 'sites', siteKey, 'raw_assets', loadSiteHistory(siteKey, d.storeDir).raw_asset_paths[url]), 'utf8');
+
+test('the bundler-hash fallback never serves an edited chunk for a sibling chunk', async (t) => {
+  const d = await startDaemon(t);
+  const page = 'https://chunks.example/';
+  const html = '<html><body><script src="/chunk-3f9a1c2e.js"></script><script src="/chunk-9b8c7d6e.js"></script><script src="/app.1a2b3c4d.js"></script></body></html>';
+  const cap = await captureSnapshot(d, page, html, {
+    '/chunk-3f9a1c2e.js': 'window.one = 1;', '/chunk-9b8c7d6e.js': 'window.two = 2;', '/app.1a2b3c4d.js': 'window.app = 1;',
+  });
+  await publishFiles(d, cap.siteKey, (f) => {
+    f['src/chunk-3f9a1c2e.js'] = 'window.one = "edited";';
+    f['src/app.1a2b3c4d.js'] = 'window.app = "edited";';
+  });
+  assert.match((await lookup(d, `${page}chunk-3f9a1c2e.js`)).json.body, /edited/);
+  assert.equal((await lookup(d, `${page}chunk-9b8c7d6e.js`)).json.body, undefined, 'a captured sibling');
+  assert.equal((await lookup(d, `${page}chunk-5e6f7a8b.js`)).json.body, undefined, 'could be either chunk after a redeploy');
+  assert.equal((await lookup(d, `${page}app.9e8f7a6b.js`)).json.hashFallback, true, 'an unambiguous rename still matches');
+});
+
+test('inline-script edits stay on their page and survive an upstream re-capture as live splices', async (t) => {
+  const d = await startDaemon(t);
+  const page = 'https://inline.example/';
+  const htmlOf = (title) => `<html><head><title>${title}</title><script>window.boot = 1;</script></head><body></body></html>`;
+  const snap = (title) => d.call('/v1/capture', { method: 'POST', body: { url: page, privilegedSnapshot: {
+    html: htmlOf(title), scripts: [{ inline: true, code: 'window.boot = 1;' }],
+  } } });
+  const cap = (await snap('one')).json;
+  const files = loadSnapshotFiles(cap.siteKey, cap.rev, d.storeDir);
+  const inlineFile = Object.keys(files).find((f) => /^src\/inline/.test(f));
+  assert.ok(inlineFile, Object.keys(files).join());
+  await publishFiles(d, cap.siteKey, (f) => { f[inlineFile] = 'window.boot = "edited";'; });
+
+  const home = (await lookup(d, page)).json;
+  assert.equal(home.inlinePatches?.length, 1, JSON.stringify(home));
+  assert.ok(!home.inlinePatches[0].exactOnly);
+  const other = (await lookup(d, `${page}other`)).json;
+  assert.equal(other.inlinePatches?.[0]?.exactOnly, true, 'no ordinal fallback on another page');
+
+  assert.equal((await snap('two')).status, 200);
+  const after = (await lookup(d, page)).json;
+  assert.equal(after.body, undefined, 'the stale document must not be served whole');
+  assert.equal(after.inlinePatches?.length, 1);
+});
+
+test('mergeDynamic and re-capture keep the shipped bytes as raw assets, not healed or overridden code', async (t) => {
+  const d = await startDaemon(t);
+  const page = 'https://merge.example/';
+  const html = '<html><body><script src="/app.js"></script></body></html>';
+  const shipped = 'function a(b){return b+1}window.r=a(1);';
+  const cap = await captureSnapshot(d, page, html, { '/app.js': shipped });
+  const url = `${page}app.js`;
+  assert.notEqual(loadSnapshotFiles(cap.siteKey, cap.rev, d.storeDir)['src/app.js'], shipped, 'fixture: the workspace file is normalized');
+
+  await captureSnapshot(d, page, html, { '/lazy.js': 'window.lazy=1;' }, { mergeDynamic: true });
+  assert.equal(rawAsset(d, cap.siteKey, url), shipped);
+
+  await publishFiles(d, cap.siteKey, (f) => { f['src/app.js'] = f['src/app.js'].replace('+ 1', '+ 41'); });
+  const live = (await lookup(d, url)).json.body;
+  assert.match(live, /41/);
+  await captureSnapshot(d, page, html, { '/app.js': live });
+  assert.equal(rawAsset(d, cap.siteKey, url), shipped, 'the edit is not mistaken for a new upstream');
+});
+
+test('adding a route keeps healed source of assets it shares; a truncated raw asset is rewritten', async (t) => {
+  const origin = await startSite(t);
+  const d = await startDaemon(t);
+  const a = await capture(d, `${origin}/a`);
+  const healed = '// healed\nwindow.v = 1;\n';
+  assert.equal(createImmutableSnapshotRevision(a.siteKey, { 'src/shared.js': healed }, { storeDir: d.storeDir, captureMethod: 'sourcemedic_heal' }).ok, true);
+  const added = await captureAdditionalRoute(a.siteKey, `${origin}/b`, { storeDir: d.storeDir });
+  assert.equal(added.ok, true, JSON.stringify(added));
+  const files = loadSnapshotFiles(a.siteKey, added.rev, d.storeDir);
+  assert.ok(files['routes/b.html']);
+  assert.equal(files['src/shared.js'], healed);
+
+  const url = `${origin}/shared.js`;
+  const rawPath = path.join(d.storeDir, 'sites', a.siteKey, 'raw_assets', loadSiteHistory(a.siteKey, d.storeDir).raw_asset_paths[url]);
+  fs.writeFileSync(rawPath, '');
+  await capture(d, `${origin}/a`);
+  assert.equal(rawAsset(d, a.siteKey, url), 'window.v=1;\n');
+});
+
+test('preview does not replace a bundle with one of its split modules', async (t) => {
+  const d = await startDaemon(t);
+  const page = 'https://split.example/';
+  const raw = '(function(){function a(x){return x+1}function b(y){return y*2}window.o=a(b(1))})();';
+  const cap = await captureSnapshot(d, page, '<html><body><script src="/app.js"></script></body></html>', { '/app.js': raw }, { layout: 'dist_src' });
+  const manifest = { parent_asset_url: `${page}app.js`, parent_virtual_path: 'dist/app.js', heal_status: 'healed' };
+  const rev = createImmutableSnapshotRevision(cap.siteKey, {
+    'src/a.js': 'function a(x) {\n  return x + 1;\n}\n', 'src/b.js': 'function b(y) {\n  return y * 2;\n}\n',
+  }, { storeDir: d.storeDir, captureMethod: 'sourcemedic_heal', manifestsByPath: { 'src/a.js': manifest, 'src/b.js': manifest } });
+  assert.equal(rev.ok, true);
+  const res = await d.call('/v1/preview', { method: 'POST', body: { siteKey: cap.siteKey, files: { 'src/a.js': 'function a(x) {\n  return x + 9;\n}\n' } } });
+  assert.deepEqual(res.json.notPreviewable, ['src/a.js']);
+  assert.equal(res.json.overrideCount, 0);
+});
+
+test('a site lock released between the two lock calls reports a retryable 409, not ENOENT', (t) => {
+  const storeDir = tempStore(t);
+  const read = fs.readFileSync;
+  t.after(() => { fs.readFileSync = read; });
+  withSiteHistoryLock('https_lock_example', storeDir, () => {
+    fs.readFileSync = (file, ...rest) => {
+      if (String(file).includes('site-locks')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return read(file, ...rest);
+    };
+    assert.throws(() => withSiteHistoryLock('https_lock_example', storeDir, () => {}), { code: 'site_update_in_progress', statusCode: 409 });
+    fs.readFileSync = read;
+  });
+});
+
+test('watch: stop() clears the preview after an in-flight sync, and every request names the workspace owner', async (t) => {
+  const ws = tempStore(t);
+  fs.writeFileSync(path.join(ws, 'index.html'), '<h1>x</h1>');
+  const done = [];
+  let sawPost;
+  const posted = new Promise((r) => { sawPost = r; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === 'POST') sawPost();
+    setTimeout(() => {
+      done.push([req.method, req.headers['x-vitamin-container']]);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    }, req.method === 'POST' ? 150 : 0);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const before = process.env.SLIVERBACK_CONTAINER;
+  process.env.SLIVERBACK_CONTAINER = 'work';
+  t.after(() => {
+    if (before === undefined) delete process.env.SLIVERBACK_CONTAINER;
+    else process.env.SLIVERBACK_CONTAINER = before;
+    server.closeAllConnections?.();
+    server.close();
+  });
+  const watcher = startWorkspaceWatch({ workspaceDir: ws, siteKey: 'https_watch_example', daemonUrl: `http://127.0.0.1:${server.address().port}`, daemonToken: 'x', storeDir: tempStore(t) });
+  const sync = watcher.syncNow();
+  await posted;
+  await watcher.stop();
+  await sync;
+  assert.deepEqual(done, [['POST', 'work'], ['DELETE', 'work']]);
 });

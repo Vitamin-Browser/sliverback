@@ -104,6 +104,35 @@ test('integrateAgentPush destructively splices edited split healed src/ modules 
   }
 });
 
+test('a split module edit that cannot be located in its bundle is rejected, never served as the whole bundle', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'sliverback-split-iife-'));
+  try {
+    const assetUrl = 'https://demo.example/app.js';
+    const raw = '(function(){function a(x){return x+1;}function b(y){return y*2;}window.o=a(b(1));})();';
+    const base = { 'dist/app.js': raw, 'src/a.js': 'function a(x) {\n  return x + 1;\n}\n', 'src/b.js': 'function b(y) {\n  return y * 2;\n}\n' };
+    const mod = { parent_asset_url: assetUrl, parent_virtual_path: 'dist/app.js', forward: {}, reverse: {} };
+    const push = (files) => integrateAgentPush({
+      siteKey: 'demo_example',
+      baseFiles: base,
+      editedFiles: { ...base, 'src/a.js': 'function a(x) {\n  return x + 100;\n}\n' },
+      symbolTable: { global_reverse: {}, files: { 'dist/app.js': { assetUrl, forward: {}, reverse: {} }, ...files } },
+      rawAssetsByUrl: { [assetUrl]: raw },
+      assetMap: { [assetUrl]: 'dist/app.js' },
+      wsDir: path.join(tmp, 'ws'),
+      ovDir: path.join(tmp, 'ov'),
+    });
+    const res = await push({ 'src/a.js': mod, 'src/b.js': mod });
+    assert.equal(res.ok, false, JSON.stringify(res.overrides));
+    assert.match(JSON.stringify(res), /split_module_not_spliceable/);
+    // The only module recovered from a bundle is the whole bundle, so replacing it is right.
+    const single = await push({ 'src/a.js': mod });
+    assert.equal(single.ok, true, JSON.stringify(single));
+    assert.match(single.overrides[assetUrl].body, /100/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('skeletonMountedSite persists .sliverback/module_plan.json and healMountedSite forwards locked modulePlan + priorityModuleId', async () => {
   const storeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sliverback-plan-lock-'));
   try {

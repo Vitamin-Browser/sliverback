@@ -306,16 +306,15 @@ function applySliverbackPatchText({
 
     // Mode C security & syntax audit on the exact before/after modified files!
     if (preHead) {
-      let changedFiles = [];
-      try {
-        changedFiles = execFileSync('git', ['-C', root, 'diff', '--name-only', `${preHead}..HEAD`], { env, encoding: 'utf8' })
-          .split(/\r?\n/).filter(Boolean);
-      } catch {}
+      // `-z`: without it Git quotes non-ASCII paths (`"src/\\303\\251.js"`), which would skip the audit of those files.
+      const gitOutput = { env, encoding: 'utf8', maxBuffer: bufferConstants.MAX_STRING_LENGTH, stdio: ['ignore', 'pipe', 'ignore'] };
+      const changedFiles = execFileSync('git', ['-C', root, 'diff', '--name-only', '-z', `${preHead}..HEAD`], gitOutput)
+        .split('\0').filter(Boolean);
       const baseFiles = {};
       const editedFiles = {};
       for (const rel of changedFiles) {
         try {
-          baseFiles[rel] = execFileSync('git', ['-C', root, 'show', `${preHead}:${rel}`], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+          baseFiles[rel] = execFileSync('git', ['-C', root, 'show', `${preHead}:${rel}`], gitOutput);
         } catch {}
         const abs = path.join(root, rel);
         if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {

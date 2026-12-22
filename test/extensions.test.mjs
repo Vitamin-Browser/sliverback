@@ -839,6 +839,13 @@ for (const target of ['chrome', 'firefox']) {
     assert.ok(out.includes('>A5</script>'));
     assert.ok(!out.includes('C5') && out.includes('<script type="module">C</script>'), 'a claimed slot is never patched twice');
 
+    // An ordinal fallback never takes the script another patch matches exactly, whatever the order.
+    out = splice('<script>B</script><script>new</script>', [{ index: 0, originalBody: 'gone', body: 'A6' }, { index: 1, originalBody: 'B', body: 'B6' }]);
+    assert.equal(out, '<script>B6</script><script>new</script>');
+
+    // `exactOnly` (another page than the captured one): no ordinal fallback.
+    assert.equal(splice('<script>x</script>', [{ index: 0, originalBody: 'gone', exactOnly: true, body: 'nope' }]), '<script>x</script>');
+
     out = splice('<script>x</script>', [{ index: 0, body: 'document.write("</script><b>")' }]);
     assert.equal(out, '<script>document.write("<\\/script><b>")</script>');
 
@@ -1168,4 +1175,17 @@ test('Adblock-style toolbar icon badges reflect overrides, drift, errors, pause 
   assert.equal(computeActionBadge([{ ...baseSite, errorCount: 2 }], 'https://app.test/').color, '#dc2626');
   assert.equal(computeActionBadge([{ ...baseSite, enabled: false }], 'https://app.test/').text, '||');
   assert.equal(computeActionBadge([baseSite], 'https://app.test/', { killSwitch: true }).text, 'OFF');
+});
+
+test('SRI is stripped for every spelling of an overridden URL and kept for look-alikes', () => {
+  const rewrite = loadChrome().run('SliverbackExtCore.rewriteHtmlForOverrides');
+  const stripped = (ref, url) => !rewrite(`<script src="${ref}" integrity="sha384-x"></script>`, [url]).includes('integrity');
+  const url = 'https://a.test/x/app.js?v=1';
+  for (const ref of [url, 'https://a.test/x/app.js?v=2', '//a.test/x/app.js', '/x/app.js', './app.js', '../x/app.js', 'app.js?v=3', 'app.js?v=1&amp;b=2']) {
+    assert.equal(stripped(ref, url), true, ref);
+  }
+  assert.equal(stripped('app.99ee88ff.js', 'https://a.test/x/app.1a2b3c4d.js'), true, 'renamed by a redeploy');
+  for (const ref of ['p.js', 'https://other.test/x/app.js', '/y/app.js', '/app.js', 'https://a.test/']) {
+    assert.equal(stripped(ref, url), false, ref);
+  }
 });

@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { sliverbackOwnerHeaders } from './daemon_client.mjs';
 import {
   isSiteKey,
   parseSliverbackUrl,
@@ -165,7 +166,7 @@ export function startWorkspaceWatch({
   const effectiveDebounce = Math.max(10, Number(debounceMs) || 120);
 
   function buildHeaders(extra = {}) {
-    const h = { ...extra };
+    const h = { ...sliverbackOwnerHeaders(), ...extra };
     if (resolvedToken) {
       h.Authorization = `Bearer ${resolvedToken}`;
       h['X-Sliverback-Token'] = resolvedToken;
@@ -176,11 +177,23 @@ export function startWorkspaceWatch({
   let stopped = false;
   let debounceTimer = null;
   let pollTimer = null;
-  let syncInFlight = false;
+  let syncInFlight = null; // promise of the running sync
   let resyncQueued = false;
   const watchers = new Map(); // absPath -> FSWatcher
 
-  async function syncNow() {
+  function syncNow() {
+    if (syncInFlight || stopped) return runSync();
+    syncInFlight = runSync().finally(() => {
+      syncInFlight = null;
+      if (resyncQueued && !stopped) {
+        resyncQueued = false;
+        scheduleSync();
+      }
+    });
+    return syncInFlight;
+  }
+
+  async function runSync() {
     if (stopped) {
       return { ok: false, error: 'watcher_stopped', siteKey: resolvedSiteKey, fileCount: 0, elapsedMs: 0, paths: [] };
     }
@@ -188,7 +201,6 @@ export function startWorkspaceWatch({
       resyncQueued = true;
       return { ok: true, queued: true, siteKey: resolvedSiteKey, fileCount: 0, elapsedMs: 0, paths: [] };
     }
-    syncInFlight = true;
     const t0 = Date.now();
     try {
       const files = collectWorkspacePreviewFiles(absDir);
@@ -230,12 +242,6 @@ export function startWorkspaceWatch({
         try { onSync(result); } catch {}
       }
       return result;
-    } finally {
-      syncInFlight = false;
-      if (resyncQueued && !stopped) {
-        resyncQueued = false;
-        scheduleSync();
-      }
     }
   }
 
@@ -373,6 +379,8 @@ export function startWorkspaceWatch({
       try { w.close(); } catch {}
     }
     watchers.clear();
+    // A sync still in flight would re-create the preview after it is cleared.
+    if (syncInFlight) await syncInFlight.catch(() => {});
     try {
       const resp = await fetch(`${baseUrl}/v1/preview?siteKey=${encodeURIComponent(resolvedSiteKey)}`, {
         method: 'DELETE',

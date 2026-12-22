@@ -162,6 +162,10 @@ export function matchesPageRule(rule, targetUrl = '') {
   return ruleNorm.pathname === target.pathname;
 }
 
+function siteUpdateInProgress() {
+  return Object.assign(new Error('This workspace is being updated. Try again.'), { code: 'site_update_in_progress', statusCode: 409 });
+}
+
 // Keep capture, publish, rollback, and purge from replacing one another's history.
 export function withSiteHistoryLock(siteKey, storeDir, action) {
   if (!isSiteKey(siteKey)) throw new TypeError('Invalid Sliverback site key.');
@@ -176,7 +180,15 @@ export function withSiteHistoryLock(siteKey, storeDir, action) {
       fs.linkSync(candidate, lock);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const owner = Number(fs.readFileSync(lock, 'utf8'));
+      let ownerText;
+      try {
+        ownerText = fs.readFileSync(lock, 'utf8');
+      } catch (readError) {
+        // The holder finished between the two calls.
+        if (readError.code !== 'ENOENT') throw readError;
+        throw siteUpdateInProgress();
+      }
+      const owner = Number(ownerText);
       if (!Number.isSafeInteger(owner) || owner < 1) throw error;
       try {
         process.kill(owner, 0);
@@ -188,7 +200,7 @@ export function withSiteHistoryLock(siteKey, storeDir, action) {
         acquired = true;
       }
       if (!acquired) {
-        throw Object.assign(new Error('This workspace is being updated. Try again.'), { code: 'site_update_in_progress', statusCode: 409 });
+        throw siteUpdateInProgress();
       }
     }
     acquired = true;
@@ -821,9 +833,8 @@ export async function captureSiteSnapshot(
   fs.mkdirSync(rawDir, { recursive: true });
   const rawAssetPathsByUrl = {};
   for (const [assetUrl, rawContent] of Object.entries(rawByUrl)) {
-    const fname = `${crypto.createHash('sha256').update(assetUrl).update('\0').update(rawContent).digest('hex').slice(0, 32)}.raw`;
-    const rawPath = path.join(rawDir, fname);
-    if (!fs.existsSync(rawPath)) fs.writeFileSync(rawPath, rawContent, { encoding: 'utf8', mode: 0o600 });
+    const fname = rawAssetFileName(assetUrl, rawContent);
+    writeRawAsset(path.join(rawDir, fname), rawContent);
     rawAssetPathsByUrl[assetUrl] = fname;
   }
 
@@ -1225,6 +1236,18 @@ export function createImmutableSnapshotRevision(
   };
 }
 
+function rawAssetFileName(assetUrl, rawContent) {
+  return `${crypto.createHash('sha256').update(assetUrl).update('\0').update(rawContent).digest('hex').slice(0, 32)}.raw`;
+}
+
+// The name is a content hash, so an existing file is reused, unless an interrupted write left it short.
+function writeRawAsset(rawPath, rawContent) {
+  if (fs.statSync(rawPath, { throwIfNoEntry: false })?.size === Buffer.byteLength(rawContent, 'utf8')) return;
+  const tmp = `${rawPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, rawContent, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, rawPath);
+}
+
 function routeVirtualPath(routeUrlObj, primaryUrlObj, existingPaths) {
   if (routeUrlObj.href === primaryUrlObj.href) return 'index.html';
   const cleanPath = routeUrlObj.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
@@ -1297,11 +1320,15 @@ export async function captureAdditionalRoute(
   const manifestsByPath = {};
   const sourcemapsByPath = {};
   const addedAssets = [routeVp];
+  // An asset shared with an earlier page and unchanged upstream keeps its (possibly healed) source.
+  const alreadyCaptured = (assetUrl, rawContent) => typeof prevFiles[existingAssetMap[assetUrl]] === 'string' &&
+    history.raw_asset_paths?.[assetUrl] === rawAssetFileName(assetUrl, rawContent);
 
   for (const st of snap.styles || []) {
     if (!st?.url || typeof st.code !== 'string') continue;
     const vp = existingAssetMap[st.url] || (existingPaths.has(st.virtualPath) ? assetVirtualPath(new URL(st.url), primaryUrl, 'styles', existingPaths) : st.virtualPath);
     existingPaths.add(vp);
+    if (alreadyCaptured(st.url, st.code)) continue;
     updatedFiles[vp] = st.code;
     extraAssetMap[st.url] = vp;
     rawByUrl[st.url] = st.code;
@@ -1312,6 +1339,7 @@ export async function captureAdditionalRoute(
     if (!sc?.url || typeof sc.code !== 'string') continue;
     const vp = existingAssetMap[sc.url] || (existingPaths.has(sc.virtualPath) ? assetVirtualPath(new URL(sc.url), primaryUrl, 'src', existingPaths) : sc.virtualPath);
     existingPaths.add(vp);
+    if (alreadyCaptured(sc.url, sc.raw_code || sc.code)) continue;
     updatedFiles[vp] = sc.code;
     extraAssetMap[sc.url] = vp;
     rawByUrl[sc.url] = sc.raw_code || sc.code;
@@ -1324,9 +1352,8 @@ export async function captureAdditionalRoute(
   fs.mkdirSync(rawDir, { recursive: true });
   const extraRawAssetPaths = {};
   for (const [assetUrl, rawContent] of Object.entries(rawByUrl)) {
-    const fname = `${crypto.createHash('sha256').update(assetUrl).update('\0').update(rawContent).digest('hex').slice(0, 32)}.raw`;
-    const rawPath = path.join(rawDir, fname);
-    if (!fs.existsSync(rawPath)) fs.writeFileSync(rawPath, rawContent, { encoding: 'utf8', mode: 0o600 });
+    const fname = rawAssetFileName(assetUrl, rawContent);
+    writeRawAsset(path.join(rawDir, fname), rawContent);
     extraRawAssetPaths[assetUrl] = fname;
   }
 

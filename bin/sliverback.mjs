@@ -505,7 +505,8 @@ function gitOutput(args, cwd) {
     let out = '';
     child.stdout.on('data', (c) => { out += c; });
     child.on('error', () => resolve({ code: 127, out: '' }));
-    child.on('exit', (code) => resolve({ code: code ?? 1, out }));
+    // 'close', not 'exit': stdout may still hold unread output when the process exits.
+    child.on('close', (code) => resolve({ code: code ?? 1, out }));
   });
 }
 
