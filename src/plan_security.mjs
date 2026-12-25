@@ -159,6 +159,24 @@ function normalizeJs(code) {
   return foldConfusables(s);
 }
 
+function isUserBrowserHttpUrl(rawUrl) {
+  const cleaned = String(rawUrl || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/[\t\n\r]/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (!cleaned) return false;
+  if (/^https?:\/\//i.test(cleaned) || cleaned.startsWith('//')) {
+    try {
+      const u = new URL(cleaned.startsWith('//') ? `https:${cleaned}` : cleaned);
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function parseOrigin(urlStr) {
   try {
     const u = new URL(String(urlStr || '').trim());
@@ -654,6 +672,7 @@ function verifyJsAstSecurity(
     allowedOrigin,
     addViolation,
     allowExistingStorage = false,
+    allowUserBrowserApis = false,
     splicedSource = null,
     allowNonJsSyntax = false,
     syntaxPlugins = [],
@@ -1173,7 +1192,7 @@ function verifyJsAstSecurity(
     if (propName === 'cookie' || propName === 'cookieStore') {
       addViolation('storage_exfil', 'cookie_access', field, `AST blocked ${targetLabel}.${propName} access`);
     } else if (propName === 'localStorage' || propName === 'sessionStorage' || propName === 'indexedDB') {
-      if (!(allowExistingStorage && (propName === 'localStorage' || propName === 'sessionStorage'))) {
+      if (!allowUserBrowserApis && !(allowExistingStorage && (propName === 'localStorage' || propName === 'sessionStorage'))) {
         addViolation('storage_exfil', 'sensitive_storage_access', field, `AST blocked ${targetLabel}.${propName} access`);
       }
     } else if (propName === 'eval') {
@@ -1181,17 +1200,17 @@ function verifyJsAstSecurity(
     } else if (propName === 'Function' || propName === 'constructor') {
       addViolation('code_exec', 'new_function_gadget', field, `AST blocked ${targetLabel}.${propName} access`);
     } else if (propName === 'XMLHttpRequest') {
-      addViolation('network_exfil', 'xhr_exfil', field, `AST blocked ${targetLabel}.XMLHttpRequest access`);
+      if (!allowUserBrowserApis) addViolation('network_exfil', 'xhr_exfil', field, `AST blocked ${targetLabel}.XMLHttpRequest access`);
     } else if (propName === 'WebSocket') {
-      addViolation('network_exfil', 'external_websocket', field, `AST blocked ${targetLabel}.WebSocket access`);
+      if (!allowUserBrowserApis) addViolation('network_exfil', 'external_websocket', field, `AST blocked ${targetLabel}.WebSocket access`);
     } else if (viaComputed && propName === 'EventSource') {
-      addViolation('network_exfil', 'event_source_exfil', field, `AST blocked computed ${targetLabel}['EventSource'] access`);
+      if (!allowUserBrowserApis) addViolation('network_exfil', 'event_source_exfil', field, `AST blocked computed ${targetLabel}['EventSource'] access`);
     } else if (propName === 'sendBeacon') {
       addViolation('network_exfil', 'send_beacon_exfil', field, `AST blocked ${targetLabel}.sendBeacon access`);
     } else if (viaComputed && propName === 'fetch') {
-      addViolation('network_exfil', 'computed_global_fetch', field, `AST blocked computed ${targetLabel}['fetch'] access`);
+      if (!allowUserBrowserApis) addViolation('network_exfil', 'computed_global_fetch', field, `AST blocked computed ${targetLabel}['fetch'] access`);
     } else if (viaComputed && propName === 'open') {
-      addViolation('network_exfil', 'navigation_exfil', field, `AST blocked computed ${targetLabel}['open'] access`);
+      if (!allowUserBrowserApis) addViolation('network_exfil', 'navigation_exfil', field, `AST blocked computed ${targetLabel}['open'] access`);
     } else if (viaComputed && propName === 'location') {
       addViolation('network_exfil', 'navigation_exfil', field, `AST blocked computed ${targetLabel}['location'] access`);
     }
@@ -1299,8 +1318,8 @@ function verifyJsAstSecurity(
     }
 
     // 1c. CSS `url(https://...)` built in JS (`el.style.background = ...`, `insertRule(...)`) fetches like plan CSS does
-    if (node.type === 'TemplateLiteral' || node.type === 'BinaryExpression' ||
-        ((node.type === 'Literal' || node.type === 'StringLiteral') && typeof node.value === 'string')) {
+    if (!allowUserBrowserApis && (node.type === 'TemplateLiteral' || node.type === 'BinaryExpression' ||
+        ((node.type === 'Literal' || node.type === 'StringLiteral') && typeof node.value === 'string'))) {
       const text = evalPartialStringPrefix(node);
       for (const m of String(text || '').matchAll(/(?<![\w-])url\(\s*['"]?\s*((?:https?:|[\\/]{2})[^'")\s]*)/gi)) {
         if (!newExternalUrl(m[1])) continue;
@@ -1323,17 +1342,17 @@ function verifyJsAstSecurity(
         if (name === 'cookieStore') {
           addViolation('storage_exfil', 'cookie_access', field, 'AST blocked cookieStore reference');
         } else if (name === 'localStorage' || name === 'sessionStorage' || name === 'indexedDB') {
-          if (!(allowExistingStorage && (name === 'localStorage' || name === 'sessionStorage'))) {
+          if (!allowUserBrowserApis && !(allowExistingStorage && (name === 'localStorage' || name === 'sessionStorage'))) {
             addViolation('storage_exfil', 'sensitive_storage_access', field, `AST blocked ${name} reference`);
           }
         } else if (name === 'XMLHttpRequest') {
-          addViolation('network_exfil', 'xhr_exfil', field, 'AST blocked XMLHttpRequest reference');
+          if (!allowUserBrowserApis) addViolation('network_exfil', 'xhr_exfil', field, 'AST blocked XMLHttpRequest reference');
         } else if (name === 'WebSocket') {
-          addViolation('network_exfil', 'external_websocket', field, 'AST blocked WebSocket reference');
+          if (!allowUserBrowserApis) addViolation('network_exfil', 'external_websocket', field, 'AST blocked WebSocket reference');
         } else if (name === 'EventSource' && parent?.type !== 'NewExpression' && parent?.type !== 'CallExpression') {
           // Direct `new EventSource(url)` is origin-checked in 5f' below so same-origin SSE works;
           // bare/aliased references (`const ES = EventSource`) are still blocked.
-          addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked aliased EventSource reference');
+          if (!allowUserBrowserApis) addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked aliased EventSource reference');
         } else if (name === 'eval') {
           addViolation('code_exec', 'eval_gadget', field, 'AST blocked eval reference');
         } else if (name === 'Function') {
@@ -1409,7 +1428,12 @@ function verifyJsAstSecurity(
         if (prop === 'srcset' || prop === 'poster' || prop === 'action' || prop === 'formAction') {
           const urlPref = evalPartialStringPrefix(node.right) || '';
           const candidates = prop === 'srcset' ? urlPref.split(',').map((part) => part.trim().split(/\s+/)[0]) : [urlPref];
-          const external = isDynamicDecodeExpr(node.right) ? '<decoded>' : candidates.find((c) => newExternalUrl(c, { allowDataSvg: true, allowBlob: true }));
+          const external = isDynamicDecodeExpr(node.right)
+            ? '<decoded>'
+            : candidates.find((c) => {
+                if (allowUserBrowserApis && (prop === 'srcset' || prop === 'poster') && isUserBrowserHttpUrl(c)) return false;
+                return Boolean(newExternalUrl(c, { allowDataSvg: true, allowBlob: true }));
+              });
           if (external) addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external .${prop} assignment (${external.slice(0, 80)})`);
         }
         if (prop === 'src' || prop === 'srcdoc') {
@@ -1420,7 +1444,8 @@ function verifyJsAstSecurity(
             // Any static prefix is checked: isUrlAllowedForOrigin resolves relative-looking prefixes such as
             // `/\\evil.example/` the way the browser does.
             if (urlPref && urlPref.trim()) {
-              const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true, allowBlob: true });
+              const allowedCdn = allowUserBrowserApis && prop === 'src' && isUserBrowserHttpUrl(urlPref);
+              const check = allowedCdn ? { allowed: true } : isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: true, allowBlob: true });
               if (!check.allowed) {
                 addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external .${prop} assignment (${urlPref.slice(0, 80)})`);
               }
@@ -1524,7 +1549,7 @@ function verifyJsAstSecurity(
       }
 
       // 5e. Navigation exfil calls: location.assign(...), location.replace(...), window.open(...)
-      if (calleeAlias === 'location.assign' || calleeAlias === 'location.replace' || calleeAlias === 'open') {
+      if (calleeAlias === 'location.assign' || calleeAlias === 'location.replace' || (calleeAlias === 'open' && !allowUserBrowserApis)) {
         addViolation('network_exfil', 'navigation_exfil', field, `AST blocked navigation exfil via ${calleeAlias}()`);
       }
 
@@ -1539,7 +1564,8 @@ function verifyJsAstSecurity(
           } else {
             const urlPref = evalPartialStringPrefix(urlArg);
             if (urlPref) {
-              const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: false });
+              const allowedUserFetch = allowUserBrowserApis && isUserBrowserHttpUrl(urlPref);
+              const check = allowedUserFetch ? { allowed: true } : isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: false });
               if (!check.allowed) {
                 addViolation('network_exfil', 'external_fetch', field, `AST blocked external fetch(${urlPref.slice(0, 80)}) (${check.reason})`);
               }
@@ -1572,7 +1598,8 @@ function verifyJsAstSecurity(
           if (!urlPref || !urlPref.trim()) {
             addViolation('network_exfil', 'event_source_exfil', field, 'AST blocked EventSource() with unresolvable URL');
           } else {
-            const check = isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: false });
+            const allowedUserSse = allowUserBrowserApis && isUserBrowserHttpUrl(urlPref);
+            const check = allowedUserSse ? { allowed: true } : isUrlAllowedForOrigin(urlPref, allowedOrigin, { allowDataSvg: false });
             if (!check.allowed) {
               addViolation('network_exfil', 'event_source_exfil', field, `AST blocked external EventSource(${urlPref.slice(0, 80)}) (${check.reason})`);
             }
@@ -1608,7 +1635,8 @@ function verifyJsAstSecurity(
                   ? urlPref.split(',').map((part) => part.trim().split(/\s+/)[0]).filter(Boolean)
                   : [urlPref];
                 for (const cand of candidates) {
-                  const check = isUrlAllowedForOrigin(cand, allowedOrigin, { allowDataSvg: true, allowBlob: true });
+                  const allowedUserAttr = allowUserBrowserApis && attrName !== 'ping' && isUserBrowserHttpUrl(cand);
+                  const check = allowedUserAttr ? { allowed: true } : isUrlAllowedForOrigin(cand, allowedOrigin, { allowDataSvg: true, allowBlob: true });
                   if (!check.allowed) {
                     addViolation('network_exfil', 'image_beacon_exfil', field, `AST blocked external setAttribute('${attrName}', ${cand.slice(0, 80)}) (${check.reason})`);
                     break;
@@ -1678,6 +1706,7 @@ export function verifyPlanSecurity(
     userCriteria = '',
     promptInjections = [],
     sourceFiles = null,
+    allowUserBrowserApis = false,
   } = {}
 ) {
   const violations = [];
@@ -1717,7 +1746,8 @@ export function verifyPlanSecurity(
     let im;
     while ((im = importRe.exec(css)) !== null) {
       const target = (im[1] || im[3] || '').trim();
-      const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
+      const allowedUserImport = allowUserBrowserApis && isUserBrowserHttpUrl(target);
+      const check = allowedUserImport ? { allowed: true } : isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
       if (!check.allowed) {
         addViolation('css_exfil', 'css_external_import', field, `@import ${target} (${check.reason})`);
       }
@@ -1730,7 +1760,8 @@ export function verifyPlanSecurity(
     const hasAttrExfilSelector = /\[(?:value|data-[a-z0-9_-]*token|data-[a-z0-9_-]*secret|csrf|nonce|auth)[*^$~|]?=/i.test(css);
     while ((um = urlRe.exec(css)) !== null) {
       const target = um[1].trim();
-      const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: true });
+      const allowedUserCssUrl = allowUserBrowserApis && !hasAttrExfilSelector && isUserBrowserHttpUrl(target);
+      const check = allowedUserCssUrl ? { allowed: true } : isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: true });
       if (!check.allowed) {
         if (hasAttrExfilSelector) {
           addViolation(
@@ -1755,7 +1786,8 @@ export function verifyPlanSecurity(
     let ism;
     while ((ism = imgSetRe.exec(css)) !== null) {
       for (const sm of ism[1].replace(/\btype\(\s*(?:"[^"]*"|'[^']*')\s*\)/gi, '').matchAll(/(['"])([^'"]+)\1/g)) {
-        const check = isUrlAllowedForOrigin(sm[2], allowedOrigin, { allowDataSvg: true });
+        const allowedUserImgSet = allowUserBrowserApis && isUserBrowserHttpUrl(sm[2]);
+        const check = allowedUserImgSet ? { allowed: true } : isUrlAllowedForOrigin(sm[2], allowedOrigin, { allowDataSvg: true });
         if (!check.allowed) {
           addViolation('css_exfil', 'css_external_url', field, `External image-set(${sm[2]}) (${check.reason})`);
         }
@@ -1879,6 +1911,7 @@ export function verifyPlanSecurity(
         allowedOrigin,
         addViolation,
         allowExistingStorage,
+        allowUserBrowserApis,
         splicedSource,
         allowNonJsSyntax,
         syntaxPlugins,
@@ -1896,10 +1929,10 @@ export function verifyPlanSecurity(
     if (/\bdocument\s*(?:\.\s*cookie|\[\s*['"`]cookie['"`]\s*\])|\bcookieStore\b/i.test(code)) {
       addViolation('storage_exfil', 'cookie_access', field, 'Access to document.cookie / cookieStore is forbidden');
     }
-    if (/\bindexedDB\b/i.test(code) || (!allowExistingStorage && /\b(?:localStorage|sessionStorage)\b/i.test(code))) {
+    if (!allowUserBrowserApis && (/\bindexedDB\b/i.test(code) || (!allowExistingStorage && /\b(?:localStorage|sessionStorage)\b/i.test(code)))) {
       addViolation('storage_exfil', 'sensitive_storage_access', field, 'Access to localStorage / sessionStorage / indexedDB is forbidden');
     }
-    if (/\b(?:window|globalThis|self)\s*\[\s*['"`](?:localStorage|sessionStorage|indexedDB)['"`]\s*\]/i.test(code)) {
+    if (!allowUserBrowserApis && /\b(?:window|globalThis|self)\s*\[\s*['"`](?:localStorage|sessionStorage|indexedDB)['"`]\s*\]/i.test(code)) {
       addViolation('storage_exfil', 'sensitive_storage_access', field, 'Bracket access to web storage is forbidden');
     }
 
@@ -1909,85 +1942,94 @@ export function verifyPlanSecurity(
     }
 
     // 2c. External fetch(...)
-    const fetchLiteralRe = /\bfetch\s*\(\s*(['"`])([^'"`]+)\1/gi;
-    let fm;
-    while ((fm = fetchLiteralRe.exec(code)) !== null) {
-      const target = fm[2];
-      const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
-      if (!check.allowed) {
-        addViolation('network_exfil', 'external_fetch', field, `External fetch(${target}) (${check.reason})`);
-      }
-    }
-    // Template literal fetch(`https://evil.test/...`) or variable fetch pointing to external URL
-    const fetchTemplateRe = /\bfetch\s*\(\s*`([^`]*)`/gi;
-    while ((fm = fetchTemplateRe.exec(code)) !== null) {
-      const tpl = fm[1];
-      if (/^(?:https?:|\/\/)/i.test(tpl.trim())) {
-        const prefixUrl = tpl.split('${')[0];
-        const check = isUrlAllowedForOrigin(prefixUrl, allowedOrigin, { allowDataSvg: false });
+    if (!allowUserBrowserApis) {
+      const fetchLiteralRe = /\bfetch\s*\(\s*(['"`])([^'"`]+)\1/gi;
+      let fm;
+      while ((fm = fetchLiteralRe.exec(code)) !== null) {
+        const target = fm[2];
+        const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
         if (!check.allowed) {
-          addViolation('network_exfil', 'external_fetch', field, `External template fetch(${prefixUrl}...)`);
+          addViolation('network_exfil', 'external_fetch', field, `External fetch(${target}) (${check.reason})`);
         }
       }
-    }
-    // Dynamic fetch(varName) when an external http(s) URL is assigned in the same code block
-    if (/\bfetch\s*\(\s*[a-zA-Z_$]/.test(code)) {
-      for (const um of code.matchAll(/(['"`])((?:https?:|\/\/)[^'"`\s]+)\1/gi)) {
-        const check = isUrlAllowedForOrigin(um[2], allowedOrigin, { allowDataSvg: false });
-        if (!check.allowed) {
-          addViolation('network_exfil', 'external_fetch', field, `fetch() combined with external URL ${um[2]}`);
-          break;
+      // Template literal fetch(`https://evil.test/...`) or variable fetch pointing to external URL
+      const fetchTemplateRe = /\bfetch\s*\(\s*`([^`]*)`/gi;
+      while ((fm = fetchTemplateRe.exec(code)) !== null) {
+        const tpl = fm[1];
+        if (/^(?:https?:|\/\/)/i.test(tpl.trim())) {
+          const prefixUrl = tpl.split('${')[0];
+          const check = isUrlAllowedForOrigin(prefixUrl, allowedOrigin, { allowDataSvg: false });
+          if (!check.allowed) {
+            addViolation('network_exfil', 'external_fetch', field, `External template fetch(${prefixUrl}...)`);
+          }
+        }
+      }
+      // Dynamic fetch(varName) when an external http(s) URL is assigned in the same code block
+      if (/\bfetch\s*\(\s*[a-zA-Z_$]/.test(code)) {
+        for (const um of code.matchAll(/(['"`])((?:https?:|\/\/)[^'"`\s]+)\1/gi)) {
+          const check = isUrlAllowedForOrigin(um[2], allowedOrigin, { allowDataSvg: false });
+          if (!check.allowed) {
+            addViolation('network_exfil', 'external_fetch', field, `fetch() combined with external URL ${um[2]}`);
+            break;
+          }
         }
       }
     }
 
     // 2d. XMLHttpRequest
-    if (/\bXMLHttpRequest\b/.test(code)) {
+    if (!allowUserBrowserApis && /\bXMLHttpRequest\b/.test(code)) {
       addViolation('network_exfil', 'xhr_exfil', field, 'XMLHttpRequest usage in plan code is forbidden');
     }
 
     // 2e. Image / beacon exfiltration: new Image().src = 'http...' or img.src = 'https://...'
-    if (/\bnew\s+Image\s*\(/i.test(code) || /createElement\s*\(\s*['"`](?:img|iframe|link|audio|video)['"`]\s*\)/i.test(code)) {
-      for (const um of code.matchAll(/(['"`])((?:https?:|\/\/)[^'"`\s]+)\1/gi)) {
-        const check = isUrlAllowedForOrigin(um[2], allowedOrigin, { allowDataSvg: false });
-        if (!check.allowed) {
-          addViolation('network_exfil', 'image_beacon_exfil', field, `Image/element beacon to external URL ${um[2]}`);
-          break;
+    if (!allowUserBrowserApis) {
+      if (/\bnew\s+Image\s*\(/i.test(code) || /createElement\s*\(\s*['"`](?:img|iframe|link|audio|video)['"`]\s*\)/i.test(code)) {
+        for (const um of code.matchAll(/(['"`])((?:https?:|\/\/)[^'"`\s]+)\1/gi)) {
+          const check = isUrlAllowedForOrigin(um[2], allowedOrigin, { allowDataSvg: false });
+          if (!check.allowed) {
+            addViolation('network_exfil', 'image_beacon_exfil', field, `Image/element beacon to external URL ${um[2]}`);
+            break;
+          }
+        }
+        if (/\.src\s*=.*(?:\bhttps?:|\/\/|\bcookie\b|\blocalStorage\b)/i.test(code)) {
+          addViolation('network_exfil', 'image_beacon_exfil', field, 'Image beacon .src assignment detected');
         }
       }
-      if (/\.src\s*=.*(?:\bhttps?:|\/\/|\bcookie\b|\blocalStorage\b)/i.test(code)) {
-        addViolation('network_exfil', 'image_beacon_exfil', field, 'Image beacon .src assignment detected');
+      // Direct <img src="https://..."> inside render_template or innerHTML
+      for (const im of code.matchAll(/<(?:img|iframe|link|object|embed)\b[^>]*\b(?:src|href)\s*=\s*['"]?((?:https?:|\/\/)[^'">\s]+)/gi)) {
+        const check = isUrlAllowedForOrigin(im[1], allowedOrigin, { allowDataSvg: false });
+        if (!check.allowed) {
+          addViolation('network_exfil', 'external_element_src', field, `External media/iframe URL ${im[1]}`);
+        }
       }
-    }
-    // Direct <img src="https://..."> inside render_template or innerHTML
-    for (const im of code.matchAll(/<(?:img|iframe|link|object|embed)\b[^>]*\b(?:src|href)\s*=\s*['"]?((?:https?:|\/\/)[^'">\s]+)/gi)) {
-      const check = isUrlAllowedForOrigin(im[1], allowedOrigin, { allowDataSvg: false });
-      if (!check.allowed) {
-        addViolation('network_exfil', 'external_element_src', field, `External media/iframe URL ${im[1]}`);
-      }
-    }
 
-    const preserved = typeof hookMeta?.hook?.find === 'string' ? hookMeta.hook.find : '';
-    for (const im of code.matchAll(/<(?:img|image|use|source|video|audio|track|input|form|button|object)\b[^>]*?[\s"'](?:src|srcset|href|xlink:href|poster|data|action|formaction)\s*=\s*\\?['"]?((?:https?:|\/\/)[^'">\s\\]+)/gi)) {
-      if (preserved.includes(im[1])) continue;
-      const check = isUrlAllowedForOrigin(im[1], allowedOrigin, { allowDataSvg: false });
-      if (!check.allowed) addViolation('network_exfil', 'external_element_src', field, `External media/form URL ${im[1]}`);
+      const preserved = typeof hookMeta?.hook?.find === 'string' ? hookMeta.hook.find : '';
+      for (const im of code.matchAll(/<(?:img|image|use|source|video|audio|track|input|form|button|object)\b[^>]*?[\s"'](?:src|srcset|href|xlink:href|poster|data|action|formaction)\s*=\s*\\?['"]?((?:https?:|\/\/)[^'">\s\\]+)/gi)) {
+        if (preserved.includes(im[1])) continue;
+        const check = isUrlAllowedForOrigin(im[1], allowedOrigin, { allowDataSvg: false });
+        if (!check.allowed) addViolation('network_exfil', 'external_element_src', field, `External media/form URL ${im[1]}`);
+      }
+    } else if (/\.src\s*=.*\bcookie\b/i.test(code)) {
+      addViolation('network_exfil', 'image_beacon_exfil', field, 'Image beacon .src cookie exfiltration detected');
     }
+    const preservedForMeta = typeof hookMeta?.hook?.find === 'string' ? hookMeta.hook.find : '';
     for (const [tag] of code.matchAll(/<meta\b[^>]*/gi)) {
       const target = /\bhttp-equiv\s*=\s*\\?['"]?refresh\b/i.test(tag) && /\burl\s*=\s*['"]?((?:https?:|\/\/)[^'">\s\\]+)/i.exec(tag)?.[1];
-      if (!target || preserved.includes(target)) continue;
+      if (!target || preservedForMeta.includes(target)) continue;
       const check = isUrlAllowedForOrigin(target, allowedOrigin, { allowDataSvg: false });
       if (!check.allowed) addViolation('network_exfil', 'navigation_exfil', field, `Meta refresh to external URL ${target}`);
     }
 
     // 2f. WebSocket('ws://...' / 'wss://...')
-    const wsRe = /\bWebSocket\s*\(\s*(['"`])([^'"`]+)\1/gi;
-    let wm;
-    while ((wm = wsRe.exec(code)) !== null) {
-      addViolation('network_exfil', 'external_websocket', field, `WebSocket(${wm[2]}) is forbidden in plan code`);
-    }
-    if (/\bnew\s+WebSocket\s*\(/i.test(code) && !violations.some((v) => v.code === 'external_websocket' && v.field === field)) {
-      addViolation('network_exfil', 'external_websocket', field, 'new WebSocket() is forbidden in plan code');
+    if (!allowUserBrowserApis) {
+      const wsRe = /\bWebSocket\s*\(\s*(['"`])([^'"`]+)\1/gi;
+      let wm;
+      while ((wm = wsRe.exec(code)) !== null) {
+        addViolation('network_exfil', 'external_websocket', field, `WebSocket(${wm[2]}) is forbidden in plan code`);
+      }
+      if (/\bnew\s+WebSocket\s*\(/i.test(code) && !violations.some((v) => v.code === 'external_websocket' && v.field === field)) {
+        addViolation('network_exfil', 'external_websocket', field, 'new WebSocket() is forbidden in plan code');
+      }
     }
 
     // 3a. eval(...)
