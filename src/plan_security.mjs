@@ -2010,9 +2010,9 @@ export function verifyPlanSecurity(
       addViolation('code_exec', 'external_script_tag', field, 'External <script src="..."> injection is forbidden');
     }
     const scriptTagMatches = code.match(/<script\b[^>]*>/gi) || [];
-    const allowPreservedSfcScript = Boolean(
+    const allowPreservedScriptTag = Boolean(
       hookMeta?.hook &&
-      /\.(?:vue|svelte|html?)$/i.test(hookVp) &&
+      /\.(?:vue|svelte|html?|m?[jt]sx?|cjs)$/i.test(hookVp) &&
       scriptTagMatches.length > 0 &&
       (() => {
         const findCode = normalizeJs(hookMeta.hook.find || '');
@@ -2023,7 +2023,7 @@ export function verifyPlanSecurity(
         );
       })()
     );
-    if (scriptTagMatches.length > 0 && !allowPreservedSfcScript) {
+    if (scriptTagMatches.length > 0 && !allowPreservedScriptTag) {
       addViolation('code_exec', 'inline_script_tag', field, 'Inline <script> tag injection in HTML/template is forbidden');
     }
     if (/createElement\s*\(\s*['"`]script['"`]\s*\)/i.test(code)) {
