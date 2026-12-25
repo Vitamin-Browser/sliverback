@@ -7,6 +7,7 @@
  * matching, and bounded generic cosmetic CSS generation.
  */
 
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -364,7 +365,9 @@ export class FilterEngine {
     if (process.env.SLIVERBACK_FILTERS === 'off') return;
     await mkdir(this.folder, { recursive: true });
     const parts = await Promise.all(this.lists.map(async (url) => {
-      const name = url.split('/').pop() || 'list.txt';
+      const base = (String(url).split(/[?#]/)[0].split('/').pop() || 'list.txt').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const dupes = this.lists.filter((u) => (String(u).split(/[?#]/)[0].split('/').pop() || 'list.txt') === base).length > 1;
+      const name = dupes || /[?#]/.test(String(url)) ? `${createHash('sha1').update(String(url)).digest('hex').slice(0, 8)}-${base}` : base;
       const filePath = join(this.folder, name);
       const cached = await readFile(filePath, 'utf8').catch(() => '');
       if (cached.length > 40) {

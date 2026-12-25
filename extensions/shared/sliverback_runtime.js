@@ -3024,8 +3024,8 @@
     const rules = [];
     for (const [sel, mode] of elementRedactions.entries()) {
       rules.push(mode === 'blur'
-        ? `${sel}${UX_OVERLAY_HOST}{filter:blur(12px)!important;user-select:none!important}`
-        : `${sel}${UX_OVERLAY_HOST}{display:none!important;visibility:hidden!important;pointer-events:none!important}`);
+        ? `:is(${sel})${UX_OVERLAY_HOST}{filter:blur(12px)!important;user-select:none!important}`
+        : `:is(${sel})${UX_OVERLAY_HOST}{display:none!important;visibility:hidden!important;pointer-events:none!important}`);
     }
     try {
       const host = document.head || document.documentElement;

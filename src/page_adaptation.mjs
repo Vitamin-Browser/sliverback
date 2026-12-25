@@ -73,7 +73,7 @@ export function sameImageVariant(a, b) {
   const sb = String(b || '');
   if (!sa || !sb) return false;
   if (sa === sb) return true;
-  const norm = (u) => u.replace(IMG_VARIANT_RE, (_, p1, p2, p3) => (p1 ? `${p1}#` : p2 ? '=# ' : p3 ? '/#/' : '#'));
+  const norm = (u) => u.replace(IMG_VARIANT_RE, (_, p1, p2, p3) => (p1 ? `${p1}#` : p2 ? '=#' : p3 ? '/#/' : '#'));
   const na = norm(sa);
   return na !== sa && na === norm(sb);
 }

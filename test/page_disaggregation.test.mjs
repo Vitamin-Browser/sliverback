@@ -210,9 +210,11 @@ test('sliverback_runtime exposes blur/hide redactions, covering overlays, resili
   assert.equal(api.unhideElement('.price'), true);
   assert.equal(card.style.getPropertyValue('filter'), '');
 
-  // Content roots are never hidden or blurred
-  api.hideElement('article');
+  // Content roots are never hidden or blurred, including in comma-separated selector lists
+  api.hideElement('article, .price');
   assert.equal(article.getAttribute('data-sliverback-redacted'), null);
+  assert.match(styles.get('sliverback-element-redactions').textContent, /:is\(article, \.price\):not\(html\):not\(body\):not\(article\):not\(main\):not\(\[role="main"\]\)/);
+  api.unhideElement('article, .price');
 
   // Generated `:r12:` ID is ignored in favor of `data-testid`
   const anchor = api.anchorElement(card);
