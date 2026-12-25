@@ -133,8 +133,121 @@ function normalizeParamsList(params) {
   return null;
 }
 
+function isValidChapterUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  const probe = s.replace(PLACEHOLDER_RE, 'placeholder');
+  if (probe.startsWith('/')) return !probe.startsWith('//');
+  return isValidHttpUrl(probe);
+}
+
+function validateStepEntry(st, labelPrefix, errors) {
+  if (!st || typeof st !== 'object' || Array.isArray(st)) {
+    errors.push(`${labelPrefix} must be a plain object`);
+    return;
+  }
+  const kind = String(st.type || st.action || '').trim().toLowerCase();
+  if (!WORKFLOW_STEP_TYPE_SET.has(kind)) {
+    errors.push(`${labelPrefix}.type "${kind}" is not supported (expected one of: ${WORKFLOW_STEP_TYPES.join(', ')})`);
+    return;
+  }
+  if (['click', 'fill', 'select', 'check'].includes(kind)) {
+    const sel = resolveStepSelector(st);
+    if (!sel) {
+      errors.push(`${labelPrefix} (${kind}) requires a selector or resilient anchor`);
+    }
+  }
+  if (kind === 'wait_for') {
+    const sel = resolveStepSelector(st);
+    const hasUrl = typeof st.url === 'string' && st.url.trim().length > 0;
+    const hasUrlPattern = typeof st.urlPattern === 'string' && st.urlPattern.trim().length > 0;
+    const hasText = typeof st.text === 'string' && st.text.trim().length > 0;
+    if (!sel && !hasUrl && !hasUrlPattern && !hasText) {
+      errors.push(`${labelPrefix} (wait_for) requires a selector, resilient anchor, url/urlPattern, or text`);
+    }
+  }
+  if (kind === 'navigate' && (typeof st.url !== 'string' || !st.url.trim())) {
+    errors.push(`${labelPrefix} (navigate) requires a url`);
+  }
+  if (kind === 'key' && !String(st.key || st.value || '').trim()) {
+    errors.push(`${labelPrefix} (key) requires a key name`);
+  }
+  if (st.causalRequests !== undefined && !Array.isArray(st.causalRequests)) {
+    errors.push(`${labelPrefix}.causalRequests must be an array when provided`);
+  }
+}
+
+function normalizeChapterWaitFor(chapter, chapterIndex) {
+  const wf = chapter?.waitFor ?? chapter?.wait_for;
+  if (!wf) return null;
+  if (typeof wf === 'string' && wf.trim()) {
+    return {
+      id: `${chapter.id || `chapter-${chapterIndex + 1}`}-wait`,
+      type: 'wait_for',
+      selector: wf.trim(),
+      label: `Wait for ${chapter.title || `Chapter ${chapterIndex + 1}`} ready`,
+    };
+  }
+  if (wf && typeof wf === 'object' && !Array.isArray(wf)) {
+    return {
+      id: String(wf.id || `${chapter.id || `chapter-${chapterIndex + 1}`}-wait`),
+      type: 'wait_for',
+      ...(wf.selector ? { selector: wf.selector } : {}),
+      ...(wf.anchor ? { anchor: wf.anchor } : {}),
+      ...(wf.url ? { url: wf.url } : {}),
+      ...(wf.urlPattern ? { urlPattern: wf.urlPattern } : {}),
+      ...(wf.text ? { text: wf.text } : {}),
+      ...(typeof wf.timeoutMs === 'number' ? { timeoutMs: wf.timeoutMs } : {}),
+      label: wf.label || `Wait for ${chapter.title || `Chapter ${chapterIndex + 1}`} ready`,
+    };
+  }
+  return null;
+}
+
 /**
- * Validate a `vitamin.workflow.v1` workflow definition (`{ schema, id, title, startUrl, params, steps }`).
+ * Flatten either flat `workflow.steps` or multi-page `workflow.chapters` into an ordered step list
+ * with chapter metadata attached.
+ */
+function flattenWorkflowSteps(workflow) {
+  const flat = [];
+  const chapterSummaries = [];
+
+  if (Array.isArray(workflow?.chapters) && workflow.chapters.length > 0) {
+    for (let ci = 0; ci < workflow.chapters.length; ci++) {
+      const ch = workflow.chapters[ci];
+      if (!ch || typeof ch !== 'object') continue;
+      const chapterId = String(ch.id || `chapter-${ci + 1}`);
+      const chapterTitle = String(ch.title || `Chapter ${ci + 1}`).trim();
+      const chapterUrl = typeof ch.url === 'string' ? ch.url.trim() : '';
+      let count = 0;
+
+      const waitStep = normalizeChapterWaitFor(ch, ci);
+      if (waitStep) {
+        flat.push({ ...waitStep, __chapter: { index: ci, id: chapterId, title: chapterTitle, url: chapterUrl } });
+        count++;
+      }
+
+      const chSteps = Array.isArray(ch.steps) ? ch.steps : [];
+      for (const st of chSteps) {
+        flat.push({ ...st, __chapter: { index: ci, id: chapterId, title: chapterTitle, url: chapterUrl } });
+        count++;
+      }
+
+      chapterSummaries.push({ id: chapterId, title: chapterTitle, ...(chapterUrl ? { url: chapterUrl } : {}), stepCount: count });
+    }
+  }
+
+  if (Array.isArray(workflow?.steps) && workflow.steps.length > 0) {
+    for (const st of workflow.steps) {
+      flat.push(st);
+    }
+  }
+
+  return { steps: flat, chapters: chapterSummaries };
+}
+
+/**
+ * Validate a `vitamin.workflow.v1` workflow definition (`{ schema, id, title, startUrl, params, steps?, chapters? }`).
  * Returns `{ ok, errors, workflow? }`.
  */
 export function validateWorkflow(workflow) {
@@ -179,38 +292,61 @@ export function validateWorkflow(workflow) {
     }
   }
 
-  if (!Array.isArray(workflow.steps) || workflow.steps.length === 0) {
-    errors.push('steps must be a non-empty array');
-  } else if (workflow.steps.length > 50) {
-    errors.push('steps cannot exceed 50 entries');
-  } else {
-    for (let i = 0; i < workflow.steps.length; i++) {
-      const st = workflow.steps[i];
-      if (!st || typeof st !== 'object' || Array.isArray(st)) {
-        errors.push(`steps[${i}] must be a plain object`);
-        continue;
-      }
-      const kind = String(st.type || st.action || '').trim().toLowerCase();
-      if (!WORKFLOW_STEP_TYPE_SET.has(kind)) {
-        errors.push(`steps[${i}].type "${kind}" is not supported (expected one of: ${WORKFLOW_STEP_TYPES.join(', ')})`);
-        continue;
-      }
-      if (['click', 'fill', 'select', 'check', 'wait_for'].includes(kind)) {
-        const sel = resolveStepSelector(st);
-        if (!sel) {
-          errors.push(`steps[${i}] (${kind}) requires a selector or resilient anchor`);
+  const hasSteps = workflow.steps !== undefined;
+  const hasChapters = workflow.chapters !== undefined;
+
+  if (!hasSteps && !hasChapters) {
+    errors.push('workflow must define non-empty steps or chapters');
+  }
+
+  let totalSteps = 0;
+
+  if (hasChapters) {
+    if (!Array.isArray(workflow.chapters) || workflow.chapters.length === 0) {
+      errors.push('chapters must be a non-empty array when provided');
+    } else {
+      for (let ci = 0; ci < workflow.chapters.length; ci++) {
+        const ch = workflow.chapters[ci];
+        if (!ch || typeof ch !== 'object' || Array.isArray(ch)) {
+          errors.push(`chapters[${ci}] must be a plain object`);
+          continue;
+        }
+        if (ch.title !== undefined && (typeof ch.title !== 'string' || !ch.title.trim())) {
+          errors.push(`chapters[${ci}].title must be a non-empty string when provided`);
+        }
+        if (ch.url !== undefined && !isValidChapterUrl(ch.url)) {
+          errors.push(`chapters[${ci}].url must be a valid http(s) URL or relative path`);
+        }
+        const waitStep = normalizeChapterWaitFor(ch, ci);
+        if (waitStep) {
+          validateStepEntry(waitStep, `chapters[${ci}].waitFor`, errors);
+          totalSteps++;
+        }
+        if (!Array.isArray(ch.steps) || ch.steps.length === 0) {
+          errors.push(`chapters[${ci}].steps must be a non-empty array`);
+        } else {
+          for (let si = 0; si < ch.steps.length; si++) {
+            validateStepEntry(ch.steps[si], `chapters[${ci}].steps[${si}]`, errors);
+            totalSteps++;
+          }
         }
       }
-      if (kind === 'navigate' && (typeof st.url !== 'string' || !st.url.trim())) {
-        errors.push(`steps[${i}] (navigate) requires a url`);
-      }
-      if (kind === 'key' && !String(st.key || st.value || '').trim()) {
-        errors.push(`steps[${i}] (key) requires a key name`);
-      }
-      if (st.causalRequests !== undefined && !Array.isArray(st.causalRequests)) {
-        errors.push(`steps[${i}].causalRequests must be an array when provided`);
+    }
+  }
+
+  if (hasSteps) {
+    if (!Array.isArray(workflow.steps) || (workflow.steps.length === 0 && !hasChapters)) {
+      errors.push('steps must be a non-empty array');
+    } else {
+      for (let i = 0; i < workflow.steps.length; i++) {
+        validateStepEntry(workflow.steps[i], `steps[${i}]`, errors);
+        totalSteps++;
       }
     }
+  }
+
+  if (totalSteps > 50) {
+    errors.push('steps cannot exceed 50 entries');
   }
 
   return {
@@ -344,12 +480,13 @@ export function compileWorkflowToPlan(
     subErrors.push('Resolved pageUrl/startUrl is not a valid http(s) URL');
   }
 
+  const { steps: flattenedSteps, chapters: chapterSummaries } = flattenWorkflowSteps(workflow);
   const allActions = [];
   const confirmationSteps = [];
   const blockedMutativeSteps = [];
 
-  for (let i = 0; i < workflow.steps.length; i++) {
-    const step = workflow.steps[i];
+  for (let i = 0; i < flattenedSteps.length; i++) {
+    const step = flattenedSteps[i];
     const rawType = String(step.type || step.action || '').trim().toLowerCase();
     // Map workflow 'key' step onto canonical Sliverback autonomous action 'press'
     const actionType = rawType === 'key' ? 'press' : rawType;
@@ -361,6 +498,10 @@ export function compileWorkflowToPlan(
       type: actionType,
       step_id: stepId,
     };
+    if (step.__chapter) {
+      action.chapter_id = step.__chapter.id;
+      action.chapter_title = step.__chapter.title;
+    }
     if (selector) action.selector = selector;
     if (typeof step.label === 'string' && step.label.trim()) {
       action.label = substitutePlaceholders(step.label.trim(), paramResult.resolved, subErrors, `steps[${i}].label`);
@@ -385,6 +526,15 @@ export function compileWorkflowToPlan(
       if (typeof step.deltaY === 'number') action.deltaY = step.deltaY;
     } else if (rawType === 'wait_for') {
       if (typeof step.timeoutMs === 'number') action.timeoutMs = step.timeoutMs;
+      if (typeof step.url === 'string' && step.url.trim()) {
+        action.url = substitutePlaceholders(step.url.trim(), paramResult.resolved, subErrors, `steps[${i}].url`);
+      }
+      if (typeof step.urlPattern === 'string' && step.urlPattern.trim()) {
+        action.urlPattern = substitutePlaceholders(step.urlPattern.trim(), paramResult.resolved, subErrors, `steps[${i}].urlPattern`);
+      }
+      if (typeof step.text === 'string' && step.text.trim()) {
+        action.text = substitutePlaceholders(step.text.trim(), paramResult.resolved, subErrors, `steps[${i}].text`);
+      }
     } else if (rawType === 'key') {
       action.key = substitutePlaceholders(String(step.key || step.value || ''), paramResult.resolved, subErrors, `steps[${i}].key`);
     }
@@ -402,6 +552,7 @@ export function compileWorkflowToPlan(
         requiresConfirmation: true,
         reason,
         mutativeRequestCount: mutativeRequests.length,
+        ...(step.__chapter ? { chapterId: step.__chapter.id, chapterTitle: step.__chapter.title } : {}),
       };
       confirmationSteps.push(gateInfo);
       blockedMutativeSteps.push(gateInfo);
@@ -431,6 +582,10 @@ export function compileWorkflowToPlan(
 
   const normPolicy = String(policyMode || 'autonomous').trim().toLowerCase();
 
+  const chapterMeta = chapterSummaries.length > 0
+    ? { chapters: chapterSummaries.map((c) => ({ id: c.id, title: c.title, stepCount: c.stepCount })) }
+    : {};
+
   if (normPolicy === 'readonly') {
     const readonlyActions = allActions.filter((a) => !a.mutative);
     const previewPlan = {
@@ -440,6 +595,7 @@ export function compileWorkflowToPlan(
       scope: 'session',
       page_url: targetPageUrl,
       summary: `Readonly preview of workflow "${workflow.title}" (${blockedMutativeSteps.length} mutative step(s) stripped)`,
+      ...chapterMeta,
       page_actions: readonlyActions,
     };
     const sec = verifyPlanSecurity(previewPlan, {
@@ -472,6 +628,7 @@ export function compileWorkflowToPlan(
     scope: 'session',
     page_url: targetPageUrl,
     summary: `Workflow: ${workflow.title}`,
+    ...chapterMeta,
     page_actions: allActions,
   };
 
@@ -524,7 +681,8 @@ export function renderWorkflowSkillMarkdown(workflow) {
   const description = String(workflow.description || `Compiled browser workflow for ${title}`);
   const startUrl = String(workflow.startUrl || '');
   const params = normalizeParamsList(workflow.params) || [];
-  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
+  const { steps } = flattenWorkflowSteps(workflow);
+  const hasChapters = Array.isArray(workflow.chapters) && workflow.chapters.length > 0;
 
   const lines = [
     '---',
@@ -540,6 +698,7 @@ export function renderWorkflowSkillMarkdown(workflow) {
     '',
     `- **Workflow ID:** \`${id}\``,
     `- **Start URL:** \`${startUrl}\``,
+    ...(hasChapters ? [`- **Chapters:** ${workflow.chapters.length}`] : []),
     '',
     '## Parameters',
     '',
@@ -564,13 +723,21 @@ export function renderWorkflowSkillMarkdown(workflow) {
   lines.push('## Steps', '');
 
   const confirmationGates = [];
+  let lastChapterId = null;
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i] || {};
+    if (step.__chapter && step.__chapter.id !== lastChapterId) {
+      lastChapterId = step.__chapter.id;
+      const chHeader = `### Chapter ${step.__chapter.index + 1}: ${step.__chapter.title}`;
+      lines.push('', chHeader);
+      if (step.__chapter.url) lines.push(`_Page:_ \`${step.__chapter.url}\``);
+      lines.push('');
+    }
     const kind = String(step.type || step.action || 'unknown').toLowerCase();
     const sel = resolveStepSelector(step);
     const { isMutative, reason } = classifyStepMutability(step);
-    const stepLabel = step.label || step.description || `${kind} ${sel || step.url || step.key || ''}`.trim();
+    const stepLabel = step.label || step.description || `${kind} ${sel || step.url || step.text || step.key || ''}`.trim();
     const badge = isMutative ? ' **[CONFIRMATION REQUIRED]**' : '';
 
     lines.push(`${i + 1}. **\`${kind}\`** — ${stepLabel}${badge}`);
@@ -578,6 +745,9 @@ export function renderWorkflowSkillMarkdown(workflow) {
     if (step.anchor) lines.push(`   - Resilient anchor: ${formatAnchorSummary(step.anchor)}`);
     if (step.value !== undefined) lines.push(`   - Value: \`${String(step.value)}\``);
     if (step.url) lines.push(`   - URL: \`${String(step.url)}\``);
+    if (step.urlPattern) lines.push(`   - URL pattern: \`${String(step.urlPattern)}\``);
+    if (step.text) lines.push(`   - Expected text: \`${String(step.text)}\``);
+    if (typeof step.timeoutMs === 'number') lines.push(`   - Timeout: \`${step.timeoutMs}ms\``);
     if (step.key) lines.push(`   - Key: \`${String(step.key)}\``);
 
     if (Array.isArray(step.causalRequests) && step.causalRequests.length > 0) {
@@ -608,4 +778,308 @@ export function renderWorkflowSkillMarkdown(workflow) {
   }
 
   return lines.join('\n');
+}
+
+function isDriverMissResult(res) {
+  if (res === false) return true;
+  if (res && typeof res === 'object' && (res.ok === false || res.found === false)) return true;
+  return false;
+}
+
+function extractResolvedSelector(resolved) {
+  if (typeof resolved === 'string' && resolved.trim()) return resolved.trim();
+  if (resolved && typeof resolved === 'object') {
+    const candidate = resolved.selector || resolved.newSelector || '';
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+}
+
+async function invokeDriverStep(driver, step, selector) {
+  switch (step.type) {
+    case 'click':
+      if (typeof driver.click !== 'function') throw new Error('driver.click is not implemented');
+      return driver.click(selector, step);
+    case 'fill':
+      if (typeof driver.fill !== 'function') throw new Error('driver.fill is not implemented');
+      return driver.fill(selector, step.value ?? '', step);
+    case 'select':
+      if (typeof driver.select !== 'function') throw new Error('driver.select is not implemented');
+      return driver.select(selector, step.value ?? '', step);
+    case 'check':
+      if (typeof driver.check !== 'function') throw new Error('driver.check is not implemented');
+      return driver.check(selector, step.checked !== false, step);
+    case 'press': {
+      const fn = typeof driver.press === 'function' ? driver.press : driver.key;
+      if (typeof fn !== 'function') throw new Error('driver.press is not implemented');
+      return fn.call(driver, step.key, step);
+    }
+    case 'navigate':
+      if (typeof driver.navigate !== 'function') throw new Error('driver.navigate is not implemented');
+      return driver.navigate(step.url, step);
+    case 'scroll':
+      if (typeof driver.scroll !== 'function') throw new Error('driver.scroll is not implemented');
+      return driver.scroll({ x: step.x ?? 0, y: step.y ?? 0, deltaY: step.deltaY, selector: selector || undefined }, step);
+    case 'wait_for': {
+      const fn = typeof driver.waitFor === 'function' ? driver.waitFor : driver.wait_for;
+      if (typeof fn !== 'function') throw new Error('driver.waitFor is not implemented');
+      const target = selector || { url: step.url, urlPattern: step.urlPattern, text: step.text, timeoutMs: step.timeoutMs };
+      return fn.call(driver, target, {
+        timeoutMs: step.timeoutMs,
+        url: step.url,
+        urlPattern: step.urlPattern,
+        text: step.text,
+        step,
+      });
+    }
+    default:
+      throw new Error(`Unsupported step type "${step.type}"`);
+  }
+}
+
+/**
+ * Live Demonstration-to-Skill Workflow Runner.
+ *
+ * Validates and compiles a `vitamin.workflow.v1` workflow, then executes each step against `driver`
+ * (`{ click, fill, select, check, press, navigate, scroll, waitFor, resolveAnchor }`):
+ *   - Enforces `policyMode === 'readonly'` by blocking mutative steps (`status: 'blocked_readonly'`).
+ *   - Fail-closed in `policyMode === 'autonomous'`: EVERY step with `requiresConfirmation` or `mutative`
+ *     MUST be approved by `await confirmMutative(step)` (if omitted or falsy -> `status: 'declined_by_user'`).
+ *   - Falls back to `driver.resolveAnchor(step.anchor)` whenever `step.selector` fails to match directly.
+ *
+ * Returns `{ ok, policyMode, executed, skipped, blocked, results }`.
+ */
+export async function executeWorkflow(
+  workflow,
+  {
+    driver,
+    paramValues = {},
+    policyMode = 'autonomous',
+    confirmMutative = null,
+    pageUrl,
+  } = {}
+) {
+  const normPolicy = String(policyMode || 'autonomous').trim().toLowerCase();
+
+  if (!driver || typeof driver !== 'object') {
+    return {
+      ok: false,
+      error: 'driver_required',
+      policyMode: normPolicy,
+      executed: 0,
+      skipped: 0,
+      blocked: 0,
+      results: [],
+    };
+  }
+
+  const compiled = compileWorkflowToPlan(workflow, {
+    paramValues,
+    policyMode: normPolicy,
+    pageUrl,
+  });
+  if (!compiled.ok) {
+    return {
+      ok: false,
+      error: compiled.error || 'workflow_compile_failed',
+      errors: compiled.errors || [],
+      policyMode: normPolicy,
+      executed: 0,
+      skipped: 0,
+      blocked: 0,
+      results: [],
+    };
+  }
+
+  // Reconstruct full ordered runtime step list (including mutative steps even when compiled in readonly
+  // mode so readonly execution records explicit `blocked_readonly` entries for them).
+  const paramResult = buildResolvedParams(workflow, paramValues);
+  const subErrors = [];
+  const { steps: rawFlatSteps } = flattenWorkflowSteps(workflow);
+  const runtimeSteps = rawFlatSteps.map((rawStep, index) => {
+    const rawType = String(rawStep.type || rawStep.action || '').trim().toLowerCase();
+    const type = rawType === 'key' ? 'press' : rawType;
+    const selector = resolveStepSelector(rawStep);
+    const { isMutative, reason } = classifyStepMutability(rawStep);
+    const stepId = String(rawStep.id || `step-${index + 1}`);
+    const out = {
+      index,
+      stepId,
+      type,
+      selector: selector || '',
+      anchor: rawStep.anchor && typeof rawStep.anchor === 'object' ? rawStep.anchor : null,
+      mutative: isMutative,
+      requiresConfirmation: Boolean(rawStep.requiresConfirmation === true || isMutative),
+      reason: rawStep.confirmationReason || reason || '',
+      ...(rawStep.__chapter ? { chapterId: rawStep.__chapter.id, chapterTitle: rawStep.__chapter.title } : {}),
+    };
+    if (typeof rawStep.label === 'string' && rawStep.label.trim()) {
+      out.label = substitutePlaceholders(rawStep.label.trim(), paramResult.resolved, subErrors, `steps[${index}].label`);
+    }
+    if (rawType === 'fill' || rawType === 'select') {
+      out.value = rawStep.value !== undefined
+        ? substitutePlaceholders(String(rawStep.value), paramResult.resolved, subErrors, `steps[${index}].value`)
+        : '';
+    } else if (rawType === 'check') {
+      out.checked = rawStep.checked !== undefined ? Boolean(rawStep.checked) : true;
+    } else if (rawType === 'navigate') {
+      out.url = substitutePlaceholders(String(rawStep.url || ''), paramResult.resolved, subErrors, `steps[${index}].url`);
+    } else if (rawType === 'scroll') {
+      if (typeof rawStep.x === 'number') out.x = rawStep.x;
+      if (typeof rawStep.y === 'number') out.y = rawStep.y;
+      if (typeof rawStep.deltaY === 'number') out.deltaY = rawStep.deltaY;
+    } else if (rawType === 'wait_for') {
+      if (typeof rawStep.timeoutMs === 'number') out.timeoutMs = rawStep.timeoutMs;
+      if (typeof rawStep.url === 'string' && rawStep.url.trim()) {
+        out.url = substitutePlaceholders(rawStep.url.trim(), paramResult.resolved, subErrors, `steps[${index}].url`);
+      }
+      if (typeof rawStep.urlPattern === 'string' && rawStep.urlPattern.trim()) {
+        out.urlPattern = substitutePlaceholders(rawStep.urlPattern.trim(), paramResult.resolved, subErrors, `steps[${index}].urlPattern`);
+      }
+      if (typeof rawStep.text === 'string' && rawStep.text.trim()) {
+        out.text = substitutePlaceholders(rawStep.text.trim(), paramResult.resolved, subErrors, `steps[${index}].text`);
+      }
+    } else if (rawType === 'key') {
+      out.key = substitutePlaceholders(String(rawStep.key || rawStep.value || ''), paramResult.resolved, subErrors, `steps[${index}].key`);
+    }
+    return out;
+  });
+
+  let executed = 0;
+  let skipped = 0;
+  let blocked = 0;
+  let failed = 0;
+  let declined = 0;
+  const results = [];
+
+  for (const step of runtimeSteps) {
+    const isGated = Boolean(step.requiresConfirmation || step.mutative);
+    if (isGated) {
+      if (normPolicy === 'readonly') {
+        blocked++;
+        results.push({
+          index: step.index,
+          stepId: step.stepId,
+          type: step.type,
+          selector: step.selector || null,
+          status: 'blocked_readonly',
+          reason: step.reason || 'Mutative step blocked in readonly policy mode',
+        });
+        continue;
+      }
+
+      // Autonomous mode: strictly fail-closed unless confirmMutative is provided and returns truthy
+      let approved = false;
+      if (typeof confirmMutative === 'function') {
+        try {
+          approved = Boolean(await confirmMutative(step));
+        } catch {
+          approved = false;
+        }
+      }
+      if (!approved) {
+        skipped++;
+        declined++;
+        results.push({
+          index: step.index,
+          stepId: step.stepId,
+          type: step.type,
+          selector: step.selector || null,
+          status: 'declined_by_user',
+          reason: typeof confirmMutative === 'function'
+            ? (step.reason || 'Mutative step declined by user confirmation callback')
+            : 'Fail-closed: confirmMutative callback required for mutative step',
+        });
+        continue;
+      }
+    }
+
+    const usesSelector = ['click', 'fill', 'select', 'check', 'wait_for'].includes(step.type);
+    let activeSelector = step.selector || '';
+    let usedAnchorFallback = false;
+    let driverOutput = null;
+    let stepErr = null;
+
+    if (usesSelector && !activeSelector && step.anchor && typeof driver.resolveAnchor === 'function') {
+      try {
+        const resolved = extractResolvedSelector(await driver.resolveAnchor(step.anchor, step));
+        if (resolved) {
+          activeSelector = resolved;
+          usedAnchorFallback = true;
+        }
+      } catch (err) {
+        stepErr = err;
+      }
+    }
+
+    if (!stepErr) {
+      try {
+        driverOutput = await invokeDriverStep(driver, step, activeSelector);
+        if (usesSelector && isDriverMissResult(driverOutput) && step.anchor && typeof driver.resolveAnchor === 'function') {
+          const resolved = extractResolvedSelector(await driver.resolveAnchor(step.anchor, step));
+          if (resolved) {
+            activeSelector = resolved;
+            usedAnchorFallback = true;
+            driverOutput = await invokeDriverStep(driver, step, activeSelector);
+          }
+        }
+        if (usesSelector && isDriverMissResult(driverOutput)) {
+          stepErr = new Error(driverOutput?.error || `Selector "${activeSelector}" did not match`);
+        }
+      } catch (err) {
+        if (usesSelector && !usedAnchorFallback && step.anchor && typeof driver.resolveAnchor === 'function') {
+          try {
+            const resolved = extractResolvedSelector(await driver.resolveAnchor(step.anchor, step));
+            if (resolved) {
+              activeSelector = resolved;
+              usedAnchorFallback = true;
+              driverOutput = await invokeDriverStep(driver, step, activeSelector);
+              if (isDriverMissResult(driverOutput)) {
+                stepErr = new Error(driverOutput?.error || `Resolved anchor selector "${activeSelector}" did not match`);
+              }
+            } else {
+              stepErr = err;
+            }
+          } catch (retryErr) {
+            stepErr = retryErr;
+          }
+        } else {
+          stepErr = err;
+        }
+      }
+    }
+
+    if (stepErr) {
+      failed++;
+      results.push({
+        index: step.index,
+        stepId: step.stepId,
+        type: step.type,
+        selector: activeSelector || null,
+        status: 'failed',
+        usedAnchorFallback,
+        error: String(stepErr?.message || stepErr),
+      });
+    } else {
+      executed++;
+      results.push({
+        index: step.index,
+        stepId: step.stepId,
+        type: step.type,
+        selector: activeSelector || null,
+        status: 'executed',
+        usedAnchorFallback,
+        ...(driverOutput !== undefined ? { output: driverOutput } : {}),
+      });
+    }
+  }
+
+  return {
+    ok: failed === 0 && declined === 0,
+    policyMode: normPolicy,
+    executed,
+    skipped,
+    blocked,
+    results,
+  };
 }

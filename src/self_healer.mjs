@@ -46,13 +46,24 @@ function escapeCssIdent(val) {
   return String(val || '').replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');
 }
 
-function normalizeText(str) {
+export function normalizeText(str) {
   return String(str || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-function tokenJaccard(a, b) {
-  const ta = new Set(normalizeText(a).split(' ').filter(Boolean));
-  const tb = new Set(normalizeText(b).split(' ').filter(Boolean));
+/**
+ * Jaccard word-token overlap in [0, 1] after case-folding and stripping punctuation.
+ * Handles copy tweaks such as "Save Changes" -> "Save changes" (1.0) or
+ * "Book Now" -> "Book room now" (0.667).
+ */
+export function tokenOverlap(a, b) {
+  const tokenize = (s) => new Set(
+    normalizeText(s)
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .split(' ')
+      .filter(Boolean)
+  );
+  const ta = tokenize(a);
+  const tb = tokenize(b);
   if (ta.size === 0 || tb.size === 0) return 0;
   let inter = 0;
   for (const t of ta) {
@@ -249,15 +260,28 @@ function buildResilientSelectorForCandidate(cand, matchedBy) {
   if (cand.href && String(cand.href).trim()) {
     return `${tag || 'a'}[href="${escapeCssAttrValue(String(cand.href).trim())}"]`;
   }
+  if (cand.role && String(cand.role).trim()) {
+    const parentPrefix = cand.parentRole && String(cand.parentRole).trim()
+      ? `[role="${escapeCssAttrValue(String(cand.parentRole).trim())}"] `
+      : (cand.parentTag && String(cand.parentTag).trim() ? `${String(cand.parentTag).trim().toLowerCase()} ` : '');
+    return `${parentPrefix}${tag}[role="${escapeCssAttrValue(String(cand.role).trim())}"]`;
+  }
   if (matchedBy === 'text' && tag && cand.label) {
     return `${tag}[aria-label="${escapeCssAttrValue(String(cand.label).trim())}"]`;
   }
   return null;
 }
 
+const FUZZY_CONFIDENCE_THRESHOLD = 0.65;
+
 /**
  * Re-anchor a broken CSS selector using saved semantic anchor metadata and live candidate elements,
  * strictly avoiding auto-generated framework IDs (`:r...`, `radix-...`, `headlessui-...`, `mui-...`, 4+ digits).
+ *
+ * Combines exact semantic attribute priority (`testId`, durable `id`, `name`, `label`, `href`)
+ * with fuzzy scoring: case-insensitive normalized text comparison, Jaccard word-token overlap
+ * (`tokenOverlap`), and parent-landmark context bonuses (`parentTag`, `parentRole`, `tag`).
+ * Fuzzy matches require `confidence >= 0.65`.
  *
  * Returns `{ healed, oldSelector, newSelector, matchedBy, confidence }`.
  */
@@ -281,7 +305,8 @@ export function healSelectorWithAnchors(brokenSelector, savedAnchors = {}, candi
       anchor = savedAnchors[oldSelector];
     } else if (
       'tag' in savedAnchors || 'id' in savedAnchors || 'testId' in savedAnchors ||
-      'href' in savedAnchors || 'label' in savedAnchors || 'name' in savedAnchors || 'text' in savedAnchors
+      'href' in savedAnchors || 'label' in savedAnchors || 'name' in savedAnchors ||
+      'text' in savedAnchors || 'parentTag' in savedAnchors || 'parentRole' in savedAnchors
     ) {
       anchor = savedAnchors;
     }
@@ -296,6 +321,8 @@ export function healSelectorWithAnchors(brokenSelector, savedAnchors = {}, candi
   const anchorHref = String(anchor.href || '').trim();
   const anchorHrefPath = normalizeHrefPath(anchorHref);
   const anchorText = normalizeText(anchor.text);
+  const anchorParentTag = normalizeText(anchor.parentTag);
+  const anchorParentRole = normalizeText(anchor.parentRole);
 
   let best = null;
 
@@ -305,8 +332,15 @@ export function healSelectorWithAnchors(brokenSelector, savedAnchors = {}, candi
     const sameTag = Boolean(anchorTag && candTag && anchorTag === candTag);
     const tagMismatch = Boolean(anchorTag && candTag && anchorTag !== candTag);
 
+    const candParentTag = normalizeText(cand.parentTag);
+    const candParentRole = normalizeText(cand.parentRole);
+    const sameParentTag = Boolean(anchorParentTag && candParentTag && anchorParentTag === candParentTag);
+    const sameParentRole = Boolean(anchorParentRole && candParentRole && anchorParentRole === candParentRole);
+    const landmarkBonus = (sameParentTag ? 0.05 : 0) + (sameParentRole ? 0.07 : 0);
+
     let score = 0;
     let matchedBy = null;
+    let isFuzzy = false;
 
     const candTestId = String(cand.testId || '').trim();
     const candId = String(cand.id || '').trim();
@@ -315,6 +349,7 @@ export function healSelectorWithAnchors(brokenSelector, savedAnchors = {}, candi
     const candHref = String(cand.href || '').trim();
     const candText = normalizeText(cand.text);
 
+    // 1. Exact high-priority semantic anchors (always outrank fuzzy matches)
     if (anchorTestId && candTestId && anchorTestId === candTestId) {
       score = sameTag ? 0.99 : 0.96;
       matchedBy = 'testId';
@@ -322,46 +357,85 @@ export function healSelectorWithAnchors(brokenSelector, savedAnchors = {}, candi
       score = sameTag ? 0.96 : 0.93;
       matchedBy = 'id';
     } else if (anchorName && candName && anchorName === candName) {
-      score = sameTag ? 0.9 : 0.82;
+      score = (sameTag ? 0.9 : 0.82) + landmarkBonus * 0.5;
       matchedBy = 'name';
     } else if (anchorLabel && candLabel && anchorLabel === candLabel) {
-      score = sameTag ? 0.88 : 0.8;
+      score = (sameTag ? 0.88 : 0.8) + landmarkBonus * 0.5;
       matchedBy = 'label';
-    } else if (anchorHref && candHref) {
-      if (anchorHref === candHref) {
-        score = sameTag ? 0.88 : 0.84;
-        matchedBy = 'href';
-      } else if (anchorHrefPath && anchorHrefPath === normalizeHrefPath(candHref)) {
-        score = sameTag ? 0.8 : 0.74;
-        matchedBy = 'href';
-      }
-    } else if (anchorText && candText) {
-      if (anchorText === candText) {
-        score = sameTag ? 0.78 : 0.68;
-        matchedBy = 'text';
-      } else {
-        const jac = tokenJaccard(anchorText, candText);
-        if (jac >= 0.6) {
-          score = Number((0.55 + jac * 0.18 + (sameTag ? 0.05 : 0)).toFixed(3));
-          matchedBy = 'text';
+    } else if (anchorHref && candHref && anchorHref === candHref) {
+      score = (sameTag ? 0.88 : 0.84) + landmarkBonus * 0.5;
+      matchedBy = 'href';
+    } else if (anchorHref && candHref && anchorHrefPath && anchorHrefPath === normalizeHrefPath(candHref)) {
+      score = (sameTag ? 0.8 : 0.74) + landmarkBonus * 0.5;
+      matchedBy = 'href';
+    } else if (anchorText && candText && anchorText === candText) {
+      // Exact case-insensitive normalized text match (e.g. "Save Changes" -> "Save changes")
+      score = 0.74 + (sameTag ? 0.06 : 0) + landmarkBonus;
+      matchedBy = 'text';
+    } else {
+      // 2. Fuzzy anchor scoring: Jaccard word-token overlap on label or text + landmark context bonus
+      let bestFuzzyScore = 0;
+      let bestFuzzyKind = null;
+
+      if (anchorLabel && candLabel) {
+        const overlap = tokenOverlap(anchorLabel, candLabel);
+        if (overlap >= 0.45) {
+          const s = 0.52 + overlap * 0.24 + (sameTag ? 0.06 : 0) + landmarkBonus;
+          if (s > bestFuzzyScore) {
+            bestFuzzyScore = s;
+            bestFuzzyKind = 'fuzzy_label';
+          }
         }
+      }
+
+      if (anchorText && candText) {
+        const overlap = tokenOverlap(anchorText, candText);
+        if (overlap >= 0.45) {
+          const s = 0.5 + overlap * 0.25 + (sameTag ? 0.06 : 0) + landmarkBonus;
+          if (s > bestFuzzyScore) {
+            bestFuzzyScore = s;
+            bestFuzzyKind = 'fuzzy_text';
+          }
+        }
+      }
+
+      // Cross-field fuzzy fallback (e.g. visible text moved to aria-label or vice versa)
+      const anchorCopy = anchorText || anchorLabel;
+      const candCopy = candText || candLabel;
+      if (anchorCopy && candCopy && !bestFuzzyKind) {
+        const overlap = tokenOverlap(anchorCopy, candCopy);
+        if (overlap >= 0.5) {
+          const s = 0.48 + overlap * 0.24 + (sameTag ? 0.06 : 0) + landmarkBonus;
+          if (s > bestFuzzyScore) {
+            bestFuzzyScore = s;
+            bestFuzzyKind = 'fuzzy_text';
+          }
+        }
+      }
+
+      if (bestFuzzyKind) {
+        score = Math.min(0.92, bestFuzzyScore);
+        matchedBy = bestFuzzyKind;
+        isFuzzy = true;
       }
     }
 
     if (!matchedBy) continue;
     if (tagMismatch) score = Math.max(0, Number((score - 0.12).toFixed(3)));
-    if (score < 0.55) continue;
+    const minThreshold = isFuzzy ? FUZZY_CONFIDENCE_THRESHOLD : 0.55;
+    if (score < minThreshold) continue;
 
     const candidateSelector = buildResilientSelectorForCandidate(cand, matchedBy);
     if (!candidateSelector || selectorContainsAutoId(candidateSelector)) continue;
 
-    if (!best || score > best.confidence) {
+    const finalScore = Number(Math.min(1, score).toFixed(3));
+    if (!best || finalScore > best.confidence) {
       best = {
         healed: true,
         oldSelector,
         newSelector: candidateSelector,
         matchedBy,
-        confidence: Number(Math.min(1, score).toFixed(3)),
+        confidence: finalScore,
       };
     }
   }
@@ -524,5 +598,311 @@ export function planSelfHeal({
     mergedFiles,
     conflicts,
     summary: summaryParts.join('; '),
+  };
+}
+
+function extractCssSelectors(cssText) {
+  const cleaned = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const selectors = [];
+  let depth = 0;
+  let buf = '';
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '{') {
+      const header = buf.trim();
+      buf = '';
+      if (header && !header.startsWith('@')) {
+        for (const part of header.split(',')) {
+          const sel = part.trim();
+          if (sel && !sel.startsWith('@') && !/^(?:from|to|\d+%)$/i.test(sel)) {
+            selectors.push(sel);
+          }
+        }
+      }
+      depth++;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      buf = '';
+    } else if (depth === 0 || (depth > 0 && ch === ';')) {
+      if (depth === 0) buf += ch;
+      else buf = '';
+    } else if (depth > 0) {
+      // Track nested block headers (e.g. inside @media { .foo { ... } })
+      buf += ch;
+    }
+  }
+  return selectors;
+}
+
+function extractQuerySelectorsFromCode(codeText) {
+  const out = [];
+  const src = String(codeText || '');
+  for (const m of src.matchAll(/\bquerySelector(?:All)?\s*\(\s*(['"`])([^'"`]+)\1\s*\)/g)) {
+    const sel = m[2].trim();
+    if (sel) out.push(sel);
+  }
+  return out;
+}
+
+function normalizeAnchorSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  return {
+    tag: String(snap.tag || snap.tagName || '').trim().toLowerCase(),
+    id: String(snap.id || '').trim(),
+    testId: String(snap.testId ?? snap.dataTestId ?? snap['data-testid'] ?? '').trim(),
+    href: String(snap.href || '').trim(),
+    label: String(snap.label ?? snap.ariaLabel ?? snap['aria-label'] ?? '').trim(),
+    name: String(snap.name || '').trim(),
+    text: String(snap.text ?? snap.innerText ?? snap.textContent ?? '').trim(),
+    parentTag: String(snap.parentTag ?? snap.parent?.tag ?? snap.parent?.tagName ?? '').trim().toLowerCase(),
+    parentRole: String(snap.parentRole ?? snap.parent?.role ?? '').trim().toLowerCase(),
+  };
+}
+
+function snapshotMatchesSelector(selector, snap) {
+  if (!snap || typeof snap !== 'object') return false;
+  if (typeof snap.selector === 'string' && snap.selector.trim() === selector) return true;
+  if (typeof snap.matchedSelector === 'string' && snap.matchedSelector.trim() === selector) return true;
+  if (Array.isArray(snap.selectors) && snap.selectors.some((s) => String(s || '').trim() === selector)) return true;
+
+  // Strip :not(...) content-root guard suffix for snapshot lookup
+  const baseSel = selector.replace(/:not\([^)]*\)/g, '').trim();
+  if (baseSel && baseSel !== selector && typeof snap.selector === 'string' && snap.selector.trim() === baseSel) {
+    return true;
+  }
+
+  const idMatch = /^#([^\s.,>+~[:]+)$/.exec(baseSel);
+  if (idMatch && snap.id && String(snap.id).trim() === idMatch[1].replace(/\\:/g, ':')) return true;
+
+  const testIdMatch = /^\[data-testid=["']([^"']+)["']\]$/.exec(baseSel);
+  const snapTestId = String(snap.testId ?? snap.dataTestId ?? snap['data-testid'] ?? '').trim();
+  if (testIdMatch && snapTestId && snapTestId === testIdMatch[1]) return true;
+
+  const classMatch = /^\.([a-zA-Z0-9_-]+)$/.exec(baseSel);
+  if (classMatch) {
+    const classList = Array.isArray(snap.classes)
+      ? snap.classes
+      : String(snap.className || '').split(/\s+/).filter(Boolean);
+    if (classList.includes(classMatch[1])) return true;
+  }
+  return false;
+}
+
+/**
+ * Extract selectors from a Sliverback plan (`dom_css_rules`, `action_guards`, `live_mutators`,
+ * `viewport_analyzers`) and pair them with matching element snapshots into a persistable
+ * `savedAnchors` map (`{ [selector]: { tag, id, testId, href, label, name, text, parentTag, parentRole } }`).
+ */
+export function extractSavedAnchorsFromPlan(plan, elementSnapshots = []) {
+  const savedAnchors = {};
+  if (!plan || typeof plan !== 'object') return savedAnchors;
+
+  const selectorEntries = [];
+  const pushSelector = (raw, fallbackAnchor = null) => {
+    const sel = String(raw || '').trim();
+    if (sel) selectorEntries.push({ selector: sel, fallbackAnchor });
+  };
+
+  const rulePlanes = ['dom_css_rules', 'action_guards', 'live_mutators', 'viewport_analyzers'];
+  for (const plane of rulePlanes) {
+    const items = Array.isArray(plan[plane]) ? plan[plane] : [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const embeddedAnchor = item.anchor && typeof item.anchor === 'object' ? item.anchor : null;
+
+      for (const field of ['selector', 'target_selector', 'targetSelector', 'match_selector', 'container_selector', 'containerSelector', 'item_selector', 'itemSelector']) {
+        if (typeof item[field] === 'string' && item[field].trim()) {
+          pushSelector(item[field], embeddedAnchor);
+        }
+      }
+      if (Array.isArray(item.selectors)) {
+        for (const s of item.selectors) pushSelector(s, embeddedAnchor);
+      }
+      if (typeof item.css === 'string' && item.css.trim()) {
+        for (const s of extractCssSelectors(item.css)) pushSelector(s, embeddedAnchor);
+      }
+      for (const codeField of ['dom_code', 'code', 'condition_code', 'predicate_code']) {
+        if (typeof item[codeField] === 'string' && item[codeField].trim()) {
+          for (const s of extractQuerySelectorsFromCode(item[codeField])) pushSelector(s, embeddedAnchor);
+        }
+      }
+    }
+  }
+
+  const snapList = Array.isArray(elementSnapshots) ? elementSnapshots : [];
+  const snapMap = !Array.isArray(elementSnapshots) && elementSnapshots && typeof elementSnapshots === 'object'
+    ? elementSnapshots
+    : null;
+
+  for (const { selector, fallbackAnchor } of selectorEntries) {
+    if (savedAnchors[selector]) continue;
+    let matchedSnap = null;
+    if (snapMap && snapMap[selector] && typeof snapMap[selector] === 'object') {
+      matchedSnap = snapMap[selector];
+    } else {
+      matchedSnap = snapList.find((snap) => snapshotMatchesSelector(selector, snap)) || null;
+    }
+    const source = matchedSnap || fallbackAnchor;
+    if (source) {
+      const normalized = normalizeAnchorSnapshot(source);
+      if (normalized) savedAnchors[selector] = normalized;
+    }
+  }
+
+  return savedAnchors;
+}
+
+function replaceSelectorsInJsonValue(value, repairs) {
+  if (typeof value === 'string') {
+    let out = value;
+    for (const rep of repairs) {
+      out = replaceSelectorInText(out, rep.oldSelector, rep.newSelector);
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => replaceSelectorsInJsonValue(item, repairs));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = replaceSelectorsInJsonValue(v, repairs);
+    }
+    return out;
+  }
+  return value;
+}
+
+function isJsonLikePath(filePath) {
+  return /\.json$/i.test(String(filePath || ''));
+}
+
+function isRuleOrStylePath(filePath) {
+  return /\.(?:css|scss|less|json|html?|txt)$/i.test(String(filePath || ''));
+}
+
+/**
+ * Apply a `planSelfHeal` result cleanly onto a copy of `workspaceFiles`, validating any rebased
+ * JavaScript files via `scanPatchSecurity` and returning an `undoSnapshot` for one-click rollback.
+ *
+ * Returns `{ ok, applied, appliedFiles, updatedFiles, undoSnapshot, summary }`.
+ */
+export function applySelfHealToWorkspace({
+  workspaceFiles = {},
+  healPlan = null,
+  pageUrl = 'https://example.com/',
+} = {}) {
+  const updatedFiles = { ...(workspaceFiles && typeof workspaceFiles === 'object' ? workspaceFiles : {}) };
+  const undoSnapshot = {};
+
+  if (!healPlan || typeof healPlan !== 'object') {
+    return {
+      ok: true,
+      applied: false,
+      appliedFiles: [],
+      updatedFiles,
+      undoSnapshot,
+      summary: 'No self-heal plan provided',
+    };
+  }
+
+  let siteOrigin = '';
+  try {
+    siteOrigin = new URL(pageUrl).origin;
+  } catch {
+    siteOrigin = '';
+  }
+
+  const healedRepairs = Array.isArray(healPlan.selectorRepairs)
+    ? healPlan.selectorRepairs.filter((r) => r && r.healed && r.oldSelector && r.newSelector && r.oldSelector !== r.newSelector)
+    : [];
+
+  const mergedFiles = healPlan.mergedFiles && typeof healPlan.mergedFiles === 'object'
+    ? healPlan.mergedFiles
+    : {};
+
+  // 1. Validate every rebased JS file in mergedFiles via scanPatchSecurity before applying anything
+  for (const [filePath, nextContent] of Object.entries(mergedFiles)) {
+    if (typeof nextContent !== 'string') continue;
+    if (isJsLikePath(filePath)) {
+      const baseContent = typeof workspaceFiles[filePath] === 'string' ? workspaceFiles[filePath] : '';
+      const sec = scanPatchSecurity(baseContent, nextContent, { siteOrigin });
+      if (sec.blocked) {
+        return {
+          ok: false,
+          applied: false,
+          blocked: true,
+          file: filePath,
+          violations: sec.violations,
+          appliedFiles: [],
+          updatedFiles: { ...workspaceFiles },
+          undoSnapshot: {},
+          summary: `Self-heal blocked by security gate on ${filePath}`,
+        };
+      }
+    }
+  }
+
+  // 2. Apply mergedFiles onto the workspace copy
+  for (const [filePath, nextContent] of Object.entries(mergedFiles)) {
+    if (typeof nextContent !== 'string') continue;
+    if (updatedFiles[filePath] !== nextContent) {
+      updatedFiles[filePath] = nextContent;
+    }
+  }
+
+  // 3. Apply healed selector repairs across CSS/JSON/HTML rule files
+  if (healedRepairs.length > 0) {
+    for (const [filePath, content] of Object.entries(updatedFiles)) {
+      if (typeof content !== 'string' || !isRuleOrStylePath(filePath)) continue;
+      let next = content;
+      if (isJsonLikePath(filePath)) {
+        try {
+          const parsed = JSON.parse(content);
+          const rewritten = replaceSelectorsInJsonValue(parsed, healedRepairs);
+          const serialized = JSON.stringify(rewritten, null, 2);
+          if (serialized !== JSON.stringify(parsed, null, 2)) {
+            next = serialized;
+          }
+        } catch {
+          for (const rep of healedRepairs) {
+            next = replaceSelectorInText(next, rep.oldSelector, rep.newSelector);
+          }
+        }
+      } else {
+        for (const rep of healedRepairs) {
+          next = replaceSelectorInText(next, rep.oldSelector, rep.newSelector);
+        }
+      }
+      if (next !== content) {
+        updatedFiles[filePath] = next;
+      }
+    }
+  }
+
+  // 4. Record exact original contents in undoSnapshot for every changed file
+  const appliedFiles = [];
+  for (const filePath of Object.keys(updatedFiles)) {
+    const hadOriginal = Object.prototype.hasOwnProperty.call(workspaceFiles, filePath);
+    const originalVal = hadOriginal ? workspaceFiles[filePath] : null;
+    if (!hadOriginal || updatedFiles[filePath] !== originalVal) {
+      undoSnapshot[filePath] = originalVal;
+      appliedFiles.push(filePath);
+    }
+  }
+
+  const applied = appliedFiles.length > 0;
+  const summary = applied
+    ? `Applied self-heal to ${appliedFiles.length} file(s): ${appliedFiles.join(', ')}`
+    : 'No workspace files required modification';
+
+  return {
+    ok: true,
+    applied,
+    appliedFiles,
+    updatedFiles,
+    undoSnapshot,
+    summary,
   };
 }
