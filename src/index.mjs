@@ -33,3 +33,6 @@ export * from './ux_hygiene.mjs';
 export * from './filter_lists.mjs';
 export * from './page_adaptation.mjs';
 export * from './source_hooks.mjs';
+export * from './web_lens.mjs';
+export * from './self_healer.mjs';
+export * from './workflow_compiler.mjs';
