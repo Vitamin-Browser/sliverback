@@ -725,34 +725,107 @@ const LINUX_TERMINALS = [
   ['alacritty', ['-e']], ['wezterm', ['start', '--']], ['foot', []], ['xterm', ['-e']],
 ];
 
-function findLinuxTerminal(env) {
-  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return null;
-  const own = String(env.TERMINAL || '').trim();
-  if (own) {
-    const command = path.isAbsolute(own) ? (isExecutableFile(own, 'linux') ? own : null) : findBinaryInPath(own, { env, platform: 'linux' });
-    const known = LINUX_TERMINALS.find(([name]) => name === path.basename(own));
-    if (command) return { command, args: known ? known[1] : ['-e'] };
-  }
-  for (const [name, args] of LINUX_TERMINALS) {
-    const command = findBinaryInPath(name, { env, platform: 'linux' });
-    if (command) return { command, args };
+const MACOS_TERMINALS = [
+  { id: 'terminal', name: 'Terminal', app: 'Terminal', style: 'command' },
+  { id: 'iterm', name: 'iTerm2', app: 'iTerm', style: 'command', bundles: ['/Applications/iTerm.app', '~/Applications/iTerm.app'] },
+  { id: 'ghostty', name: 'Ghostty', app: 'Ghostty', style: 'open-exec', execArgs: ['-e', '/bin/sh'], bundles: ['/Applications/Ghostty.app', '~/Applications/Ghostty.app'] },
+  { id: 'warp', name: 'Warp', app: 'Warp', style: 'command', bundles: ['/Applications/Warp.app', '~/Applications/Warp.app'] },
+  { id: 'kitty', name: 'Kitty', app: 'kitty', style: 'open-exec', execArgs: ['/bin/sh'], bundles: ['/Applications/kitty.app', '~/Applications/kitty.app'] },
+  { id: 'wezterm', name: 'WezTerm', app: 'WezTerm', style: 'open-exec', execArgs: ['start', '--', '/bin/sh'], bundles: ['/Applications/WezTerm.app', '~/Applications/WezTerm.app'] },
+  { id: 'alacritty', name: 'Alacritty', app: 'Alacritty', style: 'open-exec', execArgs: ['-e', '/bin/sh'], bundles: ['/Applications/Alacritty.app', '~/Applications/Alacritty.app'] },
+];
+
+function macAppPath(entry, env) {
+  if (!entry.bundles) return entry.app;
+  const home = env?.HOME || os.homedir();
+  for (const raw of entry.bundles) {
+    const p = raw.startsWith('~/') ? path.join(home, raw.slice(2)) : raw;
+    if (fs.existsSync(p)) return p;
   }
   return null;
 }
 
-/** Run the handoff's script in a new terminal window. Rejects if the window clearly didn't open. */
-async function runInTerminal(scriptPath, { cwd, env, platform }) {
+/** Installed terminal emulators on this platform (`[{ id, name, app }]`). */
+export function detectTerminals({ env = process.env, platform = process.platform } = {}) {
+  if (platform === 'darwin') {
+    const out = [];
+    for (const entry of MACOS_TERMINALS) {
+      const found = macAppPath(entry, env);
+      if (found) out.push({ id: entry.id, name: entry.name, app: entry.app, path: found });
+    }
+    return out;
+  }
+  if (platform === 'win32') {
+    const out = [];
+    if (findBinaryInPath('wt', { env, platform })) out.push({ id: 'wt', name: 'Windows Terminal', app: 'wt' });
+    out.push({ id: 'cmd', name: 'Command Prompt', app: 'cmd' });
+    return out;
+  }
+  const out = [];
+  for (const [name] of LINUX_TERMINALS) {
+    const found = findBinaryInPath(name, { env, platform: 'linux' });
+    if (found) out.push({ id: name, name, app: found });
+  }
+  return out;
+}
+
+function findLinuxTerminal(env, preferred = '') {
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return null;
+  const candidates = [preferred, String(env.VITAMIN_TERMINAL || env.SLIVERBACK_TERMINAL || '').trim(), String(env.TERMINAL || '').trim()].filter(Boolean);
+  for (const own of candidates) {
+    const command = path.isAbsolute(own) ? (isExecutableFile(own, 'linux') ? own : null) : findBinaryInPath(own, { env, platform: 'linux' });
+    const known = LINUX_TERMINALS.find(([name]) => name === path.basename(own));
+    if (command) return { command, args: known ? known[1] : ['-e'], app: path.basename(command) };
+  }
+  for (const [name, args] of LINUX_TERMINALS) {
+    const command = findBinaryInPath(name, { env, platform: 'linux' });
+    if (command) return { command, args, app: name };
+  }
+  return null;
+}
+
+function resolveMacTerminal(env, preferred = '') {
+  const wanted = String(preferred || env.VITAMIN_TERMINAL || env.SLIVERBACK_TERMINAL || '').trim().toLowerCase();
+  if (wanted && wanted !== 'auto') {
+    const match = MACOS_TERMINALS.find((t) => t.id === wanted || t.name.toLowerCase() === wanted || t.app.toLowerCase() === wanted);
+    if (match && macAppPath(match, env)) return match;
+  }
+  return MACOS_TERMINALS[0]; // Terminal.app: reliable default unless the person chose another.
+}
+
+/** Run the handoff's script in a new terminal window. Returns the terminal app name; rejects if launch fails. */
+async function runInTerminal(scriptPath, { cwd, env, platform, terminal = '' }) {
   let command = 'open';
   let args = ['-a', 'Terminal', scriptPath];
+  let appName = 'Terminal';
   if (platform === 'darwin') {
     // macOS labels files written by a browser's processes as downloads and won't open them. This one
     // is ours, written just now for the person's click. Without a label xattr fails, which is fine.
     await new Promise((resolve) => execFile('xattr', ['-d', 'com.apple.quarantine', scriptPath], { env }, () => resolve()));
+    const chosen = resolveMacTerminal(env, terminal);
+    appName = chosen.app;
+    if (chosen.style === 'open-exec') {
+      args = ['-na', chosen.app, '--args', ...chosen.execArgs, scriptPath];
+    } else {
+      args = ['-a', chosen.app, scriptPath];
+    }
+  } else if (platform === 'win32') {
+    const wt = findBinaryInPath('wt', { env, platform });
+    if (wt && String(terminal || '').toLowerCase() !== 'cmd') {
+      command = wt;
+      args = ['new-tab', '-d', cwd, 'cmd.exe', '/k', scriptPath];
+      appName = 'Windows Terminal';
+    } else {
+      command = 'cmd.exe';
+      args = ['/c', 'start', '""', 'cmd.exe', '/k', scriptPath];
+      appName = 'Command Prompt';
+    }
   } else {
-    const terminal = findLinuxTerminal(env);
-    if (!terminal) throw new Error('no_terminal_found');
-    command = terminal.command;
-    args = [...terminal.args, '/bin/sh', scriptPath];
+    const found = findLinuxTerminal(env, terminal);
+    if (!found) throw new Error('no_terminal_found');
+    command = found.command;
+    args = [...found.args, '/bin/sh', scriptPath];
+    appName = found.app;
   }
   const child = spawn(command, args, { cwd, env, detached: true, stdio: 'ignore', shell: false });
   // Some terminals return at once, others stay until the window closes: only an early failure counts.
@@ -762,6 +835,7 @@ async function runInTerminal(scriptPath, { cwd, env, platform }) {
     child.once('exit', (code) => { clearTimeout(timer); if (code) reject(new Error(`terminal_exit_${code}`)); else resolve(); });
   });
   child.unref();
+  return appName;
 }
 
 function isTerminalCliLaunch(agent, spec) {
@@ -818,6 +892,7 @@ export async function launchAgentHandoff(options = {}) {
     interactive = false,
     prefer = 'auto',
     openTerminal = false,
+    terminal = '',
     prompt = '',
     extraArgs = [],
     staged: preStaged = null,
@@ -900,26 +975,35 @@ export async function launchAgentHandoff(options = {}) {
   // interactive TUIs. When requested from a desktop UI on macOS or Linux (`openTerminal: true`), a terminal runs a
   // self-contained script; otherwise run interactively or return `shellCommand`.
   if (isTerminalCliLaunch(chosen, spec)) {
-    if (openTerminal && platform !== 'win32' && !interactive) {
+    if (openTerminal && !interactive) {
       try {
         const scriptDir = staged.handoffDir || workspaceDir;
         fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
-        const scriptPath = path.join(scriptDir, 'launch.command');
-        if (!staged.handoffDir) addGitExclude(workspaceDir, '/launch.command');
-        const pathPrefix = helperDirs.length ? `export PATH=${shellQuote(helperDirs.join(path.delimiter))}:"$PATH"\n` : '';
-        const script = [
-          '#!/bin/sh',
-          pathPrefix.trimEnd(),
-          // Terminal starts with the person's own environment: carry over the daemon, store and owner.
-          ...['DAEMON_URL', 'HOME', 'AUTH_HOME', 'CONTAINER', 'PROFILE'].map((name) => `SLIVERBACK_${name}`)
-            .filter((name) => childEnv[name]).map((name) => `export ${name}=${shellQuote(childEnv[name])}`),
-          `cd ${shellQuote(spec.cwd)} || exit 1`,
-          `exec ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`,
-          '',
-        ].filter(Boolean).join('\n');
+        const win = platform === 'win32';
+        const scriptPath = path.join(scriptDir, win ? 'launch.cmd' : 'launch.command');
+        if (!staged.handoffDir) addGitExclude(workspaceDir, win ? '/launch.cmd' : '/launch.command');
+        const envVars = ['DAEMON_URL', 'HOME', 'AUTH_HOME', 'CONTAINER', 'PROFILE'].map((name) => `SLIVERBACK_${name}`).filter((name) => childEnv[name]);
+        const script = win
+          ? [
+              '@echo off',
+              helperDirs.length ? `set "PATH=${helperDirs.join(';')};%PATH%"` : '',
+              ...envVars.map((name) => `set "${name}=${String(childEnv[name]).replace(/"/g, '')}"`),
+              `cd /d "${spec.cwd}" || exit /b 1`,
+              `${[spec.command, ...spec.args].map((a) => `"${String(a).replace(/"/g, '""')}"`).join(' ')}`,
+              '',
+            ].filter(Boolean).join('\r\n')
+          : [
+              '#!/bin/sh',
+              helperDirs.length ? `export PATH=${shellQuote(helperDirs.join(path.delimiter))}:"$PATH"` : '',
+              // Terminal starts with the person's own environment: carry over the daemon, store and owner.
+              ...envVars.map((name) => `export ${name}=${shellQuote(childEnv[name])}`),
+              `cd ${shellQuote(spec.cwd)} || exit 1`,
+              `exec ${[spec.command, ...spec.args].map(shellQuote).join(' ')}`,
+              '',
+            ].filter(Boolean).join('\n');
         fs.writeFileSync(scriptPath, script, { mode: 0o700 });
-        await runInTerminal(scriptPath, { cwd: spec.cwd, env: childEnv, platform });
-        return { ok: true, ...base, launched: true, terminalLaunched: true, scriptPath };
+        const terminalApp = await runInTerminal(scriptPath, { cwd: spec.cwd, env: childEnv, platform, terminal });
+        return { ok: true, ...base, launched: true, terminalLaunched: true, terminalApp, scriptPath };
       } catch (err) {
         return {
           ok: true,

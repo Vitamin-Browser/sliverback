@@ -2278,6 +2278,13 @@ export function createSliverbackDaemon({
       return n;
     },
     getPreview: (ownerDir, siteKey) => getPreview(ownerDir || baseStoreDir, siteKey),
+    clearPreview: (ownerDir, siteKey, { owner } = {}) => {
+      const dir = ownerDir || baseStoreDir;
+      const cleared = siteKey ? ephemeralPreviews.delete(siteKeyOf(dir, siteKey)) : false;
+      invalidateOverrides(dir);
+      broadcast('preview_cleared', { siteKey: siteKey || '*', cleared }, { owner });
+      return cleared;
+    },
     checkConcurrency,
     readJsonBody: (req, opts = {}) => readJsonBody(req, { maxBytes: opts.maxBytes ?? bodyLimit }),
     httpError: makeHttpError,

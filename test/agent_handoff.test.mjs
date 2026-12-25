@@ -12,6 +12,7 @@ import {
   buildHandoffTaskMd,
   buildSafeLaunchSpec,
   detectInstalledAgents,
+  detectTerminals,
   findBinaryInPath,
   getAgentSpecs,
   isExecutableFile,
@@ -246,8 +247,17 @@ test('opening a terminal runs the script on macOS and Linux, and reports a failu
   fake('open', record);
   const mac = await launch('darwin');
   assert.equal(mac.terminalLaunched, true, JSON.stringify(mac));
+  assert.equal(mac.terminalApp, 'Terminal');
   assert.deepEqual(calls(), ['xattr', '-d', 'com.apple.quarantine', mac.scriptPath, 'open', '-a', 'Terminal', mac.scriptPath]);
   assert.match(fs.readFileSync(mac.scriptPath, 'utf8'), /exec .*claude/);
+  // Custom macOS terminal (Ghostty) launches via `open -na Ghostty --args -e /bin/sh <script>`.
+  fs.mkdirSync(path.join(env.HOME, 'Applications', 'Ghostty.app'), { recursive: true });
+  const terms = detectTerminals({ env, platform: 'darwin' });
+  assert.ok(terms.some((t) => t.id === 'ghostty'), 'detects installed Ghostty.app');
+  const ghostty = await launchAgentHandoff({ agent: 'claude', prefer: 'cli', staged, task: 'Fix it', env, platform: 'darwin', openTerminal: true, terminal: 'ghostty' });
+  assert.equal(ghostty.terminalLaunched, true);
+  assert.equal(ghostty.terminalApp, 'Ghostty');
+  assert.deepEqual(calls(), ['xattr', '-d', 'com.apple.quarantine', ghostty.scriptPath, 'open', '-na', 'Ghostty', '--args', '-e', '/bin/sh', ghostty.scriptPath]);
   fake('open', 'exit 1');
   const failed = await launch('darwin');
   assert.equal(failed.launched, false);
