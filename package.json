@@ -38,6 +38,8 @@
     "./prenamer": "./src/deterministic_prenamer.mjs",
     "./html": "./src/html_assets.mjs",
     "./ux-hygiene": "./src/ux_hygiene.mjs",
+    "./filters": "./src/filter_lists.mjs",
+    "./adaptation": "./src/page_adaptation.mjs",
     "./source-hooks": "./src/source_hooks.mjs",
     "./plan-contract": "./src/plan_contract.mjs",
     "./plan-security": "./src/plan_security.mjs",

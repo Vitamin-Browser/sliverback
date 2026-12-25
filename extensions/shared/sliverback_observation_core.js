@@ -180,6 +180,7 @@
     if (!s || s.length > 64) return true;
     if (/^:r[0-9a-z]+:$/i.test(s)) return true;
     if (/^(?:ember|react|mui|radix|headlessui|chakra)[-_:]?[0-9a-f]{3,}$/i.test(s)) return true;
+    if (/^(?::r|radix-|headlessui-|react-|ember\d|mui-)|\d{4,}/i.test(s)) return true;
     if (isHashedCssClass(s)) return true;
     return false;
   }
@@ -225,6 +226,19 @@
     if (ariaLabel) {
       const sel = `${tag}[aria-label="${escapeCssAttrVal(ariaLabel)}"]`;
       if (safeQueryCount(sel) === 1) return sel;
+    }
+    if (tag === 'a') {
+      const rawHref = safeStr(el.getAttribute && el.getAttribute('href'), 140);
+      if (rawHref && rawHref !== '#' && rawHref !== '/' && !/^javascript:/i.test(rawHref)) {
+        try {
+          const u = new URL(rawHref, (typeof window !== 'undefined' && window.location && window.location.href) || 'https://example.invalid/');
+          const cue = `${u.pathname}${u.search}`;
+          if (cue.length > 1 && cue.length <= 120) {
+            const hrefSel = `a[href$="${escapeCssAttrVal(cue)}"]`;
+            if (safeQueryCount(hrefSel) === 1) return hrefSel;
+          }
+        } catch {}
+      }
     }
     const cleanCls = getCleanClasses(el, 2);
     if (cleanCls.length) {
@@ -291,9 +305,21 @@
     return '';
   }
 
+  const SECRET_FIELD_SELECTOR = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-sliverback-redact],[data-sensitive]';
+
+  function isSecretFieldEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (typeof el.matches === 'function' && el.matches(SECRET_FIELD_SELECTOR)) return true;
+      if (typeof el.closest === 'function' && el.closest(SECRET_FIELD_SELECTOR)) return true;
+    } catch {}
+    return false;
+  }
+
   /** aria-label > aria-labelledby > `<label for>` > placeholder/title (fields) > alt > own text > title. */
   function computeAccessibleName(el) {
     if (!el || el.nodeType !== 1) return '';
+    const secret = isSecretFieldEl(el);
     const ariaLabel = safeStr(el.getAttribute && el.getAttribute('aria-label'), 96);
     if (ariaLabel) return ariaLabel;
     const labelledBy = safeStr(el.getAttribute && el.getAttribute('aria-labelledby'), 64);
@@ -317,7 +343,9 @@
     if (tag === 'input' || tag === 'textarea') {
       const ph = safeStr(el.getAttribute('placeholder') || el.getAttribute('title'), 80);
       if (ph) return ph;
+      if (secret) return '';
     }
+    if (secret) return '';
     const titleAttr = safeStr(el.getAttribute && el.getAttribute('title'), 80);
     const altAttr = safeStr(el.getAttribute && el.getAttribute('alt'), 80);
     if (altAttr) return altAttr;

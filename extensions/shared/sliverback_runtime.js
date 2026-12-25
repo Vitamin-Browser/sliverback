@@ -2910,6 +2910,7 @@
   const UX_OVERLAY_HOST = ':not(html):not(body):not(article):not(main):not([role="main"])';
   const UX_OVERLAY_SELECTOR = [
     'ghcc-consent', 'cookie-consent', 'cookie-consent-link',
+    'ytd-consent-bump-renderer', 'ytd-consent-bump-v2-lightbox', 'ytm-consent-bump-renderer', 'div[class^="ytd-consent"]',
     '#ghcc', '#global-cookie-message', '#moz-consent-banner', '#siteNotice',
     '#onetrust-consent-sdk', '#onetrust-banner-sdk', '#onetrust-pc-sdk', '.onetrust-pc-dark-filter',
     '#CybotCookiebotDialog', '#CybotCookiebotDialogBodyUnderlay', '#cookie-law-info-bar', '#cookie-law-info-again',
@@ -2928,6 +2929,453 @@
     `[class*="cookie-banner" i]${UX_OVERLAY_HOST}`, `[id*="cookie-banner" i]${UX_OVERLAY_HOST}`,
     `[class*="consent-banner" i]${UX_OVERLAY_HOST}`, `[id*="consent-banner" i]${UX_OVERLAY_HOST}`,
   ].join(',');
+
+  const SECRET_FIELD_SELECTOR = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-sliverback-redact],[data-sensitive]';
+  const GENERATED_ID_RE = /^(?::r|radix-|headlessui-|react-|ember\d|mui-)|\d{4,}/i;
+  const CONSENT_NO_PATTERNS = [
+    /(?:(?:use|accept|allow) )?only (?:strictly )?(?:necessary|essential|required)(?: cookies)?/,
+    /(?:use|accept|allow) (?:strictly )?(?:necessary|essential|required)(?: cookies)?(?: only)?/,
+    /(?:strictly )?(?:necessary|essential|required)(?: cookies)? only/,
+    /(?:reject|decline|refuse|deny)(?: all)?(?: (?:optional|additional|unnecessary|non-?essential|non-?necessary))?(?: cookies)?/,
+    /continue without (?:accepting|agreeing|consent)/,
+    /(?:do not|don't) (?:accept|agree|consent|allow)/,
+    /(?:nur |ausschließlich )(?:technisch )?(?:notwendige|erforderliche|essenzielle|essentielle)(?: cookies)?(?: akzeptieren| zulassen| erlauben| verwenden)?/,
+    /(?:technisch )?(?:notwendige|erforderliche|essenzielle|essentielle)(?: cookies)? (?:akzeptieren|zulassen|erlauben|verwenden)/,
+    /(?:alle |alles |optionale )?(?:cookies )?ablehnen/,
+    /(?:weiter )?ohne (?:einwilligung|zustimmung)(?: fortfahren)?/,
+    /(?:tout )?refuser(?: tout| tous)?(?: les cookies)?/,
+    /continuer sans accepter/,
+    /(?:accepter )?(?:uniquement|seulement) les (?:cookies )?(?:nécessaires|essentiels)/,
+    /rechazar(?: todo| todas| todos)?(?: las| los)?(?: cookies)?/,
+    /(?:usar |aceptar )?(?:solo|sólo|únicamente) (?:las |los )?(?:cookies )?(?:necesarias|esenciales)/,
+    /continuar sin aceptar/,
+    /(?:rejeitar|recusar)(?: tudo| todos| todas)?(?: os| as)?(?: cookies)?/,
+    /(?:aceitar )?(?:apenas|somente|só) (?:os )?(?:cookies )?(?:necessários|essenciais)/,
+    /(?:rifiuta|rifiutare)(?: tutto| tutti)?(?: i)?(?: cookie)?/,
+    /(?:accetta )?solo (?:i )?(?:cookie )?(?:necessari|essenziali|tecnici)/,
+    /continua senza accettare/,
+    /(?:alles |alle cookies |cookies )?(?:weigeren|afwijzen)/,
+    /(?:alleen|enkel) (?:noodzakelijke|functionele|essentiële)(?: cookies)?(?: accepteren| toestaan)?/,
+  ].map((r) => new RegExp(`^(?:${r.source})$`));
+
+  function isContentRootEl(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    return tag === 'html' || tag === 'body' || tag === 'article' || tag === 'main'
+      || (typeof node.getAttribute === 'function' && node.getAttribute('role') === 'main');
+  }
+
+  function isAboutCookiesText(text) {
+    return /\bcookies?\b|\bgdpr\b|dsgvo|\bconsent\b|einwilligung|consentement|consentimiento|consentimento|\bconsenso\b|toestemming/i.test(String(text || ''));
+  }
+
+  function refusesCookieConsentLabel(label) {
+    const raw = String(label || '');
+    if (!raw || raw.length > 80) return false;
+    const text = raw.normalize('NFC').toLowerCase().replace(/’/g, "'").replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '').replace(/\s+/g, ' ');
+    return CONSENT_NO_PATTERNS.some((r) => r.test(text));
+  }
+
+  function cssEscapeSafe(val) {
+    const str = String(val || '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(str);
+    return str.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }
+
+  function isSecretField(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (typeof el.matches === 'function' && el.matches(SECRET_FIELD_SELECTOR)) return true;
+      if (typeof el.closest === 'function' && el.closest(SECRET_FIELD_SELECTOR)) return true;
+    } catch {}
+    return false;
+  }
+
+  // Reversible layout-preserving privacy blur + hide redactions (never touching content roots).
+  const elementRedactions = new Map(); // selector -> 'hide' | 'blur'
+  const redactedOriginals = new Map(); // selector -> Map<Element, savedInlineStyle>
+
+  function restoreRedactionFor(selector) {
+    const saved = redactedOriginals.get(selector);
+    if (saved) {
+      for (const [node, was] of saved.entries()) {
+        try {
+          if (!was.hidden) node.removeAttribute('hidden');
+          node.removeAttribute('data-sliverback-redacted');
+          if (node.style && typeof node.style.setProperty === 'function') {
+            if (was.display) node.style.setProperty('display', was.display, was.priority);
+            else node.style.removeProperty('display');
+            if (was.filter) node.style.setProperty('filter', was.filter, was.filterPriority);
+            else node.style.removeProperty('filter');
+          }
+        } catch {}
+      }
+      redactedOriginals.delete(selector);
+    }
+  }
+
+  function applyElementRedactions() {
+    if (typeof document === 'undefined') return;
+    const styleId = 'sliverback-element-redactions';
+    if (!elementRedactions.size) {
+      try { document.getElementById && document.getElementById(styleId)?.remove?.(); } catch {}
+      return;
+    }
+    const rules = [];
+    for (const [sel, mode] of elementRedactions.entries()) {
+      rules.push(mode === 'blur'
+        ? `${sel}${UX_OVERLAY_HOST}{filter:blur(12px)!important;user-select:none!important}`
+        : `${sel}${UX_OVERLAY_HOST}{display:none!important;visibility:hidden!important;pointer-events:none!important}`);
+    }
+    try {
+      const host = document.head || document.documentElement;
+      if (host && typeof document.createElement === 'function') {
+        let style = typeof document.getElementById === 'function' ? document.getElementById(styleId) : null;
+        if (!style) {
+          style = document.createElement('style');
+          style.id = styleId;
+          host.appendChild(style);
+        }
+        const cssText = rules.join('');
+        if (style.textContent !== cssText) style.textContent = cssText;
+      }
+    } catch {}
+    for (const [sel, mode] of elementRedactions.entries()) {
+      let known = redactedOriginals.get(sel);
+      if (!known) { known = new Map(); redactedOriginals.set(sel, known); }
+      let matches = [];
+      try { matches = querySelectorAllDeep(sel); } catch { matches = []; }
+      for (const node of matches) {
+        if (!node || isContentRootEl(node)) continue;
+        if (!known.has(node)) {
+          const st = node.style;
+          known.set(node, {
+            hidden: Boolean(node.hasAttribute && node.hasAttribute('hidden')),
+            display: st && typeof st.getPropertyValue === 'function' ? st.getPropertyValue('display') : '',
+            priority: st && typeof st.getPropertyPriority === 'function' ? st.getPropertyPriority('display') : '',
+            filter: st && typeof st.getPropertyValue === 'function' ? st.getPropertyValue('filter') : '',
+            filterPriority: st && typeof st.getPropertyPriority === 'function' ? st.getPropertyPriority('filter') : '',
+          });
+        }
+        try {
+          node.setAttribute('data-sliverback-redacted', mode);
+          if (mode === 'blur') {
+            node.style?.setProperty?.('filter', 'blur(12px)', 'important');
+          } else {
+            node.setAttribute('hidden', '');
+            node.style?.setProperty?.('display', 'none', 'important');
+          }
+        } catch {}
+      }
+    }
+  }
+
+  function setElementRedactions(items = []) {
+    const next = new Map();
+    for (const item of Array.isArray(items) ? items : []) {
+      if (typeof item === 'string' && item.trim()) next.set(item.trim(), 'hide');
+      else if (item && typeof item === 'object' && typeof item.selector === 'string' && item.selector.trim()) {
+        next.set(item.selector.trim(), item.mode === 'blur' ? 'blur' : 'hide');
+      }
+    }
+    for (const [oldSel, oldMode] of elementRedactions.entries()) {
+      if (next.get(oldSel) === oldMode) continue;
+      elementRedactions.delete(oldSel);
+      restoreRedactionFor(oldSel);
+    }
+    for (const [sel, mode] of next.entries()) elementRedactions.set(sel, mode);
+    applyElementRedactions();
+    return [...elementRedactions.entries()].map(([selector, mode]) => ({ selector, mode }));
+  }
+
+  function hideElement(selector) {
+    const sel = String(selector || '').trim();
+    if (!sel) return false;
+    if (elementRedactions.get(sel) === 'blur') restoreRedactionFor(sel);
+    elementRedactions.set(sel, 'hide');
+    applyElementRedactions();
+    return true;
+  }
+
+  function blurElement(selector) {
+    const sel = String(selector || '').trim();
+    if (!sel) return false;
+    if (elementRedactions.get(sel) === 'hide') restoreRedactionFor(sel);
+    elementRedactions.set(sel, 'blur');
+    applyElementRedactions();
+    return true;
+  }
+
+  function unhideElement(selector) {
+    const sel = String(selector || '').trim();
+    if (!sel || !elementRedactions.has(sel)) return false;
+    elementRedactions.delete(sel);
+    restoreRedactionFor(sel);
+    applyElementRedactions();
+    return true;
+  }
+
+  function clearElementRedactions() {
+    for (const sel of [...elementRedactions.keys()]) {
+      elementRedactions.delete(sel);
+      restoreRedactionFor(sel);
+    }
+    applyElementRedactions();
+  }
+
+  /** Detect fixed/sticky modals, gates, and banners lying over page content without a full DOM walk. */
+  function detectCoveringOverlays(maxResults = 8) {
+    const leftovers = [];
+    if (typeof document === 'undefined' || !document.body || typeof getComputedStyle !== 'function') return leftovers;
+    const seen = new Set();
+    const layers = new Set();
+    const vw = Math.max(1, Number(global.innerWidth || document.documentElement?.clientWidth || 1280));
+    const vh = Math.max(1, Number(global.innerHeight || document.documentElement?.clientHeight || 800));
+    const candidates = new Set();
+    try {
+      for (const el of document.body.children || []) candidates.add(el);
+      for (const el of document.body.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[popover],[style*="position:fixed"],[style*="position: fixed"],[style*="position:sticky"],[style*="position: sticky"]')) candidates.add(el);
+      for (const el of document.body.querySelectorAll('[id*="overlay" i],[id*="modal" i],[id*="banner" i],[id*="popup" i],[id*="cookie" i],[id*="consent" i],[id*="gate" i],[class*="overlay" i],[class*="modal" i],[class*="banner" i],[class*="popup" i],[class*="cookie" i],[class*="consent" i],[class*="gate" i]')) candidates.add(el);
+    } catch {}
+    for (const el of candidates) {
+      if (leftovers.length >= maxResults) break;
+      if (!el || el.nodeType !== 1 || isContentRootEl(el)) continue;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (INTERNAL_SHADOW_TAGS.has(tag) || tag.startsWith('SLIVERBACK-') || tag.startsWith('VITAMIN-')) continue;
+      try {
+        const st = getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05) continue;
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+        if (!rect || rect.width < 40 || rect.height < 24) continue;
+        const name = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${(el.getAttribute && el.getAttribute('aria-label')) || ''}`;
+        const overlayish = /(?:overlay|modal|banner|popup|gate|interstitial|consent|cookie|paywall|reg-?wall)/i.test(name);
+        const covers = rect.width * rect.height > vw * vh * 0.25;
+        const fixed = st.position === 'fixed' || st.position === 'sticky';
+        if (st.pointerEvents === 'none' || (overlayish ? st.position === 'static' : !(fixed && covers))) continue;
+        if ((typeof el.querySelector === 'function' && el.querySelector('article,main,[role="main"]'))
+          || [...layers].some((l) => typeof l.contains === 'function' && l.contains(el))) continue;
+        layers.add(el);
+        const cls0 = el.classList && el.classList.length ? el.classList[0] : '';
+        const selector = el.id && !GENERATED_ID_RE.test(el.id)
+          ? `#${cssEscapeSafe(el.id)}`
+          : (el.getAttribute && el.getAttribute('data-testid'))
+            ? `[data-testid="${String(el.getAttribute('data-testid')).replace(/"/g, '\\"')}"]`
+            : cls0 ? `.${cssEscapeSafe(cls0)}` : tag.toLowerCase();
+        if (!selector || seen.has(selector)) continue;
+        seen.add(selector);
+        leftovers.push({
+          selector,
+          text: String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+          coverage: Number(((rect.width * rect.height) / (vw * vh)).toFixed(2)),
+          fixed,
+        });
+      } catch {}
+    }
+    return leftovers;
+  }
+
+  /** Force-restore scrolling on `html`/`body` after hiding an overlay or modal that locked scroll. */
+  function unlockScrollNow() {
+    if (typeof document === 'undefined') return false;
+    let changed = false;
+    try {
+      const html = document.documentElement;
+      const body = document.body;
+      const computed = typeof getComputedStyle === 'function' ? getComputedStyle : null;
+      if (html && html.style && (html.style.overflow === 'hidden' || html.style.overflowY === 'hidden' || (computed && computed(html).overflowY === 'hidden'))) {
+        html.style.setProperty('overflow', 'auto', 'important');
+        changed = true;
+      }
+      if (body && body.style && (body.style.overflow === 'hidden' || body.style.overflowY === 'hidden' || (computed && computed(body).overflowY === 'hidden'))) {
+        body.style.setProperty('overflow', 'auto', 'important');
+        changed = true;
+      }
+      if (body && body.style && body.style.height === '100vh') {
+        body.style.removeProperty('height');
+        if (body.style.position === 'static') body.style.removeProperty('position');
+        changed = true;
+      }
+    } catch {}
+    return changed;
+  }
+
+  /** Click a necessary-only / reject-all button inside a visible cookie consent dialog (never an accept-all button). */
+  function refuseCookieConsent() {
+    if (typeof document === 'undefined' || !document.body) return { clicked: false };
+    const scopes = [];
+    try {
+      for (const el of document.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[id*="cookie" i],[id*="consent" i],[class*="cookie" i],[class*="consent" i]')) {
+        if (!isContentRootEl(el)) scopes.push(el);
+      }
+    } catch {}
+    for (const box of scopes) {
+      try {
+        const st = typeof getComputedStyle === 'function' ? getComputedStyle(box) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05)) continue;
+        const boxText = String(box.innerText || box.textContent || '');
+        if (!isAboutCookiesText(boxText)) continue;
+        for (const btn of box.querySelectorAll('button, [role="button"], a[href], input[type="button"], input[type="submit"]')) {
+          const lbl = String((btn.getAttribute && btn.getAttribute('aria-label')) || btn.innerText || btn.textContent || btn.value || '').trim();
+          if (!refusesCookieConsentLabel(lbl)) continue;
+          if (typeof btn.click === 'function') {
+            btn.click();
+            return { clicked: true, label: lbl };
+          }
+        }
+      } catch {}
+    }
+    return { clicked: false };
+  }
+
+  function hrefCueOf(el) {
+    try {
+      const link = el.tagName === 'A' ? el : (typeof el.closest === 'function' ? el.closest('a[href]') : null);
+      if (!link) return undefined;
+      const raw = link.getAttribute && link.getAttribute('href');
+      if (!raw || raw === '#' || raw === '/' || /^javascript:/i.test(raw)) return undefined;
+      const u = new URL(raw, (global.location && global.location.href) || 'https://example.invalid/');
+      const p = `${u.pathname}${u.search}`;
+      return p.length > 1 && p.length <= 140 ? p : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Build a resilient cross-deploy anchor for `el` (skips generated framework IDs, pierces open/closed Shadow DOM). */
+  function anchorElement(el, bare = false) {
+    if (!el || el.nodeType !== 1) return null;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+    const steps = [];
+    let from = '';
+    for (let cur = el; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {
+      if (cur !== el && cur.id && !GENERATED_ID_RE.test(cur.id)) {
+        from = `#${cssEscapeSafe(cur.id)}`;
+        break;
+      }
+      const parent = cur.parentNode;
+      if (!parent || !parent.children) break;
+      const local = String(cur.localName || cur.tagName || 'div').toLowerCase();
+      const twins = Array.from(parent.children).filter((c) => String(c.localName || c.tagName || '').toLowerCase() === local);
+      const idx = Math.max(0, twins.indexOf(cur)) + 1;
+      steps.unshift(`${cssEscapeSafe(local)}:nth-of-type(${idx})`);
+    }
+    const inShadow = Boolean(root && root.nodeType === 11 && root.host);
+    const localTag = String(el.localName || el.tagName || 'div').toLowerCase();
+    const path = [from || (inShadow ? '' : (el === document.documentElement ? 'html' : 'body')), ...steps].filter(Boolean).join('>');
+    const anchor = { tag: localTag, path };
+    const attr = (n) => (typeof el.getAttribute === 'function' ? el.getAttribute(n) : null);
+    if (el.id && !GENERATED_ID_RE.test(el.id)) anchor.id = el.id;
+    const testId = attr('data-testid') || attr('data-test') || attr('data-cy');
+    if (testId) anchor.testId = testId;
+    if (inShadow) anchor.host = anchorElement(root.host, bare);
+    if (!anchor.id && !anchor.testId) {
+      const cue = hrefCueOf(el);
+      if (cue) anchor.href = cue;
+    }
+    if (bare) return anchor;
+    const nameAttr = attr('name');
+    if (nameAttr) anchor.name = nameAttr;
+    const secret = isSecretField(el);
+    const aria = attr('aria-label');
+    if (aria && !secret) anchor.label = aria.slice(0, 80);
+    if (!anchor.id && !secret && localTag !== 'input' && localTag !== 'textarea' && !el.isContentEditable) {
+      const hasSecretChild = typeof el.querySelector === 'function' && Boolean(el.querySelector(SECRET_FIELD_SELECTOR));
+      if (!hasSecretChild) {
+        const text = String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+        if (text) anchor.text = text;
+      }
+    }
+    return anchor;
+  }
+
+  /** Resolve an anchor created by `anchorElement` back to the live Element, surviving minor DOM drift & closed Shadow DOM. */
+  function resolveAnchor(anchor) {
+    if (!anchor || typeof anchor !== 'object') return null;
+    let scope = document;
+    if (anchor.host) {
+      const hostEl = resolveAnchor(anchor.host);
+      if (!hostEl) return null;
+      scope = shadowRegistry.get(hostEl) || hostEl.shadowRoot || null;
+      if (!scope) return null;
+    }
+    if (anchor.id && typeof scope.getElementById === 'function') {
+      const byId = scope.getElementById(anchor.id);
+      if (byId) return byId;
+    } else if (anchor.id && typeof scope.querySelector === 'function') {
+      try {
+        const byId = scope.querySelector(`#${cssEscapeSafe(anchor.id)}`);
+        if (byId) return byId;
+      } catch {}
+    }
+    const tag = cssEscapeSafe(anchor.tag || '*');
+    const unique = (sel) => {
+      try {
+        const all = scope.querySelectorAll(sel);
+        return all.length === 1 ? all[0] : null;
+      } catch {
+        return null;
+      }
+    };
+    const labelOf = (el) => (isSecretField(el) ? '' : String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40));
+    if (anchor.testId) {
+      const esc = String(anchor.testId).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const byTid = unique(`${tag}[data-testid="${esc}"]`) || unique(`${tag}[data-test="${esc}"]`) || unique(`${tag}[data-cy="${esc}"]`);
+      if (byTid) return byTid;
+    }
+    let there = null;
+    if (anchor.path && typeof scope.querySelector === 'function') {
+      try { there = scope.querySelector(anchor.path); } catch {}
+    }
+    if (there && String(there.localName || there.tagName || '').toLowerCase() === anchor.tag
+      && (!anchor.text || labelOf(there) === anchor.text)
+      && (!anchor.href || hrefCueOf(there) === anchor.href)) {
+      return there;
+    }
+    if (anchor.href) {
+      const esc = String(anchor.href).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const link = unique(`a[href$="${esc}"]`);
+      if (link) {
+        if (String(link.localName || link.tagName || '').toLowerCase() === anchor.tag) return link;
+        const inside = link.querySelector && link.querySelector(tag);
+        if (inside) return inside;
+      }
+    }
+    if (anchor.label) {
+      const esc = String(anchor.label).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const byAria = unique(`${tag}[aria-label="${esc}"]`);
+      if (byAria) return byAria;
+    }
+    if (anchor.name) {
+      const esc = String(anchor.name).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const byName = unique(`${tag}[name="${esc}"]`);
+      if (byName) return byName;
+    }
+    if (anchor.text && typeof scope.querySelectorAll === 'function') {
+      try {
+        const same = Array.from(scope.querySelectorAll(tag)).filter((e) => labelOf(e) === anchor.text);
+        if (same.length === 1) return same[0];
+      } catch {}
+    }
+    return there && String(there.localName || there.tagName || '').toLowerCase() === anchor.tag ? there : null;
+  }
+
+  /** Compact `{ lines, over }` digest compatible with `isAlikeSummary` / `isSettledSummary`. */
+  function summarizePage() {
+    const raw = (document.body && (document.body.innerText || document.body.textContent)) || '';
+    const lines = [];
+    const seen = new Set();
+    for (const part of String(raw).split(/\r?\n/)) {
+      const clean = part.replace(/\s+/g, ' ').trim();
+      if (clean.length < 2) continue;
+      const line = clean.slice(0, 120);
+      if (seen.has(line)) continue;
+      seen.add(line);
+      lines.push(line);
+      if (lines.length >= 80) break;
+    }
+    const over = detectCoveringOverlays(8).map((o) => o.selector);
+    return { lines, over };
+  }
 
   function runVisualHealthAudit(opts = {}) {
     const maxSamples = Math.max(10, Math.min(120, Number(opts.maxSamples) || 60));
@@ -3017,8 +3465,9 @@
         visibleOverlays.push(el.id ? `#${el.id}` : (el.getAttribute('data-testid') || el.tagName.toLowerCase()));
       }
     } catch {}
+    const coveringOverlays = detectCoveringOverlays(8);
     const ok = horizontalOverflowPx <= 4 && !invertHackDetected && contrastFailures.length === 0 && errors.length === 0
-      && !contentRootHidden && !(scrollLocked && visibleOverlays.length);
+      && !contentRootHidden && !(scrollLocked && (visibleOverlays.length || coveringOverlays.length));
     return {
       ok,
       needs_visual_repair: !ok,
@@ -3030,6 +3479,7 @@
       scroll_locked: scrollLocked,
       content_root_hidden: contentRootHidden,
       visible_overlays: visibleOverlays,
+      covering_overlays: coveringOverlays,
       errors,
     };
   }
@@ -3037,7 +3487,7 @@
   global.__sliverback = {
     __initialized: true,
     syncPublishedStyles,
-    version: '1.2.0',
+    version: '1.3.0',
     capabilities: [
       'react_controlled_inputs',
       'closed_shadow_dom',
@@ -3049,6 +3499,11 @@
       'visual_health_audit',
       'ux_hygiene',
       'navigation_wait_for',
+      'privacy_blur',
+      'covering_overlay_detection',
+      'resilient_anchors',
+      'necessary_cookie_refusal',
+      'page_summary',
     ],
     state,
     setPolicyMode: (m) => { state.policyMode = String(m || 'readonly'); },
@@ -3058,6 +3513,17 @@
     setNativeChecked,
     querySelectorAllDeep,
     querySelectorDeep,
+    setElementRedactions,
+    hideElement,
+    blurElement,
+    unhideElement,
+    clearElementRedactions,
+    detectCoveringOverlays,
+    unlockScroll: unlockScrollNow,
+    refuseCookieConsent,
+    anchorElement,
+    resolveAnchor,
+    summarizePage,
     setNetworkTransform,
     applyNextDataTransforms,
     syncRoutes,
@@ -3237,6 +3703,7 @@
           for (const node of root.querySelectorAll(UX_OVERLAY_SELECTOR)) hideOne(node);
         } catch {}
       }
+      if (elementRedactions.size) applyElementRedactions();
       unlockScroll();
     };
 
@@ -3248,7 +3715,7 @@
       if (typeof document.getElementById === 'function' && document.getElementById('sliverback-ux-hygiene')) return;
       const style = document.createElement('style');
       style.id = 'sliverback-ux-hygiene';
-      style.textContent = `${UX_OVERLAY_SELECTOR}{display:none!important;visibility:hidden!important;pointer-events:none!important}`;
+      style.textContent = `${UX_OVERLAY_SELECTOR}{display:none!important;visibility:hidden!important;pointer-events:none!important}.async-hide{opacity:1!important}`;
       host.appendChild(style);
     };
 

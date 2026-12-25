@@ -1,4 +1,5 @@
 import { parse as parseHtml } from 'parse5';
+import { CRUFT_HOSTS, isBootCriticalAsset, isCruftUrl } from './ux_hygiene.mjs';
 
 const TWO_PART_PUBLIC_SUFFIXES = new Set([
   'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
@@ -8,32 +9,7 @@ const TWO_PART_PUBLIC_SUFFIXES = new Set([
   'co.nz', 'co.in', 'com.sg', 'com.hk', 'com.mx', 'co.kr', 'com.tw',
 ]);
 
-const KNOWN_TRACKER_DOMAINS = [
-  'google-analytics.com',
-  'googletagmanager.com',
-  'doubleclick.net',
-  'googlesyndication.com',
-  'googleadservices.com',
-  'facebook.net',
-  'hotjar.com',
-  'segment.com',
-  'mixpanel.com',
-  'amplitude.com',
-  'sentry.io',
-  'sentry-cdn.com',
-  'clarity.ms',
-  'plausible.io',
-  'intercom.io',
-  'hubspot.com',
-  'hs-scripts.com',
-  'hs-analytics.net',
-  'datadoghq-browser-agent.com',
-  'newrelic.com',
-  'nr-data.net',
-  'fullstory.com',
-  'tiktok.com',
-  'ads-twitter.com',
-];
+const KNOWN_TRACKER_DOMAINS = CRUFT_HOSTS;
 
 function isIpOrLocalhost(hostname) {
   const h = String(hostname || '').toLowerCase();
@@ -60,15 +36,16 @@ export function isKnownTrackerHost(hostname) {
   return KNOWN_TRACKER_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
 }
 
-/** True when `assetUrl` is a third-party tracker relative to `pageUrl`. */
+/** True when `assetUrl` is a third-party tracker or cruft script relative to `pageUrl`. */
 export function isThirdPartyTracker(assetUrl, pageUrl) {
   try {
     const asset = new URL(assetUrl, pageUrl);
     const page = new URL(pageUrl);
-    if (!isKnownTrackerHost(asset.hostname)) return false;
+    if (isBootCriticalAsset(asset.href)) return false;
     const pageSite = getRegistrableDomain(page.hostname);
     const assetSite = getRegistrableDomain(asset.hostname);
-    return Boolean(pageSite && assetSite && pageSite !== assetSite);
+    if (pageSite && assetSite && pageSite === assetSite) return false;
+    return isKnownTrackerHost(asset.hostname) || isCruftUrl(asset.href, page.href);
   } catch {
     return false;
   }
@@ -170,7 +147,7 @@ export function isJavaScriptScriptType(typeAttr = '') {
 }
 
 export function getHtmlAssets(html) {
-  const found = { baseHref: null, styles: [], scripts: [] };
+  const found = { baseHref: null, styles: [], scripts: [], importMaps: [] };
   let inlineOrdinal = 0;
   const visit = (node) => {
     const attrs = Object.fromEntries((node.attrs || []).map(({ name, value }) => [name, value]));
@@ -183,10 +160,18 @@ export function getHtmlAssets(html) {
       const code = location?.endTag ? html.slice(location.startTag.endOffset, location.endTag.startOffset) : '';
       // Native capture numbers nonempty inline elements, including non-JavaScript script types.
       const inline = attrs.src === undefined && code ? inlineOrdinal++ : null;
+      const typeNorm = String(attrs.type || '').trim().toLowerCase().split(';')[0].trim();
+      if (typeNorm === 'importmap' && code.trim()) {
+        try {
+          const parsed = JSON.parse(code);
+          if (parsed && typeof parsed === 'object') found.importMaps.push(parsed);
+        } catch {}
+      }
       if (isJavaScriptScriptType(attrs.type) && location?.endTag) {
         const start = location.startTag.endOffset;
         const end = location.endTag.startOffset;
-        found.scripts.push({ src: attrs.src, start, end, code, inlineOrdinal: inline });
+        const nomodule = Object.prototype.hasOwnProperty.call(attrs, 'nomodule');
+        found.scripts.push({ src: attrs.src, start, end, code, inlineOrdinal: inline, ...(nomodule ? { nomodule: true } : {}) });
       }
     }
     for (const child of node.childNodes || []) visit(child);

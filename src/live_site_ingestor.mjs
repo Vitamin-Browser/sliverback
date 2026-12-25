@@ -8,6 +8,16 @@
 
 import { loadSourceMedicApp } from './sourcemedic_bridge.mjs';
 import { getHtmlAssets, isAllowedAssetOrigin } from './html_assets.mjs';
+import { decodeResponseTextClean, isBotChallengePage } from './page_adaptation.mjs';
+
+async function readCleanResponseText(resp, fallbackType = '') {
+  const ct = resp.headers?.get?.('content-type') || fallbackType;
+  if (typeof resp.arrayBuffer === 'function') {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return decodeResponseTextClean(buf, ct);
+  }
+  return await resp.text();
+}
 
 export async function ingestLiveUrl(targetUrl, {
   timeoutMs = 20000,
@@ -48,7 +58,7 @@ export async function ingestLiveUrl(targetUrl, {
     try {
       const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
       if (!resp.ok) { warnings.push({ url: absUrl, reason: `HTTP ${resp.status}` }); continue; }
-      const css = await resp.text();
+      const css = await readCleanResponseText(resp, 'text/css');
       stylesheets.push({ url: absUrl, code: css });
       rawAssets[absUrl] = css;
     } catch (error) { warnings.push({ url: absUrl, reason: String(error?.message || error) }); }
@@ -87,8 +97,15 @@ export async function ingestLiveUrl(targetUrl, {
   // Also capture allowed cross-origin CDN subdomain / --include-hosts scripts that collectFromUrl skipped
   const candidateCrossOriginUrls = new Set();
   for (const sc of htmlAssets.scripts || []) {
-    if (!sc.src) continue;
+    if (!sc.src || sc.nomodule) continue;
     try { candidateCrossOriginUrls.add(new URL(sc.src, docBase).href); } catch {}
+  }
+  for (const imap of htmlAssets.importMaps || []) {
+    const imports = imap?.imports && typeof imap.imports === 'object' ? Object.values(imap.imports) : [];
+    for (const target of imports) {
+      if (typeof target !== 'string' || !target.trim()) continue;
+      try { candidateCrossOriginUrls.add(new URL(target, docBase).href); } catch {}
+    }
   }
   for (const sk of collected.skipped || []) {
     if (sk?.url) candidateCrossOriginUrls.add(sk.url);
@@ -99,7 +116,7 @@ export async function ingestLiveUrl(targetUrl, {
     try {
       const resp = await send(absUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
       if (!resp.ok) { warnings.push({ url: absUrl, reason: `HTTP ${resp.status}` }); continue; }
-      const code = await resp.text();
+      const code = await readCleanResponseText(resp, 'application/javascript');
       if (!code.trim()) continue;
       seenScriptUrls.add(absUrl);
       rawAssets[absUrl] = code;
@@ -120,6 +137,14 @@ export async function ingestLiveUrl(targetUrl, {
   let title = '';
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   if (titleMatch) title = titleMatch[1].trim();
+  const botChallenge = Boolean(html && isBotChallengePage({ body: html }));
+  if (botChallenge) {
+    warnings.push({
+      url: finalUrl,
+      kind: 'bot_challenge',
+      reason: 'Captured HTML looks like a WAF or bot-verification interstitial rather than the real page; use --from-browser or attach to a signed-in tab.',
+    });
+  }
 
   return {
     ok: true,
@@ -127,6 +152,7 @@ export async function ingestLiveUrl(targetUrl, {
     finalUrl,
     title,
     html,
+    botChallenge,
     capture: collected.capture || 'fetch',
     browserAvailable: Boolean(findBrowserBinary()),
     modules,

@@ -30,4 +30,6 @@ export * from './plan_contract.mjs';
 export * from './rule_store.mjs';
 export * from './runtime_bridge.mjs';
 export * from './ux_hygiene.mjs';
+export * from './filter_lists.mjs';
+export * from './page_adaptation.mjs';
 export * from './source_hooks.mjs';
