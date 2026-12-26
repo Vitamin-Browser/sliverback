@@ -1707,6 +1707,7 @@ export function verifyPlanSecurity(
     promptInjections = [],
     sourceFiles = null,
     allowUserBrowserApis = false,
+    allowLocalStorage = false,
   } = {}
 ) {
   const violations = [];
@@ -1858,7 +1859,7 @@ export function verifyPlanSecurity(
     //  2. Allows preserving same-origin `localStorage`/`sessionStorage` ONLY if the trusted original file ALREADY uses
     //     web storage and `find` matches verbatim in that file. All exfil/network/cookie/eval/URL gates stay 100% strict!
     let splicedSource = null;
-    let allowExistingStorage = false;
+    let allowExistingStorage = Boolean(allowLocalStorage);
     if (hookMeta && sourceFiles && typeof sourceFiles === 'object') {
       const origText = sourceFiles[hookMeta.virtualPath];
       if (typeof origText === 'string' && hookMeta.hook) {
@@ -1932,7 +1933,7 @@ export function verifyPlanSecurity(
     if (!allowUserBrowserApis && (/\bindexedDB\b/i.test(code) || (!allowExistingStorage && /\b(?:localStorage|sessionStorage)\b/i.test(code)))) {
       addViolation('storage_exfil', 'sensitive_storage_access', field, 'Access to localStorage / sessionStorage / indexedDB is forbidden');
     }
-    if (!allowUserBrowserApis && /\b(?:window|globalThis|self)\s*\[\s*['"`](?:localStorage|sessionStorage|indexedDB)['"`]\s*\]/i.test(code)) {
+    if (!allowUserBrowserApis && (/\b(?:window|globalThis|self)\s*\[\s*['"`]indexedDB['"`]\s*\]/i.test(code) || (!allowExistingStorage && /\b(?:window|globalThis|self)\s*\[\s*['"`](?:localStorage|sessionStorage)['"`]\s*\]/i.test(code)))) {
       addViolation('storage_exfil', 'sensitive_storage_access', field, 'Bracket access to web storage is forbidden');
     }
 
