@@ -592,6 +592,7 @@ async function captureActiveTabViaDebugger(tabId) {
         url: location.href,
         html: document.documentElement.outerHTML,
         scripts: [...document.scripts].map(s => ({ src: s.src || '', inline: !s.src, code: s.src ? '' : s.textContent })),
+        styles: [...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(l => ({ url: l.href, code: '' })),
       })`,
     });
     const snap = JSON.parse(result.value);
@@ -604,6 +605,17 @@ async function captureActiveTabViaDebugger(tabId) {
             url: sc.src,
           });
           sc.code = res.base64Encoded ? decodeBase64Utf8(res.content) : res.content;
+        } catch {}
+      }
+    }
+    for (const st of snap.styles || []) {
+      if (st.url && !st.code) {
+        try {
+          const res = await chrome.debugger.sendCommand(target, 'Page.getResourceContent', {
+            frameId: frameTree.frame.id,
+            url: st.url,
+          });
+          st.code = res.base64Encoded ? decodeBase64Utf8(res.content) : res.content;
         } catch {}
       }
     }

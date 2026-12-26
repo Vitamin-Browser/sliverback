@@ -12,7 +12,8 @@
     "storage",
     "tabs",
     "activeTab",
-    "menus"
+    "menus",
+    "nativeMessaging"
   ],
   "commands": {
     "send-to-agent": {
@@ -28,6 +29,14 @@
   "background": {
     "scripts": ["sliverback_ext_core.js", "sliverback_agent_bridge.js", "sliverback_ext_agents.js", "background.js"]
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["sliverback_page_errors.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
   "icons": {
     "16": "icons/16.png",
     "32": "icons/32.png",

@@ -1056,6 +1056,7 @@ export function createSliverbackDaemon({
     const { publicationId, rev } = currentPublication(hist, manifest);
     const pushStartedAt = new Date().toISOString();
     lastPushAtBySite.set(siteKey, pushStartedAt);
+    ephemeralPreviews.delete(siteKeyOf(ownerDir, siteKey));
     publicationLoaded.delete(siteKeyOf(ownerDir, siteKey));
     invalidateOverrides(ownerDir);
     const clients = sseClients.size;

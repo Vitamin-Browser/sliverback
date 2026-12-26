@@ -111,7 +111,7 @@ export async function openManagedBrowser({
         throw new Error(`Bundled Chrome extension not found at ${extPaths.chrome}. Run \`sliverback extensions build\` first.`);
       }
       extensionPath = extPaths.chrome;
-      chromiumArgs.push(`--load-extension=${extensionPath}`);
+      chromiumArgs.push('--enable-unsafe-extension-debugging', `--load-extension=${extensionPath}`);
     } else {
       onLog({
         event: 'warning',
@@ -138,6 +138,10 @@ export async function openManagedBrowser({
   }
 
   try {
+    if (withExtension && chosenEngine === 'chromium' && extensionPath) {
+      // Branded Google Chrome 137+ ignores `--load-extension`; load unpacked via CDP when supported.
+      await browser.connection.send('Extensions.loadUnpacked', { path: extensionPath }).catch(() => {});
+    }
     // Run the interceptors on the launcher's own (already connected) protocol connection: one socket per browser,
     // and `browser.close()` can still ask the browser to quit over it.
     const controller = chosenEngine === 'chromium'

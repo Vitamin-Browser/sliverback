@@ -270,7 +270,10 @@ function loadFirefox(opts = {}) {
     scripting: opts.noScripting ? undefined : {
       executeScript: async (o) => { log.scripting.push(o); return [{ result: opts.cssSwapped ?? 0 }]; },
     },
-    runtime: { onMessage: { addListener: (fn) => { listeners.message = fn; } } },
+    runtime: {
+      onMessage: { addListener: (fn) => { listeners.message = fn; } },
+      connectNative: opts.connectNative ? (name) => opts.connectNative(name, log) : undefined,
+    },
     webRequest: {
       onBeforeRequest: { addListener: (fn) => { listeners.before = fn; } },
       onHeadersReceived: { addListener: (fn) => { listeners.headers = fn; } },
@@ -1188,4 +1191,151 @@ test('SRI is stripped for every spelling of an overridden URL and kept for look-
   for (const ref of ['p.js', 'https://other.test/x/app.js', '/y/app.js', '/app.js', 'https://a.test/']) {
     assert.equal(stripped(ref, url), false, ref);
   }
+});
+
+test('Firefox releases the native messaging port after use and auto-pairs daemon token', async () => {
+  const ports = [];
+  const connectNative = (name) => {
+    const msgListeners = [];
+    const discListeners = [];
+    const port = {
+      name,
+      disconnected: false,
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      postMessage: (msg) => {
+        if (msg?.operation === 'connect') {
+          setTimeout(() => msgListeners.forEach((fn) => fn({ ok: true, port: 47899, token: 'ff-native-tok' })), 5);
+        }
+      },
+      disconnect: () => { port.disconnected = true; },
+    };
+    ports.push(port);
+    return port;
+  };
+  const h = loadFirefox({
+    storage: { daemonToken: '' },
+    state: { requireToken: 'ff-native-tok' },
+    connectNative,
+  });
+  assert.ok(await waitFor(() => h.store.daemonToken === 'ff-native-tok', 2000), 'Firefox auto-paired via native host');
+  assert.equal(h.store.daemonBase, 'http://127.0.0.1:47899');
+  assert.equal(ports.length, 1);
+  assert.equal(ports[0].name, 'dev.sliverback.host');
+  assert.equal(ports[0].disconnected, true, 'native port disconnected cleanly after connect reply');
+  const st = await h.send({ type: 'GET_STATE' });
+  assert.equal(st.connected, true);
+  assert.equal(st.tokenState, 'ok');
+});
+
+test('sliverback_page_errors.js captures early runtime errors & rejections and skips incognito tabs', () => {
+  const src = fs.readFileSync(path.join(EXT_ROOT, 'shared', 'sliverback_page_errors.js'), 'utf8');
+  const runCollector = (incognito) => {
+    const handlers = {};
+    const ctx = {
+      browser: { extension: { inIncognitoContext: incognito } },
+      addEventListener: (name, fn) => { (handlers[name] ||= []).push(fn); },
+    };
+    ctx.globalThis = ctx;
+    vm.runInNewContext(src, ctx);
+    return { ctx, handlers };
+  };
+
+  const normal = runCollector(false);
+  assert.ok(Array.isArray(normal.ctx.__sliverbackPageErrors));
+  normal.handlers.error.forEach((fn) => fn({ message: 'ReferenceError: boom', filename: 'https://app.test/app.js', lineno: 12, colno: 4 }));
+  normal.handlers.unhandledrejection.forEach((fn) => fn({ reason: new Error('network failed') }));
+  assert.deepEqual([...normal.ctx.__sliverbackPageErrors], [
+    'ReferenceError: boom (https://app.test/app.js:12:4)',
+    'Unhandled promise rejection: network failed',
+  ]);
+
+  const priv = runCollector(true);
+  assert.equal(priv.ctx.__sliverbackPageErrors, undefined, 'private/incognito tab does not collect page errors');
+  assert.equal(priv.handlers.error, undefined);
+});
+
+test('sliverback_ext_agents.js crops element screenshots via Firefox captureTab rect and Chrome OffscreenCanvas', async () => {
+  const src = fs.readFileSync(path.join(EXT_ROOT, 'shared', 'sliverback_ext_agents.js'), 'utf8');
+
+  // 1. Firefox path: passes padded rect directly to browser.tabs.captureTab
+  const ffCalls = [];
+  const ffCtx = {
+    URL,
+    browser: {
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+      tabs: {
+        get: async (id) => ({ id, windowId: 1, url: 'https://app.test/' }),
+        captureTab: async (tabId, opts) => { ffCalls.push({ tabId, opts }); return 'data:image/png;base64,ZmY='; },
+      },
+      scripting: { executeScript: async () => [{ result: { errors: [], networkErrors: [] } }] },
+    },
+  };
+  ffCtx.globalThis = ffCtx;
+  vm.runInNewContext(src, ffCtx);
+  const posted = [];
+  const ffAgents = ffCtx.SliverbackExtAgents.createExtensionAgents({
+    browser: ffCtx.browser,
+    readDaemonJson: async (r) => r.json(),
+    daemonFetch: async (url, init) => {
+      posted.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }));
+    },
+  });
+  await ffAgents.sendToAgent({
+    tabId: 5,
+    text: 'Fix this card',
+    element: { selector: '.card', page: { x: 100, y: 200, width: 300, height: 120 }, box: { x: 100, y: 50, width: 300, height: 120 }, dpr: 2 },
+  });
+  assert.equal(ffCalls.length, 1);
+  assert.deepEqual({ ...ffCalls[0].opts.rect }, { x: 68, y: 168, width: 364, height: 184 });
+  assert.equal(posted[0].body.screenshot, 'data:image/png;base64,ZmY=');
+
+  // 2. Chrome path: falls back to captureVisibleTab + OffscreenCanvas DPR-scaled crop around viewBox
+  const drawCalls = [];
+  class FakeOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() {
+      return { drawImage: (...args) => drawCalls.push(args) };
+    }
+    async convertToBlob() {
+      return new Blob([Uint8Array.from([137, 80, 78, 71])], { type: 'image/png' });
+    }
+  }
+  const chCtx = {
+    URL,
+    Blob,
+    Uint8Array,
+    btoa,
+    fetch: async () => ({ blob: async () => new Blob([Uint8Array.from([1, 2, 3])], { type: 'image/png' }) }),
+    createImageBitmap: async () => ({ width: 2000, height: 1200, close() {} }),
+    OffscreenCanvas: FakeOffscreenCanvas,
+    browser: {
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+      tabs: {
+        get: async (id) => ({ id, windowId: 1, active: true, url: 'https://app.test/' }),
+        captureVisibleTab: async () => 'data:image/png;base64,ZnVsbA==',
+      },
+      scripting: { executeScript: async () => [{ result: { errors: [], networkErrors: [] } }] },
+    },
+  };
+  chCtx.globalThis = chCtx;
+  vm.runInNewContext(src, chCtx);
+  const chPosted = [];
+  const chAgents = chCtx.SliverbackExtAgents.createExtensionAgents({
+    browser: chCtx.browser,
+    readDaemonJson: async (r) => r.json(),
+    daemonFetch: async (url, init) => {
+      chPosted.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }));
+    },
+  });
+  await chAgents.sendToAgent({
+    tabId: 6,
+    text: 'Fix header',
+    element: { selector: 'header', box: { x: 100, y: 50, width: 300, height: 80 }, dpr: 2 },
+  });
+  assert.equal(drawCalls.length, 1, 'OffscreenCanvas cropped viewport screenshot');
+  assert.deepEqual([...drawCalls[0].slice(1)], [136, 36, 728, 288, 0, 0, 728, 288]);
+  assert.equal(chPosted[0].body.screenshot, 'data:image/png;base64,iVBORw==');
 });

@@ -19,6 +19,9 @@ const {
 
 const LOOKUP_TIMEOUT_MS = 3000;
 const API_TIMEOUT_MS = 30000;
+const NATIVE_HOST = 'dev.sliverback.host';
+const NATIVE_HOST_TIMEOUT_MS = 12000;
+const NATIVE_HOST_RETRY_MS = 30000;
 const ORIGINS_KEY = 'sliverbackOrigins';
 const KEEPALIVE_ALARM = 'sliverback-keepalive';
 const SSE_BACKOFF_MIN_MS = 1000;
@@ -31,9 +34,50 @@ let mountedSites = [];
 let enabledOrigins = new Set();
 // { ok, reachable, tokenRejected, status, error } from the last token-checked health probe.
 let lastHealth = { ok: false, reachable: false, tokenRejected: false, status: 0, error: 'not_checked' };
+let lastNativeAttempt = 0;
 let sseSource = null;
 let sseRetryTimer = null;
 let sseBackoffMs = SSE_BACKOFF_MIN_MS;
+
+async function tryNativeHostConnect({ force = false } = {}) {
+  if (!browser.runtime?.connectNative) return false;
+  const now = Date.now();
+  if (!force && lastNativeAttempt && now - lastNativeAttempt < NATIVE_HOST_RETRY_MS) return false;
+  lastNativeAttempt = now;
+  return new Promise((resolve) => {
+    let port = null;
+    let done = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { port?.disconnect(); } catch {}
+      resolve(ok);
+    };
+    try {
+      port = browser.runtime.connectNative(NATIVE_HOST);
+      port.onMessage.addListener((msg) => {
+        if (msg?.ok && Number.isInteger(msg.port) && msg.token) {
+          daemonBase = `http://127.0.0.1:${msg.port}`;
+          daemonToken = String(msg.token).trim();
+          try { Promise.resolve(browser.storage.local.set({ daemonBase, daemonToken })).catch(() => {}); } catch {}
+          finish(true);
+        } else {
+          finish(false);
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        void browser.runtime.lastError;
+        finish(false);
+      });
+      timer = setTimeout(() => finish(false), NATIVE_HOST_TIMEOUT_MS);
+      port.postMessage({ operation: 'connect' });
+    } catch {
+      finish(false);
+    }
+  });
+}
 
 // Config + persisted mounted origins are loaded before any request is considered, so requests
 // that fire while the browser is starting (before the first status refresh) are still filtered.
@@ -97,6 +141,9 @@ async function doRefreshStatus() {
   let resp;
   try {
     resp = await daemonFetch(STATUS_PATH, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
+    if (resp.status === 401 && await tryNativeHostConnect()) {
+      resp = await daemonFetch(STATUS_PATH, { cache: 'no-store' }, LOOKUP_TIMEOUT_MS);
+    }
   } catch (err) {
     lastHealth = healthFromError(err);
     return lastHealth;
@@ -392,6 +439,9 @@ async function ensureKeepaliveAlarm() {
 
 ready = loadConfig().finally(() => { readyDone = true; });
 void ready.then(async () => {
+  if (!daemonToken) {
+    try { await tryNativeHostConnect(); } catch {}
+  }
   connectSse();
   void ensureKeepaliveAlarm();
   await refreshStatus();

@@ -19,7 +19,14 @@ const PKG_ROOT = path.resolve(__dirname, '..');
 
 export const NATIVE_HOST_NAME = 'dev.sliverback.host';
 export const NATIVE_HOST_DESCRIPTION = 'Sliverback local companion daemon bridge';
+export const FIREFOX_EXTENSION_ID = 'sliverback@sliverback.dev';
 export const GITHUB_RELEASES_URL = 'https://github.com/Vitamin-Browser/sliverback/releases/latest';
+
+export const FIREFOX_NATIVE_HOST_ROOTS = Object.freeze({
+  linux: '.mozilla/native-messaging-hosts',
+  darwin: 'Library/Application Support/Mozilla/NativeMessagingHosts',
+  win32: 'Software\\Mozilla\\NativeMessagingHosts',
+});
 
 export const EXT_ID_RE = /^[a-p]{32}$/;
 const HOST_NAME_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/;
@@ -195,6 +202,21 @@ export function buildNativeHostManifest({
   };
 }
 
+export function buildFirefoxNativeHostManifest({
+  hostName = NATIVE_HOST_NAME,
+  description = NATIVE_HOST_DESCRIPTION,
+  wrapperPath,
+  allowedExtensions = [FIREFOX_EXTENSION_ID],
+}) {
+  return {
+    name: hostName,
+    description,
+    path: String(wrapperPath),
+    type: 'stdio',
+    allowed_extensions: [...allowedExtensions],
+  };
+}
+
 function writeManifestFile(targetDir, manifest) {
   fs.mkdirSync(targetDir, { recursive: true });
   const target = path.join(targetDir, `${manifest.name}.json`);
@@ -259,15 +281,23 @@ export function installExtensions({
     firefox: null,
   };
 
+  let sharedWrapper = null;
+  const ensureWrapper = () => {
+    if (!sharedWrapper) {
+      sharedWrapper = writePureNodeNativeHostWrapper({
+        storeDir: resolvedStoreDir,
+        hostName,
+        nodePath,
+        hostScript: paths.nativeHostScript,
+        homeOverride: homeOverride || '',
+        platform,
+      });
+    }
+    return sharedWrapper;
+  };
+
   if (includeChrome) {
-    const { wrapperPath, configPath } = writePureNodeNativeHostWrapper({
-      storeDir: resolvedStoreDir,
-      hostName,
-      nodePath,
-      hostScript: paths.nativeHostScript,
-      homeOverride: homeOverride || '',
-      platform,
-    });
+    const { wrapperPath, configPath } = ensureWrapper();
 
     const detectedBrowsers = detectInstalledChromiumBrowsers({ homeDir: resolvedHomeDir, platform, env });
     const installedManifests = [];
@@ -336,12 +366,46 @@ export function installExtensions({
   }
 
   if (includeFirefox) {
+    const { wrapperPath, configPath } = ensureWrapper();
+    const ffManifest = buildFirefoxNativeHostManifest({
+      hostName,
+      description,
+      wrapperPath,
+      allowedExtensions: [FIREFOX_EXTENSION_ID],
+    });
+    const installedManifests = [];
+    const errors = [];
+    try {
+      if (manifestDir) {
+        const manifestPath = writeManifestFile(path.resolve(manifestDir), ffManifest);
+        installedManifests.push({ browser: 'firefox', manifestPath });
+      } else if (key === 'win32') {
+        const manifestPath = writeManifestFile(path.join(resolvedStoreDir, 'native-host', 'firefox'), ffManifest);
+        const fullKey = `HKCU\\${FIREFOX_NATIVE_HOST_ROOTS.win32}\\${hostName}`;
+        execFileSync('reg', ['add', fullKey, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], { stdio: 'ignore' });
+        installedManifests.push({ browser: 'firefox', manifestPath, registryKey: fullKey });
+      } else {
+        const targetDir = path.join(resolvedHomeDir, FIREFOX_NATIVE_HOST_ROOTS[key]);
+        const manifestPath = writeManifestFile(targetDir, ffManifest);
+        installedManifests.push({ browser: 'firefox', manifestPath });
+      }
+    } catch (err) {
+      errors.push({ browser: 'firefox', error: String(err?.message || err) });
+    }
     result.firefox = {
       unpackedDir: paths.firefox,
       manifestPath: paths.firefoxManifest,
       xpiPath: paths.firefoxXpi,
+      hostName,
+      wrapperPath,
+      configPath,
+      extensionId: FIREFOX_EXTENSION_ID,
+      manifestRegistered: installedManifests.length > 0,
+      installedManifests,
+      errors,
       releasesUrl: GITHUB_RELEASES_URL,
       steps: [
+        ...(installedManifests.length ? [`Native host registered for Firefox (${hostName}, zero-copy-paste token pairing enabled).`] : []),
         '1. Open about:debugging#/runtime/this-firefox in Firefox.',
         `2. Click "Load Temporary Add-on..." and select: ${paths.firefoxManifest}`,
         `3. Or download the AMO-signed .xpi from GitHub Releases when published: ${GITHUB_RELEASES_URL}`,

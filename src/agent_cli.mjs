@@ -432,7 +432,7 @@ export function createAgentCommands({
         const loadLensArg = (raw) => {
           const val = String(raw || '').trim();
           if (!val) return '';
-          if (/^(?:vitamin-lens:\/\/|#lens=|https?:\/\/)/i.test(val)) return val;
+          if (/^(?:(?:vitamin|sliverback)-lens:\/\/|#lens=|https?:\/\/)/i.test(val)) return val;
           if (fs.existsSync(val)) {
             try {
               return JSON.parse(fs.readFileSync(val, 'utf8'));

@@ -171,6 +171,7 @@
       attributes: ['data-testid', 'name', 'aria-label', 'data-component'].map((name) => el.getAttribute(name)).filter(Boolean),
       box: { x: round(box.x), y: round(box.y), width: round(box.width), height: round(box.height) },
       page: { x: round(box.x + scrollX), y: round(box.y + scrollY), width: round(box.width), height: round(box.height) },
+      dpr: Math.max(1, Number(window.devicePixelRatio) || 1),
       styles: Object.fromEntries(wanted.map((name) => [name, style.getPropertyValue(name)])),
       anchor: typeof window.__sliverback?.anchorElement === 'function' ? window.__sliverback.anchorElement(el) : null,
       html: secret ? rawHtml.replace(/\bvalue\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, 'value="[redacted]"') : rawHtml,

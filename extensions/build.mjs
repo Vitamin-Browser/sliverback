@@ -233,12 +233,40 @@ const SHARED_FILES = [
   'sliverback_agent_composer.js',
   'sliverback_ext_agents.js',
   'sliverback_popup_agents.js',
+  'sliverback_page_errors.js',
 ];
+
+function atomicWriteFile(dst, data) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  const tmp = `${dst}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, dst);
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
+function pruneStaleFiles(rootDir, keepSet, relPrefix = '') {
+  if (!fs.existsSync(rootDir)) return;
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.name.includes('.tmp.')) continue;
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const abs = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      pruneStaleFiles(abs, keepSet, rel);
+      try {
+        if (fs.readdirSync(abs).length === 0) fs.rmdirSync(abs);
+      } catch {}
+    } else if (!keepSet.has(rel)) {
+      try { fs.rmSync(abs, { force: true }); } catch {}
+    }
+  }
+}
 
 function buildTarget(name, baseFiles, archiveName) {
   const srcDir = path.join(__dirname, name);
   const outDir = path.join(DIST, name);
-  fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
   const iconFiles = ensureIcons(srcDir);
@@ -257,26 +285,30 @@ function buildTarget(name, baseFiles, archiveName) {
   for (const rel of [...(background.scripts || []), ...(background.service_worker ? [background.service_worker] : [])]) {
     if (!files.includes(rel)) throw new Error(`${name}: manifest background script ${rel} is not packaged`);
   }
+  for (const cs of manifest.content_scripts || []) {
+    for (const rel of cs.js || []) {
+      if (!files.includes(rel)) throw new Error(`${name}: manifest content script ${rel} is not packaged`);
+    }
+  }
 
   const zipEntries = [];
   for (const rel of files) {
     const src = sourceOf(rel);
     const dst = path.join(outDir, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    if (rel === 'manifest.json' && name === 'chrome' && PKG_VERSION !== MANIFEST_VERSION) {
-      fs.writeFileSync(dst, `${JSON.stringify({ ...manifest, version_name: PKG_VERSION }, null, 2)}\n`);
-    } else {
-      fs.copyFileSync(src, dst);
-    }
+    const data = rel === 'manifest.json' && name === 'chrome' && PKG_VERSION !== MANIFEST_VERSION
+      ? Buffer.from(`${JSON.stringify({ ...manifest, version_name: PKG_VERSION }, null, 2)}\n`, 'utf8')
+      : fs.readFileSync(src);
+    atomicWriteFile(dst, data);
     if (rel.endsWith('.js')) {
       execFileSync(process.execPath, ['--check', dst], { stdio: 'pipe' });
     }
-    zipEntries.push({ name: rel, data: fs.readFileSync(dst) });
+    zipEntries.push({ name: rel, data });
   }
+  pruneStaleFiles(outDir, new Set(files));
 
   const archivePath = path.join(DIST, archiveName);
   const zipBuf = createZipArchive(zipEntries);
-  fs.writeFileSync(archivePath, zipBuf);
+  atomicWriteFile(archivePath, zipBuf);
 
   return {
     name,

@@ -77,7 +77,33 @@
         }
         addBtn('Dismiss', 'dismiss');
 
-        box.append(top, label, actions);
+        box.append(top, label);
+        if (s.state !== 'ended' || s.canResume) {
+          const replyRow = document.createElement('div');
+          replyRow.className = 'row';
+          replyRow.style.marginTop = '2px';
+          const replyInput = document.createElement('input');
+          replyInput.placeholder = s.state === 'working' ? 'Queue follow-up…' : 'Reply to agent…';
+          replyInput.style.cssText = 'flex:1;margin-top:0;';
+          const sendReply = async () => {
+            const text = replyInput.value.trim();
+            if (!text) return;
+            replyInput.value = '';
+            const res = await sendMessage({ type: 'AGENT_SESSION_ACTION', id: s.id, action: 'message', text });
+            setFeedback(res?.ok ? `Sent to ${s.name || s.agent}.` : `Error: ${res?.error || 'failed'}`);
+            await refresh();
+          };
+          replyInput.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); void sendReply(); }
+          });
+          const sendBtn = document.createElement('button');
+          sendBtn.className = 'secondary';
+          sendBtn.textContent = 'Send';
+          sendBtn.onclick = () => { void sendReply(); };
+          replyRow.append(replyInput, sendBtn);
+          box.append(replyRow);
+        }
+        box.append(actions);
         sessionsList.appendChild(box);
       }
     }

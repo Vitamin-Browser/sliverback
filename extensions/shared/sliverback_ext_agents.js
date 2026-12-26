@@ -40,25 +40,95 @@
       });
     }
 
-    async function runSnapshot(tab, payload = {}) {
-      await ensurePageTools(tab.id);
-      const [res] = await browser.scripting.executeScript({
-        target: { tabId: tab.id, frameIds: [0] },
-        func: (opts) => globalThis.SliverbackAgentComposer.collectPageSnapshot(opts || {}),
-        args: [payload || {}],
+    async function readMainWorldPageErrors(tabId, limit = 50) {
+      if (!browser?.scripting?.executeScript) return [];
+      const read = (world) => browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        ...(world ? { world } : {}),
+        func: (max) => (Array.isArray(globalThis.__sliverbackPageErrors) ? globalThis.__sliverbackPageErrors.slice(-max) : []),
+        args: [limit],
       });
-      if (res?.error) throw Error(res.error.message || String(res.error));
-      return res?.result || { ok: false, error: 'snapshot_empty' };
+      try {
+        const [res] = await read('MAIN');
+        return Array.isArray(res?.result) ? res.result : [];
+      } catch {
+        try {
+          const [res] = await read(null);
+          return Array.isArray(res?.result) ? res.result : [];
+        } catch {
+          return [];
+        }
+      }
     }
 
-    async function captureTabScreenshot(tab) {
+    async function runSnapshot(tab, payload = {}) {
+      await ensurePageTools(tab.id);
+      const [[res], mainErrors] = await Promise.all([
+        browser.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          func: (opts) => globalThis.SliverbackAgentComposer.collectPageSnapshot(opts || {}),
+          args: [payload || {}],
+        }),
+        readMainWorldPageErrors(tab.id, 50),
+      ]);
+      if (res?.error) throw Error(res.error.message || String(res.error));
+      const snap = res?.result || { ok: false, error: 'snapshot_empty' };
+      if (snap?.ok && mainErrors.length) {
+        const list = Array.isArray(snap.consoleErrors) ? [...snap.consoleErrors] : [];
+        const seen = JSON.stringify(list);
+        for (const err of mainErrors) {
+          const clean = String(err || '').trim();
+          if (clean && !seen.includes(JSON.stringify(clean.replace(/ \([^()]*\)$/, '')).slice(1, -1)) && !list.includes(clean)) {
+            list.push(clean);
+          }
+        }
+        snap.consoleErrors = list;
+      }
+      return snap;
+    }
+
+    async function cropDataUrlToBox(dataUrl, box, dpr = 1) {
+      if (!dataUrl || !box || typeof OffscreenCanvas !== 'function' || typeof createImageBitmap !== 'function') return dataUrl;
+      try {
+        const blob = await (await fetch(dataUrl)).blob();
+        const bitmap = await createImageBitmap(blob);
+        const pad = 32;
+        const scale = Math.max(1, Number(dpr) || 1);
+        const sx = Math.max(0, Math.round((box.x - pad) * scale));
+        const sy = Math.max(0, Math.round((box.y - pad) * scale));
+        const sw = Math.min(bitmap.width - sx, Math.min(Math.round(1600 * scale), Math.max(1, Math.round((box.width + 2 * pad) * scale))));
+        const sh = Math.min(bitmap.height - sy, Math.min(Math.round(1600 * scale), Math.max(1, Math.round((box.height + 2 * pad) * scale))));
+        if (sw < 8 || sh < 8) { bitmap.close?.(); return dataUrl; }
+        const canvas = new OffscreenCanvas(sw, sh);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+        bitmap.close?.();
+        const outBlob = await canvas.convertToBlob({ type: 'image/png' });
+        const bytes = new Uint8Array(await outBlob.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return `data:image/png;base64,${btoa(bin)}`;
+      } catch {
+        return dataUrl;
+      }
+    }
+
+    async function captureTabScreenshot(tab, { pageBox = null, viewBox = null, dpr = 1 } = {}) {
       if (tab.discarded) throw Error('tab_not_loaded');
       if (typeof browser.tabs?.captureTab === 'function') {
-        const dataUrl = await browser.tabs.captureTab(tab.id, { format: 'png' });
+        const pad = 32;
+        const rect = pageBox && {
+          x: Math.max(0, pageBox.x - pad),
+          y: Math.max(0, pageBox.y - pad),
+          width: Math.min(1600, pageBox.width + 2 * pad),
+          height: Math.min(1600, pageBox.height + 2 * pad),
+        };
+        const dataUrl = await browser.tabs.captureTab(tab.id, { format: 'png', ...(rect ? { rect } : {}) });
         return { url: tab.url || '', title: tab.title || '', dataUrl, format: 'png' };
       }
       if (tab.active && typeof browser.tabs?.captureVisibleTab === 'function') {
-        const dataUrl = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+        let dataUrl = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+        if (viewBox) dataUrl = await cropDataUrlToBox(dataUrl, viewBox, dpr);
         return { url: tab.url || '', title: tab.title || '', dataUrl, format: 'png' };
       }
       throw Error('capture_tab_unavailable');
@@ -85,11 +155,31 @@
         try {
           const [res] = await browser.scripting.executeScript({
             target: { tabId: tab.id, frameIds: [0] },
-            func: () => ({
-              url: location.href,
-              html: document.documentElement.outerHTML,
-              scripts: [...document.scripts].map((s) => ({ src: s.src || '', inline: !s.src, code: s.src ? '' : s.textContent })),
-            }),
+            func: async () => {
+              const readText = async (u) => {
+                try {
+                  const r = await fetch(u, { credentials: 'include' });
+                  return r.ok ? await r.text() : '';
+                } catch {
+                  return '';
+                }
+              };
+              const scripts = await Promise.all([...document.scripts].map(async (s) => ({
+                src: s.src || '',
+                inline: !s.src,
+                code: s.src ? await readText(s.src) : s.textContent,
+              })));
+              const styles = await Promise.all([...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(async (l) => ({
+                url: l.href,
+                code: await readText(l.href),
+              })));
+              return {
+                url: location.href,
+                html: document.documentElement.outerHTML,
+                scripts,
+                styles: styles.filter((s) => s.code),
+              };
+            },
           });
           if (res?.result?.html) body = { ...body, privilegedCapture: res.result };
         } catch {}
@@ -149,17 +239,25 @@
     async function readPageErrors(tabId) {
       if (!browser.scripting?.executeScript) return { errors: [], networkErrors: [] };
       try {
-        const [res] = await browser.scripting.executeScript({
-          target: { tabId, frameIds: [0] },
-          func: () => ({
-            errors: (globalThis.__sliverbackPageErrors || []).slice(-5),
-            networkErrors: (performance?.getEntriesByType?.('resource') || [])
-              .filter((e) => e.responseStatus >= 400)
-              .slice(0, 5)
-              .map((e) => `${e.responseStatus} ${String(e.name || '').slice(0, 200)}`),
+        const [mainErrors, [res]] = await Promise.all([
+          readMainWorldPageErrors(tabId, 5),
+          browser.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            func: () => ({
+              errors: (globalThis.__sliverbackPageErrors || []).slice(-5),
+              networkErrors: (performance?.getEntriesByType?.('resource') || [])
+                .filter((e) => e.responseStatus >= 400)
+                .slice(0, 5)
+                .map((e) => `${e.responseStatus} ${String(e.name || '').slice(0, 200)}`),
+            }),
           }),
-        });
-        return res?.result || { errors: [], networkErrors: [] };
+        ]);
+        const isoErrors = Array.isArray(res?.result?.errors) ? res.result.errors : [];
+        const errors = [...new Set([...mainErrors, ...isoErrors])].slice(-5);
+        return {
+          errors,
+          networkErrors: Array.isArray(res?.result?.networkErrors) ? res.result.networkErrors : [],
+        };
       } catch {
         return { errors: [], networkErrors: [] };
       }
@@ -176,7 +274,11 @@
       let screenshot = '';
       if (shoot || primary) {
         try {
-          screenshot = (await captureTabScreenshot(tab))?.dataUrl || '';
+          screenshot = (await captureTabScreenshot(tab, {
+            pageBox: primary?.page || null,
+            viewBox: primary?.box || null,
+            dpr: primary?.dpr || 1,
+          }))?.dataUrl || '';
         } catch {}
       }
       const resp = await daemonFetch('/v1/agents/send', {

@@ -514,10 +514,11 @@ export function auditWebLens(lens, { pageUrl = 'https://example.com/' } = {}) {
 }
 
 /**
- * Encode a Web Lens into a compact base64url share URL (`vitamin-lens://v1/<base64url>`
- * or `#lens=<base64url>` when `format: 'fragment'`), enforcing the 64 KB cap and schema check.
+ * Encode a Web Lens into a compact base64url share URL (`vitamin-lens://v1/<base64url>`,
+ * `sliverback-lens://v1/<base64url>` when `scheme: 'sliverback-lens'`, or `#lens=<base64url>`
+ * when `format: 'fragment'`), enforcing the 64 KB cap and schema check.
  */
-export function encodeLensShareUrl(lens, { format = 'scheme' } = {}) {
+export function encodeLensShareUrl(lens, { format = 'scheme', scheme = 'vitamin-lens' } = {}) {
   const check = validateWebLensSchema(lens);
   if (!check.ok) {
     throw new Error(`Invalid web lens: ${check.errors.join('; ')}`);
@@ -528,13 +529,14 @@ export function encodeLensShareUrl(lens, { format = 'scheme' } = {}) {
     throw new Error(`Web lens payload (${bytes.length} bytes) exceeds 64 KB limit (${MAX_LENS_SHARE_BYTES} bytes)`);
   }
   const encoded = bytes.toString('base64url');
-  return format === 'fragment' ? `#lens=${encoded}` : `vitamin-lens://v1/${encoded}`;
+  const resolvedScheme = scheme === 'sliverback-lens' ? 'sliverback-lens' : 'vitamin-lens';
+  return format === 'fragment' ? `#lens=${encoded}` : `${resolvedScheme}://v1/${encoded}`;
 }
 
 /**
- * Decode a compact share URL (`vitamin-lens://v1/<base64url>`, `#lens=<base64url>`, or full URL
- * containing `#lens=<base64url>`) with 64 KB cap and strict `vitamin.web-lens.v1` schema validation.
- * Returns `{ ok: true, lens }` or `{ ok: false, error, errors? }`.
+ * Decode a compact share URL (`vitamin-lens://v1/<base64url>`, `sliverback-lens://v1/<base64url>`,
+ * `#lens=<base64url>`, or full URL containing `#lens=<base64url>`) with 64 KB cap and strict
+ * `vitamin.web-lens.v1` schema validation. Returns `{ ok: true, lens }` or `{ ok: false, error, errors? }`.
  */
 export function decodeLensShareUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -545,6 +547,8 @@ export function decodeLensShareUrl(raw) {
 
   if (input.startsWith('vitamin-lens://v1/')) {
     encoded = input.slice('vitamin-lens://v1/'.length);
+  } else if (input.startsWith('sliverback-lens://v1/')) {
+    encoded = input.slice('sliverback-lens://v1/'.length);
   } else if (input.startsWith('#lens=')) {
     encoded = input.slice('#lens='.length);
   } else {

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { POSIX_NATIVE_HOST_ROOTS } from '../src/extensions_installer.mjs';
+import { FIREFOX_EXTENSION_ID, FIREFOX_NATIVE_HOST_ROOTS, POSIX_NATIVE_HOST_ROOTS } from '../src/extensions_installer.mjs';
 import { openManagedBrowser } from '../src/managed_session.mjs';
 import { discoverBrowserBinaries } from '../src/browser_driver.mjs';
 import { removeWithRetry } from './teardown_helpers.mjs';
@@ -146,12 +146,24 @@ test('sliverback extensions install --json (isolated HOME): pure-Node native hos
   assert.equal(badIdRes.code, 2);
   assert.match(badIdRes.stderr, /Invalid Chrome extension ID/);
 
-  // 4. --browser firefox returns Firefox instructions only.
+  // 4. --browser firefox registers Firefox native messaging host manifest with allowed_extensions.
   const ffRes = await runCli(['extensions', 'install', '--browser', 'firefox', '--json'], { env });
   assert.equal(ffRes.code, 0, ffRes.stderr);
   const ffData = JSON.parse(ffRes.stdout);
   assert.equal(ffData.chrome, null);
   assert.ok(ffData.firefox.manifestPath.endsWith('manifest.json'));
+  assert.equal(ffData.firefox.extensionId, FIREFOX_EXTENSION_ID);
+  assert.ok(fs.existsSync(ffData.firefox.wrapperPath), 'Firefox native host wrapper created');
+  if (process.platform !== 'win32') {
+    assert.equal(ffData.firefox.manifestRegistered, true);
+    const ffNativeManifestPath = path.join(home, FIREFOX_NATIVE_HOST_ROOTS[platKey], 'dev.sliverback.host.json');
+    assert.ok(fs.existsSync(ffNativeManifestPath), 'registered Firefox native host manifest');
+    const ffManifest = JSON.parse(fs.readFileSync(ffNativeManifestPath, 'utf8'));
+    assert.equal(ffManifest.name, 'dev.sliverback.host');
+    assert.equal(ffManifest.type, 'stdio');
+    assert.equal(ffManifest.path, ffData.firefox.wrapperPath);
+    assert.deepEqual(ffManifest.allowed_extensions, [FIREFOX_EXTENSION_ID]);
+  }
 
   // 5. Execute the generated pure-Node native host wrapper and verify length-prefixed JSON handshake.
   const fakeToken = 'sb_test_pure_node_native_host_token_12345';

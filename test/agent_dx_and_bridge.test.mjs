@@ -25,6 +25,7 @@ import { likelySources, requestText } from '../src/agent_requests.mjs';
 import { createAgentSessions } from '../src/agent_sessions.mjs';
 import { readWorkspaceFilesForPreview } from '../src/workspace_watcher.mjs';
 import { WORKFLOW_SCHEMA } from '../src/workflow_compiler.mjs';
+import { BUILT_IN_LENSES, decodeLensShareUrl, encodeLensShareUrl } from '../src/web_lens.mjs';
 import { createTempDirTracker } from './teardown_helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -295,6 +296,17 @@ test('core daemon + CLI end-to-end: tab bridge, edit, preview, sessions, hooks, 
   const cliLens = await cli(['lens', 'list', '--home', storeDir]);
   assert.equal(cliLens.code, 0);
   assert.ok(cliLens.json.count >= 4);
+
+  // sliverback-lens://v1/ share URL alias works alongside vitamin-lens://v1/
+  const sbShare = encodeLensShareUrl(BUILT_IN_LENSES[0], { scheme: 'sliverback-lens' });
+  assert.match(sbShare, /^sliverback-lens:\/\/v1\//);
+  const sbDecoded = decodeLensShareUrl(sbShare);
+  assert.equal(sbDecoded.ok, true);
+  assert.equal(sbDecoded.lens.id, BUILT_IN_LENSES[0].id);
+  const cliLensPreview = await cli(['lens', 'preview', sbShare]);
+  assert.equal(cliLensPreview.code, 0, cliLensPreview.stderr);
+  assert.equal(cliLensPreview.json.ok, true);
+  assert.equal(cliLensPreview.json.lens.id, BUILT_IN_LENSES[0].id);
   const wfPath = path.join(rootTmp, 'wf.json');
   fs.writeFileSync(wfPath, JSON.stringify({
     schema: WORKFLOW_SCHEMA,

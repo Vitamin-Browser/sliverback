@@ -1730,6 +1730,12 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
             if (lines.length) lines.push('');
             lines.push('Firefox:');
             lines.push(`  Manifest path:       ${d.firefox.manifestPath}`);
+            if (d.firefox.wrapperPath) lines.push(`  Native host wrapper: ${d.firefox.wrapperPath}`);
+            if (d.firefox.manifestRegistered) {
+              for (const m of d.firefox.installedManifests || []) {
+                lines.push(`  Registered [${m.browser}]: ${m.manifestPath}`);
+              }
+            }
             for (const step of d.firefox.steps) lines.push(`  ${step}`);
           }
           return lines;
