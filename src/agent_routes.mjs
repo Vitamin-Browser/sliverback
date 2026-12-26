@@ -355,10 +355,29 @@ export function createAgentRoutes({
       const agent = detectInstalledAgents({}).agents.find((a) => a.id === session.agent);
       const link = session.mode === 'desktop' && session.agent === 'codex' && session.nativeId ? `codex://threads/${session.nativeId}` : '';
       const mac = process.platform === 'darwin';
-      const app = session.mode === 'desktop' ? agent?.desktopPath : (session.terminal || 'Terminal');
-      if (link) execFile(mac ? 'open' : 'xdg-open', [link], () => {});
-      else if (mac && app) execFile('open', ['-a', app], () => {});
-      else return { ok: false, error: 'window_unknown' };
+      const win = process.platform === 'win32';
+      const app = session.mode === 'desktop' ? (agent?.desktopPath || agent?.name) : (session.terminal || (mac ? 'Terminal' : win ? 'Windows Terminal' : ''));
+      if (link) {
+        if (mac) execFile('open', [link], () => {});
+        else if (win) execFile('rundll32.exe', ['url.dll,FileProtocolHandler', link], () => {});
+        else execFile('xdg-open', [link], () => {});
+      } else if (mac && app) {
+        execFile('open', ['-a', app], () => {});
+      } else if (win && app) {
+        const safe = String(app).replace(/'/g, "''");
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject WScript.Shell).AppActivate('${safe}')`], () => {});
+      } else if (!mac && !win && app) {
+        const title = path.basename(String(app));
+        const focused = await new Promise((resolve) => {
+          execFile('wmctrl', ['-a', title], (err) => {
+            if (!err) return resolve(true);
+            execFile('xdotool', ['search', '--name', title, 'windowactivate'], (err2) => resolve(!err2));
+          });
+        });
+        if (!focused) return { ok: false, error: 'window_unknown' };
+      } else {
+        return { ok: false, error: 'window_unknown' };
+      }
     } else if (body.action === 'preview-clear') {
       if (!session.siteKey) return ctx.json(400, { ok: false, error: 'no_site_for_session' });
       const cleared = typeof ctx.api.clearPreview === 'function' ? ctx.api.clearPreview(ctx.ownerDir, session.siteKey, { owner: ctx.owner }) : false;
@@ -488,6 +507,7 @@ export function createAgentRoutes({
       tabBridge,
       url: String(body.url || '').trim(),
       tabId: Number.isInteger(body.tabId) ? body.tabId : null,
+      separatePage: Boolean(body.separatePage),
       productName,
     });
     if (site.failure) return ctx.json(site.failure.status, site.failure.body);
@@ -512,6 +532,7 @@ export function createAgentRoutes({
       workspaceDir: prepared.workspaceDir,
       notes: prepared.claudeMdPath,
       cloned: Boolean(prepared.cloned),
+      ...(site.routeAdded ? { routeAdded: true, routeUrl: site.routeUrl, routeVirtualPath: site.routeVirtualPath } : {}),
       sync,
       healing,
       editIn,

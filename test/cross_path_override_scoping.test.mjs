@@ -238,3 +238,118 @@ test('new standalone CSS & JS files travel site-wide via siteInjections without 
   assert.equal(bareSibling.status, 200);
   assert.ok(bareSibling.json.siteInjections?.some((s) => s.kind === 'css' && s.code.includes('#111')));
 });
+
+test('passive speculative capture never shadows edits, and privileged captureAdditionalRoute folds auth/lazy chunks into one origin workspace', async (t) => {
+  const origin = await startFixtureServer(t);
+  const storeDir = makeTempDir('sb-spec-and-lazy-');
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+
+  const a = await captureSiteSnapshot(`${origin}/a`, { storeDir, useChrome: false });
+  const filesA = loadSnapshotFiles(a.siteKey, a.rev, storeDir);
+  const cssKey = Object.keys(filesA).find((k) => !k.startsWith('.sliverback/') && k.endsWith('home.css'));
+  filesA[cssKey] = 'body { background: forestgreen; }\n';
+  assert.equal((await materializeAndPublishPush(a.siteKey, filesA, { storeDir, daemonUrl: null })).ok, true);
+
+  // Passive speculative capture on sibling /watch with zero edits must NOT block /a's overrides!
+  const spec = await captureSiteSnapshot(`${origin}/watch`, { storeDir, useChrome: false, speculative: true });
+  assert.equal(loadSiteHistory(spec.siteKey, storeDir).speculative, true);
+
+  const d = await startDaemon(t, { storeDir, overridePageScope: 'origin' });
+  const watchCss = await d.call(`/v1/override?url=${encodeURIComponent(`${origin}/assets/home.css`)}&pageUrl=${encodeURIComponent(`${origin}/watch`)}`);
+  assert.equal(watchCss.status, 200, 'Passive speculative capture must NOT shadow active origin edits');
+  assert.match(watchCss.json.body, /forestgreen/);
+
+  // Privileged captureAdditionalRoute + dynamicScripts folds auth-gated HTML & lazy SPA chunks into workspace A
+  const addRes = await d.call('/v1/routes/add', {
+    method: 'POST',
+    body: {
+      siteKey: a.siteKey,
+      url: `${origin}/dashboard`,
+      privileged_snapshot: {
+        url: `${origin}/dashboard`,
+        html: '<!doctype html><html><body><h1>Private Dashboard</h1></body></html>',
+        styles: [{ url: `${origin}/assets/dashboard.css`, code: '.dash { padding: 12px; }' }],
+        scripts: [{ src: `${origin}/assets/dash.chunk.js`, code: 'window.__DASH = 1;' }],
+      },
+      dynamicScripts: [
+        { url: `${origin}/assets/lazy-modal.chunk.js`, code: 'window.__LAZY_MODAL = 1;' },
+      ],
+    },
+  });
+  assert.equal(addRes.status, 200);
+  assert.equal(addRes.json.ok, true);
+  assert.equal(addRes.json.virtualPath, 'routes/dashboard.html');
+  const latestFiles = loadSnapshotFiles(a.siteKey, addRes.json.rev, storeDir);
+  assert.match(latestFiles['routes/dashboard.html'], /Private Dashboard/);
+  assert.ok(Object.keys(latestFiles).some((k) => k.includes('dashboard.css')));
+  assert.ok(Object.keys(latestFiles).some((k) => k.includes('dash.chunk.js')));
+  assert.ok(Object.keys(latestFiles).some((k) => k.includes('lazy-modal.chunk.js')));
+});
+
+test('one-workspace-per-origin: /v1/agents/open on a sibling path reuses the origin workspace and attaches the new route', async (t) => {
+  const origin = await startFixtureServer(t);
+  const storeDir = makeTempDir('sb-one-ws-origin-');
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+
+  const a = await captureSiteSnapshot(`${origin}/a`, { storeDir, useChrome: false });
+  const d = await startDaemon(t, { storeDir, overridePageScope: 'origin' });
+
+  const opened = await d.call('/v1/agents/open', {
+    method: 'POST',
+    body: { url: `${origin}/settings`, waitMs: 500 },
+  });
+  assert.equal(opened.status, 200, JSON.stringify(opened.json));
+  assert.equal(opened.json.siteKey, a.siteKey, 'Opening sibling /settings must reuse /a origin workspace');
+  assert.equal(opened.json.routeAdded, true);
+  assert.equal(opened.json.routeVirtualPath, 'routes/settings.html');
+  assert.ok(fs.existsSync(path.join(opened.json.workspaceDir, 'routes', 'settings.html')),
+    'Attached sibling route must be synced into the Git workspace clone');
+});
+
+test('route-aware self-healing watchdog detects cross-route selector drift and produces repairs', async (t) => {
+  const storeDir = makeTempDir('sb-route-drift-');
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+  const d = await startDaemon(t, { storeDir, overridePageScope: 'origin' });
+
+  // Route 1 (/home): `.promo-card` matches cleanly
+  const r1 = await d.call('/v1/self-heal/route-telemetry', {
+    method: 'POST',
+    body: {
+      siteKey: 'example_com',
+      pageUrl: 'https://example.com/home',
+      matchedSelectors: ['.promo-card'],
+      zeroMatchSelectors: [],
+      savedAnchors: {
+        '.promo-card': { tag: 'aside', role: 'complementary', dataTestId: 'promo-banner', text: 'Sponsored offer' },
+      },
+    },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.driftedHere.length, 0);
+
+  // Route 2 (/article): `.promo-card` zero-matches, but candidate element has matching data-testid="promo-banner"
+  const r2 = await d.call('/v1/self-heal/route-telemetry', {
+    method: 'POST',
+    body: {
+      siteKey: 'example_com',
+      pageUrl: 'https://example.com/article',
+      matchedSelectors: [],
+      zeroMatchSelectors: ['.promo-card'],
+      candidateElements: [
+        { tag: 'aside', role: 'complementary', dataTestId: 'promo-banner', text: 'Sponsored offer', classes: ['article-promo'] },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.driftedHere.length, 1);
+  assert.equal(r2.json.driftedHere[0].selector, '.promo-card');
+  assert.deepEqual(r2.json.driftedHere[0].matchedRoutes, ['/home']);
+  assert.deepEqual(r2.json.driftedHere[0].zeroMatchRoutes, ['/article']);
+  assert.ok(r2.json.healResult?.heal?.selectorRepairs?.some((rep) => rep.healed),
+    'Watchdog must generate a selector repair for drifted domain selector');
+
+  const driftStatus = await d.call('/v1/self-heal/route-drift?siteKey=example_com');
+  assert.equal(driftStatus.status, 200);
+  assert.equal(driftStatus.json.routesTracked, 2);
+  assert.equal(driftStatus.json.driftedSelectors.length, 1);
+});

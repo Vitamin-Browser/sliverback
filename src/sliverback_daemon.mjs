@@ -506,6 +506,7 @@ export function createSliverbackDaemon({
       origin: hist.origin || '',
       assetOrigins,
       enabled: hist.enabled !== false,
+      speculative: Boolean(hist.speculative),
       latestUpstream: hist.latest_upstream || null,
       latestPush: hist.latest_live_push || null,
       activePublication: hist.live_publication || null,
@@ -834,12 +835,21 @@ export function createSliverbackDaemon({
       const hist = loadSiteHistory(ent.name, ownerDir);
       if (!hist || hist.enabled === false) continue;
       const siteOrigin = hist.origin || (() => { try { return new URL(hist.url).origin; } catch { return ''; } })();
+      const idx = computeSiteIndex(ent.name, ownerDir, hist);
+      const hasActiveOverrides = Boolean(
+        idx.overridesByUrl.size ||
+        idx.inlinePatchesByOrigin.size ||
+        idx.siteInjectionsByOrigin.size ||
+        idx.previewFiles.length
+      );
       sites.set(ent.name, {
         siteKey: ent.name,
         url: hist.url || '',
         origin: siteOrigin,
         routes: collectSiteRoutes(hist),
-        index: computeSiteIndex(ent.name, ownerDir, hist),
+        speculative: Boolean(hist.speculative),
+        hasActiveOverrides,
+        index: idx,
       });
 
       // Source maps from latest snapshot
@@ -979,7 +989,11 @@ export function createSliverbackDaemon({
     }
 
     if (mode === 'origin' && normPage) {
-      const owners = [...all.sites.values()].filter((s) => siteMatchesPage(s, normPage));
+      // Passive speculative captures with zero active overrides must never shadow active edits
+      // from another workspace on the same origin.
+      const owners = [...all.sites.values()].filter(
+        (s) => siteMatchesPage(s, normPage) && (!s.speculative || s.hasActiveOverrides)
+      );
       if (owners.length) {
         if (siteKey) {
           const owned = owners.find((s) => s.siteKey === siteKey);
@@ -1252,6 +1266,7 @@ export function createSliverbackDaemon({
       routes: active ? [...active.routes] : [site.url].filter(Boolean),
       assetOrigins: site.assetOrigins || [],
       enabled: site.enabled,
+      speculative: Boolean(site.speculative),
       activeRevision: site.activeRevision,
       publication_id: site.publication_id,
       latest_live_push: site.latest_live_push,
@@ -1535,6 +1550,7 @@ export function createSliverbackDaemon({
         includeHosts,
         includeSubdomains: firstDefined(body.includeSubdomains, body.include_subdomains) !== false,
         layout: body.layout || mergedPrivSnap?.layout || 'auto',
+        speculative: Boolean(body.speculative),
       });
     } catch (error) {
       const detail = String(error?.message || error);
@@ -2303,6 +2319,8 @@ export function createSliverbackDaemon({
       storeDir: ctx.ownerDir,
       includeHosts,
       includeSubdomains: body.includeSubdomains !== false,
+      privilegedSnapshot: body.privilegedSnapshot || body.privileged_snapshot || null,
+      dynamicScripts: body.dynamicScripts || body.dynamic_scripts || null,
     });
     if (result.ok) {
       broadcast('site_captured', { siteKey, url: result.routeUrl, rev: result.rev, routeAdded: true }, { owner: ctx.owner });

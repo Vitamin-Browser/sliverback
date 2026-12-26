@@ -69,6 +69,7 @@
       actionsBlockedByPolicy: [],
       routeTransitions: 0,
       selectorMatches: {},
+      routeSelectorHealth: {},
     },
   };
 
@@ -1362,9 +1363,65 @@
     return rec;
   }
 
+  function extractCssSelectors(cssText) {
+    const out = [];
+    const stripped = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+    // Match selector blocks outside @-rules (`@media`, `@keyframes`, etc.)
+    const re = /([^{}@]+)\{[^{}]*\}/g;
+    let m;
+    while ((m = re.exec(stripped))) {
+      for (const raw of m[1].split(',')) {
+        const sel = raw.trim().replace(/::?(?:before|after|hover|focus|focus-visible|active|visited|placeholder|selection|first-line|first-letter)\b/gi, '').trim();
+        if (!sel || sel.startsWith('@') || /^\d+%$|^from$|^to$/i.test(sel) || sel === '*' || /^(?:html|body|:root)$/i.test(sel)) continue;
+        if (!out.includes(sel)) out.push(sel);
+      }
+    }
+    return out;
+  }
+
+  function auditRouteSelectors(routeStr = getCurrentRoute()) {
+    const matched = [];
+    const zeroMatch = [];
+    const seen = new Set();
+    const checkSelector = (sel) => {
+      if (!sel || seen.has(sel)) return;
+      seen.add(sel);
+      try {
+        const count = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+          ? document.querySelectorAll(sel).length
+          : 0;
+        recordSelectorMatch(sel, count);
+        if (count > 0) matched.push(sel);
+        else zeroMatch.push(sel);
+      } catch {}
+    };
+    for (const [id, styleEl] of state.styleRules.entries()) {
+      const rec = state.rules.get(id);
+      if (rec && !rec.active) continue;
+      for (const sel of extractCssSelectors(styleEl?.textContent || '')) checkSelector(sel);
+    }
+    for (const [sel] of Object.entries(state.diagnostics.selectorMatches || {})) {
+      checkSelector(sel);
+    }
+    const report = { route: routeStr, matched, zeroMatch, checkedAt: Date.now() };
+    state.diagnostics.routeSelectorHealth[routeStr] = report;
+    return report;
+  }
+
+  let routeAuditTimer = null;
+  function scheduleRouteSelectorAudit(routeStr) {
+    if (routeAuditTimer) clearTimeout(routeAuditTimer);
+    if (typeof setTimeout !== 'function') return;
+    routeAuditTimer = setTimeout(() => {
+      routeAuditTimer = null;
+      try { auditRouteSelectors(routeStr); } catch {}
+    }, 150);
+  }
+
   function syncRoutes() {
     const nextRoute = getCurrentRoute();
-    if (nextRoute !== state.currentRoute) {
+    const transitioned = nextRoute !== state.currentRoute;
+    if (transitioned) {
       for (const rule of state.networkTransforms.values()) rule.decisions?.clear();
       state.currentRoute = nextRoute;
       state.diagnostics.routeTransitions++;
@@ -1387,6 +1444,7 @@
         }
       }
     }
+    if (transitioned && state.styleRules.size > 0) scheduleRouteSelectorAudit(nextRoute);
   }
 
   // Wrap History API + popstate/hashchange for SPA route-guard scoping
@@ -3487,6 +3545,7 @@
   global.__sliverback = {
     __initialized: true,
     syncPublishedStyles,
+    auditRouteSelectors,
     version: '1.3.0',
     capabilities: [
       'react_controlled_inputs',

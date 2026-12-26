@@ -470,6 +470,7 @@ export async function captureSiteSnapshot(
     includeHosts = undefined,
     includeSubdomains = true,
     layout = 'auto',
+    speculative = false,
   } = {}
 ) {
   const distSrcLayout = layout === 'dist_src' || privilegedSnapshot?.layout === 'dist_src';
@@ -941,6 +942,11 @@ export async function captureSiteSnapshot(
       raw_asset_paths: rawAssetPathsByUrl,
       ...(effectiveIncludeHosts.length || includeHosts !== undefined ? { include_hosts: effectiveIncludeHosts } : {}),
     });
+    if (speculative) {
+      if (!existingHistBefore) history.speculative = true;
+    } else if (history.speculative) {
+      delete history.speculative;
+    }
     writeJsonAtomic(path.join(siteDir, 'history.json'), history);
   });
 
@@ -1273,6 +1279,8 @@ export async function captureAdditionalRoute(
     storeDir = null,
     includeHosts = undefined,
     includeSubdomains = true,
+    privilegedSnapshot = null,
+    dynamicScripts = null,
   } = {}
 ) {
   const history = loadSiteHistory(siteKey, storeDir);
@@ -1303,30 +1311,111 @@ export async function captureAdditionalRoute(
     ? (Array.isArray(includeHosts) ? includeHosts : String(includeHosts || '').split(',')).map((h) => String(h || '').trim()).filter(Boolean)
     : (Array.isArray(history.include_hosts) ? history.include_hosts : []);
 
-  const snap = await fastHttpSnapshot(routeUrl.href, {
-    includeHosts: effectiveIncludeHosts,
-    includeSubdomains,
-  });
-
   const siteDir = getSiteDir(siteKey, storeDir);
   const prevFiles = loadSnapshotFiles(siteKey, history.latest_upstream, storeDir);
+  const distSrcLayout = Boolean(prevFiles['dist/index.html']) || privilegedSnapshot?.layout === 'dist_src';
+  const stylePrefix = distSrcLayout ? 'src/styles' : 'styles';
+  const scriptPrefix = distSrcLayout ? 'dist' : 'src';
+
+  let snap;
+  if (privilegedSnapshot && typeof privilegedSnapshot === 'object' &&
+      (typeof privilegedSnapshot.html === 'string' || (Array.isArray(privilegedSnapshot.scripts) && privilegedSnapshot.scripts.length > 0))) {
+    const privStyles = [];
+    const claimedStyles = new Set(Object.keys(prevFiles));
+    for (const st of privilegedSnapshot.styles || []) {
+      const rawHref = st?.url || st?.href || '';
+      if (!rawHref || typeof st?.code !== 'string') continue;
+      try {
+        const abs = new URL(rawHref, routeUrl);
+        if (!isAllowedAssetOrigin(abs, primaryUrl, { includeHosts: effectiveIncludeHosts, includeSubdomains })) continue;
+        privStyles.push({
+          url: abs.href,
+          code: st.code,
+          virtualPath: assetVirtualPath(abs, primaryUrl, stylePrefix, claimedStyles),
+        });
+      } catch {}
+    }
+    const privScripts = [];
+    const claimedScripts = new Set(Object.keys(prevFiles));
+    for (const sc of privilegedSnapshot.scripts || []) {
+      const rawSrc = sc?.src || sc?.url || '';
+      if (!rawSrc || sc?.inline) continue;
+      try {
+        const abs = new URL(rawSrc, routeUrl);
+        if (!isAllowedAssetOrigin(abs, primaryUrl, { includeHosts: effectiveIncludeHosts, includeSubdomains })) continue;
+        let code = typeof sc.code === 'string' ? sc.code : '';
+        if (!code) {
+          try {
+            const sr = await fetch(abs.href, { headers: CAPTURE_HEADERS, signal: AbortSignal.timeout(10000) });
+            if (sr.ok) code = await sr.text();
+          } catch {}
+        }
+        if (!code) continue;
+        privScripts.push({
+          url: abs.href,
+          code,
+          raw_code: code,
+          virtualPath: assetVirtualPath(abs, primaryUrl, scriptPrefix, claimedScripts),
+        });
+      } catch {}
+    }
+    snap = {
+      html: typeof privilegedSnapshot.html === 'string' ? privilegedSnapshot.html : '',
+      styles: privStyles,
+      scripts: privScripts,
+    };
+  } else {
+    snap = await fastHttpSnapshot(routeUrl.href, {
+      includeHosts: effectiveIncludeHosts,
+      includeSubdomains,
+    });
+  }
+
+  // Merge any dynamically loaded SPA chunks (`Debugger.scriptParsed` or live tab probes).
+  if (Array.isArray(dynamicScripts) && dynamicScripts.length) {
+    const seenScriptUrls = new Set((snap.scripts || []).map((s) => s?.url).filter(Boolean));
+    const claimedDyn = new Set(Object.keys(prevFiles));
+    for (const ds of dynamicScripts) {
+      const rawSrc = ds?.url || ds?.src || '';
+      if (!rawSrc || typeof ds?.code !== 'string' || !ds.code) continue;
+      try {
+        const abs = new URL(rawSrc, routeUrl);
+        if (seenScriptUrls.has(abs.href)) continue;
+        if (!isAllowedAssetOrigin(abs, primaryUrl, { includeHosts: effectiveIncludeHosts, includeSubdomains })) continue;
+        seenScriptUrls.add(abs.href);
+        snap.scripts.push({
+          url: abs.href,
+          code: ds.code,
+          raw_code: ds.code,
+          virtualPath: assetVirtualPath(abs, primaryUrl, scriptPrefix, claimedDyn),
+        });
+      } catch {}
+    }
+  }
+
   const existingAssetMap = { ...(history.asset_map || {}) };
   const existingPaths = new Set(Object.keys(prevFiles));
 
   const routeVp = existingAssetMap[routeUrl.href] || routeVirtualPath(routeUrl, primaryUrl, existingPaths);
-  const updatedFiles = { [routeVp]: snap.html };
-  const extraAssetMap = { [routeUrl.href]: routeVp };
-  const rawByUrl = { [routeUrl.href]: snap.html };
+  const updatedFiles = {};
+  const extraAssetMap = {};
+  const rawByUrl = {};
   const manifestsByPath = {};
   const sourcemapsByPath = {};
-  const addedAssets = [routeVp];
+  const addedAssets = [];
+  if (snap.html) {
+    updatedFiles[routeVp] = snap.html;
+    extraAssetMap[routeUrl.href] = routeVp;
+    rawByUrl[routeUrl.href] = snap.html;
+    addedAssets.push(routeVp);
+  }
   // An asset shared with an earlier page and unchanged upstream keeps its (possibly healed) source.
   const alreadyCaptured = (assetUrl, rawContent) => typeof prevFiles[existingAssetMap[assetUrl]] === 'string' &&
     history.raw_asset_paths?.[assetUrl] === rawAssetFileName(assetUrl, rawContent);
 
   for (const st of snap.styles || []) {
     if (!st?.url || typeof st.code !== 'string') continue;
-    const vp = existingAssetMap[st.url] || (existingPaths.has(st.virtualPath) ? assetVirtualPath(new URL(st.url), primaryUrl, 'styles', existingPaths) : st.virtualPath);
+    const vp = existingAssetMap[st.url] || (existingPaths.has(st.virtualPath) ? assetVirtualPath(new URL(st.url), primaryUrl, stylePrefix, existingPaths) : st.virtualPath);
     existingPaths.add(vp);
     if (alreadyCaptured(st.url, st.code)) continue;
     updatedFiles[vp] = st.code;
@@ -1337,7 +1426,7 @@ export async function captureAdditionalRoute(
 
   for (const sc of snap.scripts || []) {
     if (!sc?.url || typeof sc.code !== 'string') continue;
-    const vp = existingAssetMap[sc.url] || (existingPaths.has(sc.virtualPath) ? assetVirtualPath(new URL(sc.url), primaryUrl, 'src', existingPaths) : sc.virtualPath);
+    const vp = existingAssetMap[sc.url] || (existingPaths.has(sc.virtualPath) ? assetVirtualPath(new URL(sc.url), primaryUrl, scriptPrefix, existingPaths) : sc.virtualPath);
     existingPaths.add(vp);
     if (alreadyCaptured(sc.url, sc.raw_code || sc.code)) continue;
     updatedFiles[vp] = sc.code;

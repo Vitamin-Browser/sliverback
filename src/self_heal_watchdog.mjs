@@ -41,6 +41,8 @@ export function createSelfHealWatchdog({
   const prefix = String(routePrefix || '/v1/self-heal').replace(/\/+$/, '');
   /** @type {Map<string, { lastCheckedAt: number, lastHealAt: number, attempts: number[], lastHealth: object|null, lastHeal: object|null }>} */
   const sites = new Map();
+  /** @type {Map<string, Map<string, { url: string, routePath: string, matchedSelectors: string[], zeroMatchSelectors: string[], checkedAt: number }>>} */
+  const routeHealth = new Map();
   /** @type {Map<string, object[]>} */
   const undoStacks = new Map();
   const anchorsPath = homeDir ? path.join(homeDir, 'self_heal_anchors.json') : '';
@@ -301,9 +303,111 @@ export function createSelfHealWatchdog({
     return out;
   }
 
+  function normalizeRoutePath(pageUrl) {
+    try {
+      const u = new URL(String(pageUrl || ''));
+      return u.pathname.replace(/\/+$/, '') || '/';
+    } catch {
+      return String(pageUrl || '/').split(/[?#]/)[0].replace(/\/+$/, '') || '/';
+    }
+  }
+
+  /**
+   * Compute cross-route selector drift for a site: selectors that matched on at least one route
+   * (e.g. `/home`) but zero-matched on another route (e.g. `/settings`).
+   */
+  function routeDriftFor(siteKey) {
+    const key = String(siteKey || 'default');
+    const byRoute = routeHealth.get(key);
+    if (!byRoute || byRoute.size === 0) {
+      return { siteKey: key, routesTracked: 0, driftedSelectors: [], routes: {} };
+    }
+    const matchedBySelector = new Map();
+    const zeroBySelector = new Map();
+    const routes = {};
+    for (const [rp, rec] of byRoute.entries()) {
+      routes[rp] = rec;
+      for (const sel of rec.matchedSelectors) {
+        if (!matchedBySelector.has(sel)) matchedBySelector.set(sel, []);
+        matchedBySelector.get(sel).push(rp);
+      }
+      for (const sel of rec.zeroMatchSelectors) {
+        if (!zeroBySelector.has(sel)) zeroBySelector.set(sel, []);
+        zeroBySelector.get(sel).push(rp);
+      }
+    }
+    const driftedSelectors = [];
+    for (const [sel, zeroRoutes] of zeroBySelector.entries()) {
+      const matchedRoutes = matchedBySelector.get(sel) || [];
+      if (matchedRoutes.length > 0) {
+        driftedSelectors.push({ selector: sel, matchedRoutes, zeroMatchRoutes: zeroRoutes });
+      }
+    }
+    return { siteKey: key, routesTracked: byRoute.size, driftedSelectors, routes };
+  }
+
+  /**
+   * Record per-route selector health for a `domain`-scoped customization and trigger self-healing
+   * when selectors that worked on one route zero-match on a sibling route.
+   */
+  async function handleRouteTelemetry(body = {}, ctx = null) {
+    const siteKey = String(body.siteKey || 'default').trim() || 'default';
+    if (body.savedAnchors && typeof body.savedAnchors === 'object' && Object.keys(body.savedAnchors).length > 0 && body.persistAnchors !== false) {
+      saveAnchors(siteKey, body.savedAnchors);
+    }
+    const pageUrl = String(body.pageUrl || body.url || 'https://example.com/');
+    const routePath = normalizeRoutePath(pageUrl);
+    const matchedSelectors = [...new Set((Array.isArray(body.matchedSelectors) ? body.matchedSelectors : []).map(String).filter(Boolean))];
+    const zeroMatchSelectors = [...new Set((Array.isArray(body.zeroMatchSelectors) ? body.zeroMatchSelectors : []).map(String).filter(Boolean))];
+
+    if (!routeHealth.has(siteKey)) routeHealth.set(siteKey, new Map());
+    routeHealth.get(siteKey).set(routePath, {
+      url: pageUrl,
+      routePath,
+      matchedSelectors,
+      zeroMatchSelectors,
+      checkedAt: nowFn(),
+    });
+
+    const drift = routeDriftFor(siteKey);
+    const driftedHere = drift.driftedSelectors.filter((d) => d.zeroMatchRoutes.includes(routePath));
+    let healResult = null;
+    if (zeroMatchSelectors.length > 0 && (driftedHere.length > 0 || body.autoRepair !== false)) {
+      healResult = await handleTelemetry({
+        ...body,
+        siteKey,
+        pageUrl,
+        activeSelectors: [...new Set([...matchedSelectors, ...zeroMatchSelectors])],
+        visualHealth: {
+          ...(body.visualHealth || {}),
+          zero_match_selectors: zeroMatchSelectors,
+        },
+      }, ctx);
+    }
+    if (driftedHere.length > 0) {
+      emitSse('self_heal_route_drift', {
+        siteKey,
+        pageUrl,
+        routePath,
+        driftedSelectors: driftedHere,
+        autoApplied: Boolean(healResult?.autoApplied),
+        ts: nowFn(),
+      }, ctx);
+    }
+    return {
+      ok: true,
+      siteKey,
+      routePath,
+      drift,
+      driftedHere,
+      healResult,
+    };
+  }
+
   function forgetSite(siteKey) {
     const key = String(siteKey || 'default');
     sites.delete(key);
+    routeHealth.delete(key);
     undoStacks.delete(key);
     if (Object.prototype.hasOwnProperty.call(anchorsStore, key)) {
       delete anchorsStore[key];
@@ -340,6 +444,25 @@ export function createSelfHealWatchdog({
         },
       },
       {
+        method: 'GET',
+        path: `${p}/route-drift`,
+        handler: (ctx) => {
+          const siteKey = String(ctx.url.searchParams.get('siteKey') || '').trim();
+          if (siteKey) return { ok: true, ...routeDriftFor(siteKey) };
+          const all = {};
+          for (const k of routeHealth.keys()) all[k] = routeDriftFor(k);
+          return { ok: true, sites: all };
+        },
+      },
+      {
+        method: 'POST',
+        path: `${p}/route-telemetry`,
+        handler: async (ctx) => {
+          const body = await ctx.readJsonBody();
+          return handleRouteTelemetry(body, ctx);
+        },
+      },
+      {
         method: 'POST',
         path: `${p}/undo`,
         handler: async (ctx) => {
@@ -367,6 +490,8 @@ export function createSelfHealWatchdog({
     attach,
     evaluateAndHeal,
     handleTelemetry,
+    handleRouteTelemetry,
+    routeDriftFor,
     saveAnchors,
     getSavedAnchors,
     recordAutoRepair,

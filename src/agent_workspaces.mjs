@@ -138,11 +138,77 @@ async function captureAddress(ctx, target) {
   return { siteKey: captured.siteKey, url: captured.url || target, tab: null };
 }
 
+function siteHasCapturedRoute(hist, targetUrl) {
+  if (!hist || !targetUrl) return false;
+  let normTarget = targetUrl;
+  try {
+    const u = new URL(targetUrl);
+    u.hash = '';
+    normTarget = u.href;
+  } catch {}
+  const check = (raw) => {
+    if (!raw) return false;
+    try {
+      const u = new URL(raw);
+      u.hash = '';
+      return u.href === normTarget;
+    } catch {
+      return raw === normTarget;
+    }
+  };
+  if (check(hist.url)) return true;
+  if (Array.isArray(hist.routes) && hist.routes.some(check)) return true;
+  return Object.keys(hist.asset_map || {}).some(check);
+}
+
+/**
+ * Fold an additional sibling route into an existing origin workspace (preferring a live privileged
+ * tab capture so auth-gated HTML and lazy SPA chunks are included, falling back to `/v1/routes/add`).
+ */
+async function attachRouteToWorkspace(ctx, { siteKey, targetUrl, tab = null, tabBridge = null }) {
+  const hist = loadSiteHistory(siteKey, ctx.ownerDir);
+  if (!hist || siteHasCapturedRoute(hist, targetUrl)) return { routeAdded: false };
+  if (tab && tabBridge) {
+    try {
+      const res = await tabBridge.ask({
+        kind: 'add_route',
+        origin: originOf(tab.url || targetUrl),
+        tabId: tab.id,
+        payload: { siteKey, url: targetUrl },
+        broadcast: ctx.broadcast,
+        timeoutMs: 60_000,
+      });
+      if (res?.ok && res.data?.ok !== false) {
+        return { routeAdded: true, routeUrl: res.data?.routeUrl || targetUrl, virtualPath: res.data?.virtualPath || '' };
+      }
+    } catch {}
+  }
+  try {
+    const resp = await fetch(`${ctx.api.url}/v1/routes/add`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(ctx.api.token ? { Authorization: `Bearer ${ctx.api.token}` } : {}),
+        ...(ctx.owner?.containerId ? { 'X-Vitamin-Container': ctx.owner.containerId } : {}),
+        ...(ctx.owner?.profileId ? { 'X-Vitamin-Profile': ctx.owner.profileId } : {}),
+      },
+      body: JSON.stringify({ siteKey, url: targetUrl }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.ok) {
+      return { routeAdded: true, routeUrl: data.routeUrl || targetUrl, virtualPath: data.virtualPath || '' };
+    }
+  } catch {}
+  return { routeAdded: false };
+}
+
 /**
  * The saved site an agent means: the tab in front, tab `tabId`, or `url`. A site that is open is saved
  * from the user's own tab; an address that isn't open is captured via `/v1/capture`.
+ * By default (`separatePage: false`), opening a sibling path on an origin that already has a workspace
+ * folds that path (and its lazy chunks) into the existing origin workspace (`routes/<slug>.html`).
  */
-export async function resolveAgentSite(ctx, { tabBridge, url = '', tabId = null, productName = 'Sliverback' } = {}) {
+export async function resolveAgentSite(ctx, { tabBridge, url = '', tabId = null, separatePage = false, productName = 'Sliverback' } = {}) {
   const fail = (status, error, message) => ({ failure: { status, body: { ok: false, error, message } } });
   const connected = ctx.api.sseClientCount() > 0;
   let origin = '';
@@ -160,8 +226,24 @@ export async function resolveAgentSite(ctx, { tabBridge, url = '', tabId = null,
 
   const target = url && /^https?:/i.test(url) ? url : tab?.url || url;
   const sites = ctx.api.listSites(ctx.ownerDir);
-  const known = sites.find((s) => s.url === target) || sites.find((s) => originOf(s.url) === originOf(target));
-  if (known) return { siteKey: known.siteKey, url: known.url, tab };
+  const exactKnown = sites.find((s) => s.url === target)
+    || sites.find((s) => siteHasCapturedRoute(loadSiteHistory(s.siteKey, ctx.ownerDir), target));
+  if (exactKnown) return { siteKey: exactKnown.siteKey, url: exactKnown.url, tab };
+
+  if (!separatePage) {
+    // Prefer an enabled non-speculative workspace on the same origin so edits stay in one repo.
+    const sameOrigin = sites.filter((s) => originOf(s.url) === originOf(target) && s.enabled !== false);
+    const known = sameOrigin.find((s) => !s.speculative) || sameOrigin[0] || sites.find((s) => originOf(s.url) === originOf(target));
+    if (known) {
+      const attached = await attachRouteToWorkspace(ctx, { siteKey: known.siteKey, targetUrl: target, tab, tabBridge });
+      return {
+        siteKey: known.siteKey,
+        url: known.url,
+        tab,
+        ...(attached.routeAdded ? { routeAdded: true, routeUrl: attached.routeUrl, routeVirtualPath: attached.virtualPath } : {}),
+      };
+    }
+  }
   if (tab && tabBridge) {
     const saved = await tabBridge.ask({ kind: 'save_site', origin: originOf(tab.url), tabId: tab.id, broadcast: ctx.broadcast, timeoutMs: 120_000 });
     if (saved.ok && saved.data?.siteKey) return { siteKey: saved.data.siteKey, url: saved.data.url || tab.url, tab };
