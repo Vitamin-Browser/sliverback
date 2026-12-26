@@ -341,20 +341,60 @@
     });
   }
 
+  function htmlReferencesAsset(html, assetUrl) {
+    if (!html || !assetUrl) return false;
+    SRI_TAG_RE.lastIndex = 0;
+    let m;
+    while ((m = SRI_TAG_RE.exec(html))) {
+      const attrs = parseTagAttrs(m[2]);
+      const ref = attrs.get('src') || attrs.get('href');
+      if (ref && refMatchesUrls(ref, [assetUrl])) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Inject site-wide standalone CSS/JS additions into live HTML documents on sibling routes
+   * that do not already load the host asset (`skipIfAssetUrl`) the addition was appended to.
+   */
+  function applySiteInjections(html, siteInjections = []) {
+    if (!html || !Array.isArray(siteInjections) || !siteInjections.length) return html;
+    let out = String(html);
+    for (const inj of siteInjections) {
+      if (!inj || typeof inj.code !== 'string' || !inj.code) continue;
+      if (inj.skipIfAssetUrl && htmlReferencesAsset(out, inj.skipIfAssetUrl)) continue;
+      if (inj.kind === 'css') {
+        const tag = `<style data-sliverback-site-css="1">${inj.code.replace(/<\/style/gi, '<\\/style')}</style>`;
+        if (/<\/head>/i.test(out)) out = out.replace(/<\/head>/i, () => `${tag}</head>`);
+        else if (/<head\b[^>]*>/i.test(out)) out = out.replace(/<head\b[^>]*>/i, (m) => `${m}${tag}`);
+        else out = `${tag}${out}`;
+      } else if (inj.kind === 'js') {
+        const tag = `<script data-sliverback-site-js="1">${inj.code.replace(/<\/script/gi, '<\\/script')}</script>`;
+        if (/<\/body>/i.test(out)) out = out.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${tag}</body>`);
+        else out = `${out}${tag}`;
+      }
+    }
+    return out;
+  }
+
   /**
    * Prepare live server HTML for overridden assets, the one implementation every delivery path
    * (extensions, CDP, WebDriver BiDi, MITM proxy) uses:
    *   - remove `<meta http-equiv=Content-Security-Policy>` (unless `stripMetaCsp: false`),
    *   - splice edited inline scripts (`inlinePatches`, see `spliceInlineScripts`),
+   *   - apply site-wide CSS/JS injections (`siteInjections`, deduplicated against `skipIfAssetUrl`),
    *   - strip SRI `integrity` only from `<script>`/`<link>` tags whose src/href is one of
    *     `modifiedUrls` (array or Set); all other SRI stays intact.
    */
-  function rewriteHtmlForOverrides(html, modifiedUrls = [], { stripMetaCsp = true, inlinePatches = [], findInlineScripts } = {}) {
+  function rewriteHtmlForOverrides(html, modifiedUrls = [], { stripMetaCsp = true, inlinePatches = [], siteInjections = [], findInlineScripts } = {}) {
     if (!html) return html;
     let out = String(html);
     if (stripMetaCsp) out = out.replace(META_CSP_RE, '');
     if (Array.isArray(inlinePatches) && inlinePatches.length) {
       out = spliceInlineScripts(out, inlinePatches, findInlineScripts ? { findInlineScripts } : {});
+    }
+    if (Array.isArray(siteInjections) && siteInjections.length) {
+      out = applySiteInjections(out, siteInjections);
     }
     const targets = [...(modifiedUrls || [])].filter(Boolean).map(String);
     if (!targets.length) return out;
@@ -542,10 +582,11 @@
     return Boolean(ov && (ov.hit || ov.matched) && typeof ov.body === 'string');
   }
 
-  /** Daemon answer that rewrites the live HTML (SRI strip and/or inline-script patches). */
+  /** Daemon answer that rewrites the live HTML (SRI strip, inline-script patches, and/or site-wide CSS/JS). */
   function hasHtmlPatch(ov) {
     return Boolean(ov && ((Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length)
-      || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length)));
+      || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length)
+      || (Array.isArray(ov.siteInjections) && ov.siteInjections.length)));
   }
 
   function isDocumentRequestType(type) {
@@ -663,7 +704,7 @@
     const decoded = decodeHtmlBytes(bytes || new Uint8Array(0), plan.contentType);
     if (!decoded) return { kind: 'passthrough', reason: 'undeclared_charset', degraded: true };
     let text = decoded.text;
-    if (plan.patch) text = rewriteHtmlForOverrides(text, plan.ov.stripSriUrls || [], { inlinePatches: plan.ov.inlinePatches || [] });
+    if (plan.patch) text = rewriteHtmlForOverrides(text, plan.ov.stripSriUrls || [], { inlinePatches: plan.ov.inlinePatches || [], siteInjections: plan.ov.siteInjections || [] });
     else if (plan.sri) text = rewriteHtmlForOverrides(text, plan.sri, { stripMetaCsp: false });
     if (plan.transform) text = await plan.transform(text, plan);
     return { kind: 'rewrite', text: String(text), charset: decoded.charset };
@@ -1030,6 +1071,7 @@
     normalizeBundlerHashUrl,
     findInlineScriptSlots,
     spliceInlineScripts,
+    applySiteInjections,
     stripIntegrityAttributes,
     rewriteHtmlForOverrides,
     stripSriAttributes,

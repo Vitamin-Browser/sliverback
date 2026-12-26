@@ -235,6 +235,7 @@ export function buildSymbolTableAndAgentsMd({
     '- After hiding an overlay, check that `html`/`body` can scroll. CSS hide alone can leave overflow locked and wheel events blocked.',
     '- Keep maps, players, visible embeds, and boot-critical SDKs such as `flags-*.js`, `secsdk_runtime_bundler`, and `webmssdk`. Drop remote flag-config fetches and third-party trackers.',
     '- A client edit cannot restore HTML the server omitted. If the live page only has a lede, say so.',
+    '- **Site-wide edits across paths**: Edits to shared JS/CSS bundles travel across paths on this origin. Creating a new standalone CSS file (e.g., `src/styles/site.css`) or standalone JS module (e.g., `src/site_tweaks.js`) applies site-wide across all routes on the origin even when routes load different stylesheets/bundles. Use `route add <path>` to capture additional route HTML and lazy chunks into `routes/`.',
     '- Verify behavior after reload: content still visible, scrolling works, and a later script insertion did not put the overlay back.',
     '',
     '## How to Test & Deploy Your Edits Live',
@@ -1460,7 +1461,9 @@ export async function integrateAgentPush({
   }
 
   // New standalone CSS files added under `src/` (e.g. `src/styles/custom.css` not already in assetMap):
-  // append to an existing captured stylesheet override (or inject via a tiny style script into the last JS/HTML asset).
+  // append to an existing captured stylesheet override (or inject via a tiny style script into the last JS/HTML asset)
+  // AND record as a site-wide CSS injection so sibling routes on the same origin that load different bundles also receive it.
+  const siteInjections = [];
   const addedNewCssFiles = changedPaths.filter((p) => /\.css$/i.test(p) && !(p in baseFiles) && !assetPaths.has(p)).sort();
   if (addedNewCssFiles.length) {
     const combinedCss = addedNewCssFiles.map((p) => `/* ${p} */\n${editedFiles[p]}`).join('\n\n');
@@ -1475,6 +1478,7 @@ export async function integrateAgentPush({
         changed: true,
         integrationMode: 'mode_b_css_append',
       };
+      siteInjections.push({ kind: 'css', code: combinedCss, skipIfAssetUrl: cssUrl });
     } else {
       const styleJs = `(()=>{const id="sliverback-src-css";let s=document.getElementById(id);if(!s){s=document.createElement("style");s.id=id;(document.head||document.documentElement).appendChild(s);}s.textContent=${JSON.stringify(combinedCss)};})();`;
       const host = jsAssetsInLoadOrder(assetMap, indexHtml).at(-1);
@@ -1488,12 +1492,25 @@ export async function integrateAgentPush({
           changed: true,
           integrationMode: 'mode_b_css_append',
         };
+        siteInjections.push({ kind: 'css', code: combinedCss, skipIfAssetUrl: hostUrl });
+      } else {
+        const pageEntry = Object.entries(assetMap || {}).find(([, vp]) => vp === doc);
+        if (pageEntry && typeof indexHtml === 'string') {
+          const curHtml = urlOverrides[pageEntry[0]]?.changed ? urlOverrides[pageEntry[0]].body : indexHtml;
+          const styleTag = `<style data-sliverback-site-css="1">${combinedCss.replace(/<\/style/gi, '<\\/style')}</style>`;
+          const body = /<\/head>/i.test(curHtml)
+            ? curHtml.replace(/<\/head>/i, () => `${styleTag}</head>`)
+            : (/<head\b[^>]*>/i.test(curHtml) ? curHtml.replace(/<head\b[^>]*>/i, (m) => `${m}${styleTag}`) : `${styleTag}${curHtml}`);
+          urlOverrides[pageEntry[0]] = { virtualPath: doc, body, contentType: contentTypeFor(doc), changed: true, integrationMode: 'mode_b_css_append' };
+        }
+        siteInjections.push({ kind: 'css', code: combinedCss });
       }
     }
   }
 
   // New modules nothing imports run after the page's own scripts: bundle them once and append
-  // them to the last script the page loads (or inline them into the page when it has none).
+  // them to the last script the page loads (or inline them into the page when it has none),
+  // AND record as a site-wide JS injection so sibling routes on the same origin also receive it.
   if (orphanNewModules.length) {
     const barrel = orphanNewModules.map((p) => `import ${JSON.stringify('./' + p)};`).join('\n') + '\n';
     const bundled = await bundleEntrySource({ contents: barrel, resolveDir: wsDir, sourcefile: '__sliverback_new_modules.js' });
@@ -1520,14 +1537,17 @@ export async function integrateAgentPush({
         changed: true,
         integrationMode: 'mode_b_esm_rebundle',
       };
+      siteInjections.push({ kind: 'js', code: bundled.code, skipIfAssetUrl: hostUrl });
       spliceReports.push({ assetUrl: hostUrl, virtualPath: hostPath, strategy: 'append_new_modules', modules: orphanNewModules, splicedUnits: orphanNewModules.length });
     } else {
       const pageEntry = Object.entries(assetMap || {}).find(([, vp]) => vp === doc);
       if (pageEntry && typeof indexHtml === 'string') {
-        const tag = `<script>${bundled.code.replace(/<\/script/gi, '<\\/script')}</script>`;
-        const body = /<\/body>/i.test(indexHtml) ? indexHtml.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${tag}</body>`) : indexHtml + tag;
+        const curHtml = urlOverrides[pageEntry[0]]?.changed ? urlOverrides[pageEntry[0]].body : indexHtml;
+        const tag = `<script data-sliverback-site-js="1">${bundled.code.replace(/<\/script/gi, '<\\/script')}</script>`;
+        const body = /<\/body>/i.test(curHtml) ? curHtml.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${tag}</body>`) : curHtml + tag;
         urlOverrides[pageEntry[0]] = { virtualPath: doc, body, contentType: contentTypeFor(doc), changed: true, integrationMode: 'mode_b_esm_rebundle' };
       }
+      siteInjections.push({ kind: 'js', code: bundled.code });
     }
   }
 
@@ -1560,6 +1580,7 @@ export async function integrateAgentPush({
     rebundle_ok: true,
     rebundle_bytes: rebundleBytes,
     wasm_hotswap: wasmHotswap,
+    ...(siteInjections.length ? { siteInjections } : {}),
     spliceReports,
     overrides: urlOverrides,
   };

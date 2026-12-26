@@ -78,15 +78,34 @@ When you run `sliverback push` (or `git push origin main`), `git-remote-sliverba
 
 ---
 
-## Installing the Agent Skill
+## Connecting Coding Agents & Live Tab Bridge
 
-Run one command to verify your environment (`git-remote-sliverback` on `PATH`, optional `SOURCEMEDIC_URL` health, browsers) and install `skills/sliverback/SKILL.md` into your detected coding-agent skill directories (`~/.claude/skills/`, `~/.codex/skills/`, `~/.agents/skills/`, `~/.cursor/skills/`):
+Install the `sliverback` skill (including Claude Code lifecycle hooks) and `~/.local/bin/{sliverback,git-remote-sliverback}` launchers in one command (or click **Connect Agents** in the Chrome/Firefox extension popup):
 
 ```bash
-sliverback setup --install-skill
+sliverback connect               # installs ~/.claude/skills/sliverback/SKILL.md, ~/.agents/skills/sliverback/SKILL.md, and launchers
+sliverback connect --status      # check connection status
+sliverback connect --remove      # remove only what Sliverback installed
+sliverback prompts               # list ready-made starter tasks
 ```
 
-To install into a custom directory instead:
+With the standalone Chrome or Firefox extension connected to the daemon:
+
+```bash
+sliverback tabs                          # list the user's open tabs (private/incognito excluded)
+sliverback edit                          # capture, clone & open the active tab's workspace
+sliverback tab snapshot|screenshot|console|network|overlays|summary
+sliverback tab inspect|wait|click|type|eval|goto|open|reload|focus
+sliverback browser tabs.query '{}'       # call safe browser extension APIs
+sliverback preview [--clear]             # live-preview uncommitted edits in open tabs
+sliverback next                          # wait for the user's next browser request
+sliverback lens list|preview|install|sign
+sliverback workflow inspect|compile <file.json>
+```
+
+Users can also press `Alt+Shift+S` (or right-click **Send to my coding agent…**, or click **Point & Send** in the extension popup) to pick one or more elements on any web page and send them — with a screenshot, computed styles, likely source files, and console/network errors — straight to the coding agent already working on that site, or launch one in their preferred terminal. Active sessions, live status, **Publish**, **Show original**, **Undo**, **Resume**, and **Stop** controls are available right in the extension popup, and one **Allow coding agents to inspect & use open tabs** toggle turns live tab access off.
+
+To install the static `SKILL.md` into a custom directory instead:
 
 ```bash
 sliverback setup --install-skill --skill-dir ./my-skills

@@ -1,6 +1,26 @@
 const $ = (id) => document.getElementById(id);
 let currentTab = null;
 let currentState = null;
+const popupAgents = globalThis.SliverbackPopupAgents?.mountPopupAgents({
+  sendMessage: (msg) => chrome.runtime.sendMessage(msg),
+  getCurrentTab: () => currentTab,
+  setFeedback: (text) => { $('feedback').textContent = text; },
+  elements: {
+    connectBtn: $('connectBtn'),
+    connectStatus: $('connectStatus'),
+    pointSendBtn: $('pointSendBtn'),
+    agentPromptInput: $('agentPromptInput'),
+    sendPageBtn: $('sendPageBtn'),
+    sessionsList: $('sessionsList'),
+    agentFullAccessInput: $('agentFullAccess'),
+    defaultAgentSelect: $('defaultAgent'),
+    preferredTerminalSelect: $('preferredTerminal'),
+    saveAgentPrefsBtn: $('saveAgentPrefsBtn'),
+  },
+});
+chrome.runtime.onMessage?.addListener((msg) => {
+  if (msg?.type === 'AGENT_SESSIONS_CHANGED') popupAgents?.renderSessions(msg.sessions);
+});
 
 function updateModeNote(mode, warning = '') {
   const note = mode === 'proxy'
@@ -134,6 +154,7 @@ async function refresh() {
       list.appendChild(row);
     }
   }
+  await popupAgents?.refresh();
 }
 
 $('deliveryMode').onchange = async () => {

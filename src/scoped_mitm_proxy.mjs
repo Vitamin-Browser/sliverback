@@ -483,6 +483,7 @@ export function createScopedMitmProxy({
             hit: false,
             stripSriUrls: hit.modifiedUrls || [],
             ...(hit.inlinePatches ? { inlinePatches: hit.inlinePatches } : {}),
+            ...(hit.siteInjections ? { siteInjections: hit.siteInjections } : {}),
             relaxCsp: true,
           };
         }
@@ -558,8 +559,9 @@ export function createScopedMitmProxy({
         ov = rewriteOnly ? { ...rewriteOnly, hit: false } : null;
       }
       const hasInlinePatches = Array.isArray(ov?.inlinePatches) && ov.inlinePatches.length > 0;
+      const hasSiteInjections = Array.isArray(ov?.siteInjections) && ov.siteInjections.length > 0;
       const needsHtmlRewrite = isHtml && method !== 'HEAD' &&
-        ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0) || hasInlinePatches);
+        ((Array.isArray(ov?.stripSriUrls) && ov.stripSriUrls.length > 0) || hasInlinePatches || hasSiteInjections);
 
       const passHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
@@ -606,6 +608,7 @@ export function createScopedMitmProxy({
       const cleaned = normalizeHtmlCharsetDeclarations(rewriteHtmlForOverrides(decoded.text, new Set(ov?.stripSriUrls || []), {
         stripMetaCsp: true,
         inlinePatches: ov?.inlinePatches || [],
+        siteInjections: ov?.siteInjections || [],
       }));
       const outBuf = Buffer.from(cleaned, 'utf8');
       const outHeaders = {};

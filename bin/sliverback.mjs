@@ -27,6 +27,9 @@ import {
   launchAgentHandoff,
   runSliverbackDoctor,
 } from '../src/agent_handoff.mjs';
+import { createAgentCommands, openForAgent, reportCommand } from '../src/agent_cli.mjs';
+import { handoffPrompt } from '../src/agent_kit.mjs';
+import { checkAgentConnection } from '../src/setup_onboarding.mjs';
 import {
   recordSiteTrace,
   replaySiteTrace,
@@ -252,6 +255,8 @@ function positionalArgs(args, extraValueFlags = []) {
     '--daemon', '--allow', '--ca-dir', '--mode', '--cluster-mode', '--change',
     '--url-filter', '--limit', '--range', '--include-hosts', '--skill-dir', '-m', '--message',
     '--browser', '--extension-id', '--manifest-dir',
+    '--tab', '--origin', '--url', '--timeout-ms', '--wait-ms', '--terminal',
+    '--home', '--store-dir', '--policy', '--params', '--format', '--public-key', '--skill-out',
   ]);
   const out = [];
   for (let i = 0; i < args.length; i++) {
@@ -265,7 +270,7 @@ function positionalArgs(args, extraValueFlags = []) {
   return out;
 }
 
-async function reqJson(pathname, { method = 'GET', body = null, daemonUrl = resolveDaemonBase() } = {}) {
+async function reqJson(pathname, { method = 'GET', body = null, daemonUrl = resolveDaemonBase(), timeoutMs = 120_000 } = {}) {
   const token = resolveSliverbackAuthToken();
   const requestId = `sb_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const headers = {
@@ -282,7 +287,7 @@ async function reqJson(pathname, { method = 'GET', body = null, daemonUrl = reso
       method,
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await resp.text();
     let data;
@@ -565,6 +570,20 @@ Verification, live logs & shareable patches (auto-detects site & workspace from 
   sliverback record [url] --out <trace.json>
   sliverback replay <trace.json> [--workspace <dir>] [--out <shot.png>]
   sliverback watch [--workspace <dir>] [--site <siteKey>]
+  sliverback preview [siteKey] [--workspace <dir>] [--clear]
+
+Live browser tabs & coding-agent DX (requires connected browser extension):
+  sliverback connect [--status | --remove] [--json]
+  sliverback prompts [id] [--json]
+  sliverback tabs [--json]
+  sliverback edit [current | <tabId> | <url>] [--wait-ms <ms>] [--json]
+  sliverback tab snapshot|screenshot|console|network|overlays|summary|inspect|wait|click|type|eval|goto|open|reload|focus [--tab <id> | --origin <url>] [--json]
+  sliverback browser [<api.method>] [json arguments...] [--json]
+  sliverback next [--wait-ms <ms>] [--json]
+
+Reusable packages (Web Lenses & workflows):
+  sliverback lens list|preview|install|toggle|export|keygen|sign [arg] [--home <dir>] [--url <url>] [--format scheme|fragment] [--json]
+  sliverback workflow inspect|compile <file.json> [--policy readonly|autonomous] [--params <json>] [--url <url>] [--skill-out <file>] [--json]
 
 Publishing (inside a workspace; plain git push/pull work too when git-remote-sliverback is on PATH):
   sliverback push [-m "message"]   (commit all changes with -m, then publish live)
@@ -576,7 +595,7 @@ Site lifecycle & coding-agent handoff:
   sliverback rollback [siteKey] [--change <id>]
   sliverback rollback-publication [siteKey]
   sliverback purge [siteKey] --yes
-  sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
+  sliverback handoff [siteKey-or-url] [--agent claude-code|codex|antigravity|auto] [--app] [--terminal <name>] [--task "..."] [--dir <path>] [--dry-run|--prepare-only]
   sliverback agents [--json]
   sliverback token                 (print the daemon token for the browser extensions)
   sliverback setup [--install-skill] [--skill-dir <dir>] [--sourcemedic-url <url>] [--json]
@@ -660,7 +679,14 @@ export const cliKit = Object.freeze({
  * A plugin command with a core command's name replaces it; call `core(argv)` to delegate.
  */
 export async function runCli(argv = process.argv.slice(2), plugin = null) {
+  let done = async () => {};
   try {
+    if (!plugin?.skipActivityReport) {
+      done = await reportCommand(cliKit, argv, process.env, {
+        productName: plugin?.productName || plugin?.title || 'Sliverback',
+        activityPath: plugin?.activityPath || '/v1/agents/activity',
+      });
+    }
     process.exitCode = await main(argv, { plugin });
   } catch (err) {
     if (err instanceof CliError) {
@@ -675,8 +701,17 @@ export async function runCli(argv = process.argv.slice(2), plugin = null) {
       console.error('  (set SLIVERBACK_DEBUG=1 for a stack trace)');
     }
     process.exitCode = 1;
+  } finally {
+    await done(process.exitCode).catch(() => {});
   }
 }
+
+const coreAgentCommands = createAgentCommands({
+  bin: 'sliverback',
+  skillName: 'sliverback',
+  productName: 'Sliverback',
+  agentPrefix: '/v1/agents',
+});
 
 export async function main(argv = process.argv.slice(2), { plugin = activePlugin } = {}) {
   activePlugin = plugin || null;
@@ -686,6 +721,10 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
     const restore = activePlugin;
     const core = (coreArgv) => main(coreArgv, { plugin: { ...restore, commands: {} } }).finally(() => { activePlugin = restore; });
     return (await pluginCommand.run(rest, { kit: cliKit, core })) ?? 0;
+  }
+  const coreAgentCmd = cmd && Object.hasOwn(coreAgentCommands, cmd) ? coreAgentCommands[cmd] : null;
+  if (coreAgentCmd && !hasFlag(rest, '-h', '--help')) {
+    return (await coreAgentCmd.run(rest, { kit: cliKit })) ?? 0;
   }
   const asJson = hasFlag(rest, '--json');
   const json = wantsJson(rest);
@@ -1580,7 +1619,9 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
   }
 
   if (cmd === 'doctor') {
-    const report = await runSliverbackDoctor();
+    const report = await runSliverbackDoctor({
+      extraChecks: [({ homeDir, env }) => checkAgentConnection({ homeDir, env })],
+    });
     const daemonCheck = await reqJson('/v1/status?readiness=1');
     report.daemon = {
       url: resolveDaemonBase(),
@@ -1608,17 +1649,30 @@ export async function main(argv = process.argv.slice(2), { plugin = activePlugin
   }
 
   if (cmd === 'handoff') {
-    const target = pos[0] || wsCtx?.url || wsCtx?.siteKey;
-    if (!target) { console.error('Usage: sliverback handoff [siteKey-or-url] [--agent auto] [--dir <path>]'); return 2; }
-    const parsed = /^https?:\/\/|^sliverback:\/\//i.test(target) ? parseSliverbackUrl(target) : { siteKey: target, targetUrl: wsCtx?.url || '' };
-    const workspaceDir = getFlag(rest, '--dir', wsCtx?.root || path.resolve(parsed.siteKey));
+    let target = pos[0] || wsCtx?.url || wsCtx?.siteKey;
+    let openedDir = '';
+    let openedUrl = '';
+    if (!target) {
+      const opened = await openForAgent(cliKit);
+      if (!opened.ok) { emitResult(opened, { json }); return 1; }
+      target = opened.data.siteKey;
+      openedDir = opened.data.workspaceDir || '';
+      openedUrl = opened.data.url || '';
+    }
+    const parsed = /^https?:\/\/|^sliverback:\/\//i.test(target) ? parseSliverbackUrl(target) : { siteKey: target, targetUrl: openedUrl || wsCtx?.url || '' };
+    const workspaceDir = getFlag(rest, '--dir', openedDir || wsCtx?.root || path.resolve(parsed.siteKey));
+    const task = getFlag(rest, '--task', '');
     const res = await launchAgentHandoff({
       agent: getFlag(rest, '--agent', 'auto'),
+      prefer: hasFlag(rest, '--app') ? 'desktop' : 'auto',
+      openTerminal: hasFlag(rest, '--open-terminal'),
+      terminal: getFlag(rest, '--terminal', ''),
       workspaceDir,
       siteKey: parsed.siteKey,
       url: parsed.targetUrl,
       cloneUrl: parsed.targetUrl ? `sliverback://${parsed.targetUrl.replace('://', '/')}` : '',
-      task: getFlag(rest, '--task', ''),
+      task,
+      prompt: handoffPrompt({ url: parsed.targetUrl, task, workspaceDir }),
       daemonUrl: resolveDaemonBase(),
       dryRun: hasFlag(rest, '--dry-run'),
       prepareOnly: hasFlag(rest, '--prepare-only'),

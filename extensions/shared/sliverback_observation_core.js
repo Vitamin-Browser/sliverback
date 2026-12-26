@@ -816,7 +816,7 @@
     const cap = Math.max(1, Math.min(50, Number(maxIssues) || 25));
     const internalSelector = typeof opts?.internalSelector === 'string'
       ? opts.internalSelector
-      : '[data-vitamin-internal="1"]';
+      : '[data-sliverback-internal="1"]';
     const isInternal = (el) => {
       if (!el || el.nodeType !== 1) return false;
       const tag = String(el.tagName || '').toUpperCase();

@@ -261,6 +261,7 @@ export async function attachSliverbackFirefoxBidi({
           hit: false,
           stripSriUrls: hit.modifiedUrls || [],
           ...(hit.inlinePatches ? { inlinePatches: hit.inlinePatches } : {}),
+          ...(hit.siteInjections ? { siteInjections: hit.siteInjections } : {}),
           relaxCsp: true,
         };
       }
@@ -377,7 +378,9 @@ export async function attachSliverbackFirefoxBidi({
         return;
       }
 
-      const wantsRewrite = (Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length) || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length);
+      const wantsRewrite = (Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length)
+        || (Array.isArray(ov.inlinePatches) && ov.inlinePatches.length)
+        || (Array.isArray(ov.siteInjections) && ov.siteInjections.length);
       // Only HTML navigations need the fetch-and-rewrite round trip; every other request flows through untouched.
       if (wantsRewrite && method === 'GET' && looksLikeDocumentRequest(params.request)) {
         // Fetch upstream HTML AS THE BROWSER WOULD (cookies, UA, language, referer, ...): without them logged-in
@@ -443,6 +446,7 @@ export async function attachSliverbackFirefoxBidi({
         const cleaned = normalizeHtmlCharsetDeclarations(rewriteHtmlForOverrides(decoded.text, new Set(ov.stripSriUrls || []), {
           stripMetaCsp: true,
           inlinePatches: ov.inlinePatches || [],
+          siteInjections: ov.siteInjections || [],
         }));
         await bidi.send('network.provideResponse', {
           request: requestId,

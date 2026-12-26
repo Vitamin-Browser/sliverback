@@ -9,9 +9,8 @@
  *      banner and 100% DevTools compatibility.
  */
 
-// Shared, browser-agnostic logic (extensions/shared/sliverback_ext_core.js; copied next to this
-// file by extensions/build.mjs).
-importScripts('sliverback_ext_core.js');
+// Shared, browser-agnostic logic (copied next to this file by extensions/build.mjs).
+importScripts('sliverback_ext_core.js', 'sliverback_agent_bridge.js', 'sliverback_ext_agents.js');
 const {
   DEFAULT_DAEMON, STATUS_PATH, RELOAD_EVENTS, REFRESH_EVENTS,
   normalizeDaemonBase, buildScopedWhitelistPacScript, buildAuthHeaders, daemonRequest, healthFromError, readStatusResponse,
@@ -396,6 +395,18 @@ async function handleSseEvent(evName, dataStr) {
     await refreshStatus(); // state may have changed while we were disconnected
     return;
   }
+  if (evName === 'tab_bridge_request') {
+    let parsed = {};
+    try { parsed = JSON.parse(dataStr); } catch {}
+    await extAgents?.handleTabBridgeEvent(parsed);
+    return;
+  }
+  if (evName === 'agent_sessions') {
+    let parsed = {};
+    try { parsed = JSON.parse(dataStr); } catch {}
+    extAgents?.handleSessionsEvent(parsed);
+    return;
+  }
   if (RELOAD_EVENTS.includes(evName)) {
     let parsed = {};
     try { parsed = JSON.parse(dataStr); } catch {}
@@ -602,6 +613,36 @@ async function captureActiveTabViaDebugger(tabId) {
   }
 }
 
+async function evalInTabViaDebugger(tab, body) {
+  if (!chrome.debugger?.attach) throw Error('eval_not_supported_in_this_browser');
+  const already = attachedTabs.has(tab.id);
+  const target = { tabId: tab.id };
+  if (!already) await chrome.debugger.attach(target, '1.3');
+  try {
+    const res = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: `(async () => {${String(body || '')}\n})()`,
+    });
+    if (res?.exceptionDetails) {
+      throw Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluation failed');
+    }
+    return { url: tab.url, title: tab.title, result: res?.result?.value ?? null };
+  } finally {
+    if (!already) await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
+const extAgents = globalThis.SliverbackExtAgents?.createExtensionAgents({
+  browser: chrome,
+  daemonFetch,
+  readDaemonJson,
+  refreshStatus,
+  captureSiteDom: captureActiveTabViaDebugger,
+  evalInTab: evalInTabViaDebugger,
+  originOf,
+});
+
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId !== 0) return;
   ready
@@ -721,6 +762,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
       await refreshStatus();
       return data;
     }
+    const agentReply = await extAgents?.handleMessage(msg);
+    if (agentReply !== null && agentReply !== undefined) return agentReply;
     return { ok: false, error: 'unknown_message' };
   })().then(respond, (err) => respond({ ok: false, error: String(err?.message || err) }));
   return true;

@@ -1,6 +1,26 @@
 const $ = (id) => document.getElementById(id);
 let currentTab = null;
 let currentState = null;
+const popupAgents = globalThis.SliverbackPopupAgents?.mountPopupAgents({
+  sendMessage: (msg) => browser.runtime.sendMessage(msg),
+  getCurrentTab: () => currentTab,
+  setFeedback: (text) => { $('feedback').textContent = text; },
+  elements: {
+    connectBtn: $('connectBtn'),
+    connectStatus: $('connectStatus'),
+    pointSendBtn: $('pointSendBtn'),
+    agentPromptInput: $('agentPromptInput'),
+    sendPageBtn: $('sendPageBtn'),
+    sessionsList: $('sessionsList'),
+    agentFullAccessInput: $('agentFullAccess'),
+    defaultAgentSelect: $('defaultAgent'),
+    preferredTerminalSelect: $('preferredTerminal'),
+    saveAgentPrefsBtn: $('saveAgentPrefsBtn'),
+  },
+});
+browser.runtime.onMessage?.addListener((msg) => {
+  if (msg?.type === 'AGENT_SESSIONS_CHANGED') popupAgents?.renderSessions(msg.sessions);
+});
 
 // Token / daemon problems get an actionable message instead of a bare "Offline".
 function describeHealth(state) {
@@ -123,6 +143,7 @@ async function refresh() {
       list.appendChild(row);
     }
   }
+  await popupAgents?.refresh();
 }
 
 $('mountBtn').onclick = async () => {

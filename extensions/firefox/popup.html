@@ -36,9 +36,35 @@
     <div id="feedback" class="muted" style="margin-top:6px;"></div>
   </div>
   <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+      <span style="font-weight:600;">Coding Agents</span>
+      <button id="connectBtn" class="secondary">Connect Agents</button>
+    </div>
+    <div id="connectStatus" class="muted">Checking coding agents…</div>
+    <input id="agentPromptInput" placeholder="Ask your coding agent to change this page…" />
+    <div class="row">
+      <button id="pointSendBtn">Point &amp; Send (Alt+Shift+S)</button>
+      <button id="sendPageBtn" class="secondary">Send page</button>
+    </div>
+    <div id="sessionsList" class="muted" style="margin-top:8px;">No active coding agents.</div>
+  </div>
+  <div class="card">
     <div style="font-weight:600;margin-bottom:4px;">Mounted Sites</div>
     <div id="sitesList" class="muted">None yet.</div>
   </div>
+  <details id="agentSettings" class="card">
+    <summary style="cursor:pointer;font-weight:600;">Coding Agent Settings</summary>
+    <div class="row">
+      <label class="muted"><input id="agentFullAccess" type="checkbox" style="width:auto;" checked /> Allow coding agents to inspect &amp; use open tabs</label>
+    </div>
+    <label class="muted" style="display:block;margin-top:6px;">Default coding agent</label>
+    <select id="defaultAgent"></select>
+    <label class="muted" style="display:block;margin-top:6px;">Preferred terminal</label>
+    <select id="preferredTerminal"></select>
+    <div class="row">
+      <button id="saveAgentPrefsBtn" class="secondary" style="margin-left:auto;">Save Agent Settings</button>
+    </div>
+  </details>
   <details id="settings" class="card">
     <summary style="cursor:pointer;font-weight:600;">Daemon Settings</summary>
     <input id="daemonBase" placeholder="http://127.0.0.1:47821" />
@@ -49,6 +75,7 @@
       <button id="saveBtn" class="secondary" style="margin-left:auto;">Save</button>
     </div>
   </details>
+  <script src="sliverback_popup_agents.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

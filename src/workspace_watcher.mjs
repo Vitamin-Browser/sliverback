@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sliverbackOwnerHeaders } from './daemon_client.mjs';
+import { DEFAULT_MAX_BODY_BYTES } from './daemon_plugins.mjs';
 import {
   isSiteKey,
   parseSliverbackUrl,
@@ -132,6 +133,37 @@ export function collectWorkspacePreviewFiles(workspaceDir, { maxFiles = Infinity
 
   walk(absDir, '');
   return files;
+}
+
+// Room for the rest of the preview request body (siteKey, workspaceDir, origin) next to `files`.
+const PREVIEW_ENVELOPE_BYTES = 16 * 1024;
+
+/**
+ * Read a site workspace's working tree for `POST /v1/preview`, enforcing the daemon's request body
+ * limit (`DEFAULT_MAX_BODY_BYTES`) instead of silently truncating files.
+ */
+export function readWorkspaceFilesForPreview(workspaceDir, { maxBodyBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+  const root = path.resolve(workspaceDir);
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    throw new Error(`workspace_dir_not_found:${root}`);
+  }
+  const files = collectWorkspacePreviewFiles(root);
+  const fileCount = Object.keys(files).length;
+  const bytes = Buffer.byteLength(JSON.stringify(files), 'utf8') + PREVIEW_ENVELOPE_BYTES;
+  if (bytes > maxBodyBytes) {
+    const largest = Object.entries(files)
+      .map(([rel, content]) => [rel, Buffer.byteLength(content, 'utf8')])
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5);
+    const err = new Error(
+      `The working tree of ${root} (${fileCount} files, about ${bytes} bytes as a preview request) is over the daemon's `
+      + `request limit of ${maxBodyBytes} bytes. Largest files: ${largest.map(([rel, n]) => `${rel} (${n} B)`).join(', ')}. `
+      + 'Remove generated or vendored files from the workspace, or start the daemon with a larger SLIVERBACK_MAX_BODY_BYTES.',
+    );
+    Object.assign(err, { code: 'preview_too_large', bytes, limitBytes: maxBodyBytes, fileCount, largest });
+    throw err;
+  }
+  return { root, files, fileCount, bytes };
 }
 
 /**

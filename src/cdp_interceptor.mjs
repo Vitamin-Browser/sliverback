@@ -727,6 +727,7 @@ export async function attachSliverbackCdp({
           hit: false,
           stripSriUrls: hit.modifiedUrls || [],
           ...(hit.inlinePatches ? { inlinePatches: hit.inlinePatches } : {}),
+          ...(hit.siteInjections ? { siteInjections: hit.siteInjections } : {}),
           relaxCsp: true,
         };
       }
@@ -818,7 +819,8 @@ export async function attachSliverbackCdp({
 
       const hasSri = Array.isArray(ov.stripSriUrls) && ov.stripSriUrls.length > 0;
       const hasInline = Array.isArray(ov.inlinePatches) && ov.inlinePatches.length > 0;
-      if (hasResponse && (hasSri || hasInline) && isHtmlHeader(responseHeaders)) {
+      const hasSiteInjections = Array.isArray(ov.siteInjections) && ov.siteInjections.length > 0;
+      if (hasResponse && (hasSri || hasInline || hasSiteInjections) && isHtmlHeader(responseHeaders)) {
         const bodyRes = await cdp.send('Fetch.getResponseBody', { requestId }, sessionId);
         let rawHtml;
         let decodedOk = true;
@@ -839,6 +841,7 @@ export async function attachSliverbackCdp({
         const cleanedHtml = normalizeHtmlCharsetDeclarations(rewriteHtmlForOverrides(rawHtml, new Set(ov.stripSriUrls || []), {
           stripMetaCsp: true,
           inlinePatches: ov.inlinePatches || [],
+          siteInjections: ov.siteInjections || [],
         }));
         const headers = buildFulfillHeaders(responseHeaders, {
           relaxCsp: true,

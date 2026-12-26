@@ -195,6 +195,16 @@ function connectSse() {
     sseBackoffMs = SSE_BACKOFF_MIN_MS;
     void refreshStatus();
   });
+  es.addEventListener('tab_bridge_request', (ev) => {
+    let payload = {};
+    try { payload = JSON.parse(ev.data || '{}'); } catch {}
+    void extAgents?.handleTabBridgeEvent(payload);
+  });
+  es.addEventListener('agent_sessions', (ev) => {
+    let payload = {};
+    try { payload = JSON.parse(ev.data || '{}'); } catch {}
+    extAgents?.handleSessionsEvent(payload);
+  });
   for (const name of RELOAD_EVENTS) es.addEventListener(name, onUpdate);
   for (const name of REFRESH_EVENTS) es.addEventListener(name, () => void refreshStatus());
   es.onerror = () => {
@@ -276,6 +286,13 @@ try {
   });
 } catch {}
 
+const extAgents = globalThis.SliverbackExtAgents?.createExtensionAgents({
+  browser,
+  daemonFetch,
+  readDaemonJson,
+  refreshStatus,
+});
+
 function tokenStateOf(health) {
   return coreTokenStateOf(health, Boolean(daemonToken));
 }
@@ -351,6 +368,8 @@ browser.runtime.onMessage.addListener(async (msg) => {
     await refreshStatus();
     return data;
   }
+  const agentReply = await extAgents?.handleMessage(msg);
+  if (agentReply !== null && agentReply !== undefined) return agentReply;
   return { ok: false, error: 'unknown_message' };
 });
 

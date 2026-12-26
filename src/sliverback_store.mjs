@@ -1600,6 +1600,7 @@ export async function materializeAndPublishPush(
       rebundle_ok: Boolean(intRes.rebundle_ok),
       rebundle_bytes: intRes.rebundle_bytes || 0,
       wasm_hotswap: intRes.wasm_hotswap || null,
+      ...(Array.isArray(intRes.siteInjections) && intRes.siteInjections.length ? { site_injections: intRes.siteInjections } : {}),
       securityWarnings: intRes.gate?.securityViolations || [],
       overrides: urlOverrides,
     };

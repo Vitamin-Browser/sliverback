@@ -13,8 +13,17 @@
     "proxy",
     "scripting",
     "alarms",
+    "contextMenus",
     "nativeMessaging"
   ],
+  "commands": {
+    "send-to-agent": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Point at an element and send it to your coding agent"
+    }
+  },
   "host_permissions": [
     "<all_urls>"
   ],

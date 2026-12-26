@@ -59,7 +59,13 @@ import {
 import { extractOriginsFromAssetMap, getHtmlAssets } from './html_assets.mjs';
 import { healMountedSite, resolveSourceMedicConfig, skeletonMountedSite } from './sourcemedic_bridge.mjs';
 import { isOnlySplitModule, pageDocumentPath, reverseMapEditedJs, spliceIntoProductionBundle } from './reverse_splice_engine.mjs';
-import { detectInstalledAgents, launchAgentHandoff, runSliverbackDoctor } from './agent_handoff.mjs';
+import { detectInstalledAgents, runSliverbackDoctor } from './agent_handoff.mjs';
+import { createTabBridge } from './tab_bridge.mjs';
+import { createAgentSessions } from './agent_sessions.mjs';
+import { createAgentRoutes } from './agent_routes.mjs';
+import { installAgentHook } from './agent_launch.mjs';
+import { createLensRegistry } from './lens_registry.mjs';
+import { createSelfHealWatchdog } from './self_heal_watchdog.mjs';
 import { runHeadlessAgentSession, validateSessionUrl } from './browser_driver.mjs';
 import '../extensions/shared/sliverback_ext_core.js'; // side effect: sets globalThis.SliverbackExtCore
 
@@ -112,9 +118,9 @@ export function inlineSlotToOrdinal(baseHtml, slotIndex) {
   return { ordinal, originalBody: target.code };
 }
 
-/** Meta-CSP removal, inline-script splice and SRI strip for `modifiedUrls` (see `rewriteHtmlForOverrides` in the core). */
-export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true, inlinePatches = [] } = {}) {
-  return ExtCore.rewriteHtmlForOverrides(html, modifiedUrls, { stripMetaCsp, inlinePatches, findInlineScripts: parsedInlineScriptSlots });
+/** Meta-CSP removal, inline-script splice, site-wide CSS/JS injection and SRI strip for `modifiedUrls` (see `rewriteHtmlForOverrides` in the core). */
+export function rewriteHtmlSriForUrls(html, modifiedUrls = new Set(), { stripMetaCsp = true, inlinePatches = [], siteInjections = [] } = {}) {
+  return ExtCore.rewriteHtmlForOverrides(html, modifiedUrls, { stripMetaCsp, inlinePatches, siteInjections, findInlineScripts: parsedInlineScriptSlots });
 }
 
 export const rewriteHtmlForOverrides = rewriteHtmlSriForUrls;
@@ -262,6 +268,12 @@ export function createSliverbackDaemon({
   overridePageScope = 'prefer',
   publicationAckTimeoutMs = 1500,
   pageDataPolicy = null,
+  productName = 'Sliverback',
+  browserName = '',
+  settingsHint = '',
+  browserOrigin = 'sliverback:tab',
+  onAutoHeal = null,
+  onUndoRepair = null,
   plugins = [],
   extraRoutes = null,
   onStart = null,
@@ -326,6 +338,11 @@ export function createSliverbackDaemon({
 
   const siteKeyOf = (ownerDir, siteKey) => `${ownerDir}::${siteKey}`;
   const daemonUrl = () => `http://${host.includes(':') ? `[${host}]` : host}:${boundPort}`;
+  const tabBridge = createTabBridge({ productName, browserName, settingsHint, browserOrigin });
+  const agentSessions = createAgentSessions({ homeDir: baseStoreDir, productName });
+  const lensRegistry = createLensRegistry({ homeDir: baseStoreDir, routePrefix: '/v1/lenses' });
+  const selfHealWatchdog = createSelfHealWatchdog({ homeDir: baseStoreDir, routePrefix: '/v1/self-heal', onAutoHeal, onUndoRepair });
+  const coreAgentRoutes = createAgentRoutes({ sessions: agentSessions, tabBridge, routePrefix: '/v1/agents', productName });
 
   // ---------------------------------------------------------------------------------------------
   // Events
@@ -589,7 +606,14 @@ export function createSliverbackDaemon({
   }
 
   function emptyIndex() {
-    return { overridesByUrl: new Map(), modifiedOrigins: new Map(), inlinePatchesByOrigin: new Map(), previewFiles: [], capturedAssets: new Set() };
+    return {
+      overridesByUrl: new Map(),
+      modifiedOrigins: new Map(),
+      inlinePatchesByOrigin: new Map(),
+      siteInjectionsByOrigin: new Map(),
+      previewFiles: [],
+      capturedAssets: new Set(),
+    };
   }
 
   function mergeIndexes(indexes) {
@@ -607,6 +631,14 @@ export function createSliverbackDaemon({
           const i = list.findIndex((x) => x.index === p.index && x.pageUrl === p.pageUrl);
           if (i >= 0) list[i] = p;
           else list.push(p);
+        }
+      }
+      for (const [o, injections] of idx.siteInjectionsByOrigin || []) {
+        if (!out.siteInjectionsByOrigin.has(o)) out.siteInjectionsByOrigin.set(o, []);
+        const list = out.siteInjectionsByOrigin.get(o);
+        for (const inj of injections) {
+          const i = list.findIndex((x) => x.kind === inj.kind && x.skipIfAssetUrl === inj.skipIfAssetUrl && x.code === inj.code);
+          if (i < 0) list.push(inj);
         }
       }
       out.previewFiles.push(...idx.previewFiles);
@@ -722,6 +754,18 @@ export function createSliverbackDaemon({
           });
           addOriginUrl(assetUrl, siteOrigin);
         }
+        if (siteOrigin && Array.isArray(manifest.site_injections) && manifest.site_injections.length) {
+          if (!idx.siteInjectionsByOrigin.has(siteOrigin)) idx.siteInjectionsByOrigin.set(siteOrigin, []);
+          const list = idx.siteInjectionsByOrigin.get(siteOrigin);
+          for (const inj of manifest.site_injections) {
+            if (!inj || typeof inj.code !== 'string' || !inj.code) continue;
+            list.push({
+              kind: inj.kind === 'js' ? 'js' : 'css',
+              code: inj.code,
+              ...(inj.skipIfAssetUrl ? { skipIfAssetUrl: inj.skipIfAssetUrl } : {}),
+            });
+          }
+        }
       }
     } catch {}
 
@@ -746,14 +790,42 @@ export function createSliverbackDaemon({
       }
       if (preview.extraFiles && Object.keys(preview.extraFiles).length && siteOrigin) {
         idx.previewFiles.push({ siteKey, origin: siteOrigin, siteUrl: hist.url || '', files: preview.extraFiles, rev });
+        // New standalone CSS files in a live preview also travel across sibling routes on the origin.
+        const extraCss = Object.entries(preview.extraFiles)
+          .filter(([rel, f]) => /\.css$/i.test(rel) && typeof f?.body === 'string' && f.body.trim())
+          .sort(([a], [b]) => a.localeCompare(b));
+        if (extraCss.length) {
+          if (!idx.siteInjectionsByOrigin.has(siteOrigin)) idx.siteInjectionsByOrigin.set(siteOrigin, []);
+          idx.siteInjectionsByOrigin.get(siteOrigin).push({
+            kind: 'css',
+            code: extraCss.map(([rel, f]) => `/* ${rel} */\n${f.body}`).join('\n\n'),
+          });
+        }
       }
     }
     return idx;
   }
 
+  function collectSiteRoutes(hist) {
+    const routes = new Set();
+    const add = (raw) => {
+      if (!raw) return;
+      try { routes.add(new URL(raw).href); } catch {}
+    };
+    add(hist.url);
+    if (Array.isArray(hist.routes)) {
+      for (const r of hist.routes) add(r);
+    }
+    for (const [assetUrl, vp] of Object.entries(hist.asset_map || {})) {
+      const s = String(vp || '');
+      if (s === 'index.html' || s.startsWith('routes/') || /\.html?$/i.test(s)) add(assetUrl);
+    }
+    return routes;
+  }
+
   function computeAllActiveOverrides(ownerDir = baseStoreDir) {
     const sourcemapsByUrl = new Map();
-    const sites = new Map(); // siteKey -> { siteKey, url, index }
+    const sites = new Map(); // siteKey -> { siteKey, url, origin, routes, index }
     const sitesRoot = path.join(ownerDir, 'sites');
     let dirents = [];
     try { dirents = fs.readdirSync(sitesRoot, { withFileTypes: true }); } catch {}
@@ -761,7 +833,14 @@ export function createSliverbackDaemon({
       if (!ent.isDirectory() || !isSiteKey(ent.name)) continue;
       const hist = loadSiteHistory(ent.name, ownerDir);
       if (!hist || hist.enabled === false) continue;
-      sites.set(ent.name, { siteKey: ent.name, url: hist.url || '', index: computeSiteIndex(ent.name, ownerDir, hist) });
+      const siteOrigin = hist.origin || (() => { try { return new URL(hist.url).origin; } catch { return ''; } })();
+      sites.set(ent.name, {
+        siteKey: ent.name,
+        url: hist.url || '',
+        origin: siteOrigin,
+        routes: collectSiteRoutes(hist),
+        index: computeSiteIndex(ent.name, ownerDir, hist),
+      });
 
       // Source maps from latest snapshot
       if (hist.latest_upstream && hist.asset_map) {
@@ -787,7 +866,7 @@ export function createSliverbackDaemon({
   }
 
   function lookupInIndex(index, targetUrl) {
-    const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin, previewFiles, capturedAssets } = index;
+    const { overridesByUrl, modifiedOrigins, inlinePatchesByOrigin, siteInjectionsByOrigin, previewFiles, capturedAssets } = index;
     if (overridesByUrl.has(targetUrl)) return overridesByUrl.get(targetUrl);
 
     // Tier 2: Match ignoring query string / fragment (for cache-busted JS/CSS assets only —
@@ -837,7 +916,7 @@ export function createSliverbackDaemon({
       }
     }
 
-    // HTML document on a modified origin (needs SRI strip / nonce-safe inline splice)
+    // HTML document on a modified origin (needs SRI strip / nonce-safe inline splice / site-wide CSS & JS)
     if (target) {
       const mods = modifiedOrigins.get(target.origin);
       // On other pages of the origin only a script identical to the captured one is patched: the ordinal
@@ -845,37 +924,94 @@ export function createSliverbackDaemon({
       const inlinePatches = (inlinePatchesByOrigin?.get(target.origin) || [])
         .filter((p) => typeof p.originalBody === 'string' || isSamePage(p.pageUrl, target))
         .map(({ pageUrl, ...p }) => (isSamePage(pageUrl, target) ? p : { ...p, exactOnly: true }));
-      if ((mods && mods.size) || inlinePatches.length) {
+      const siteInjections = siteInjectionsByOrigin?.get(target.origin) || [];
+      if ((mods && mods.size) || inlinePatches.length || siteInjections.length) {
         return {
           passthroughHtmlSriStrip: true,
           modifiedUrls: mods ? [...mods] : [],
           ...(inlinePatches.length ? { inlinePatches, preserveNonces: true } : {}),
+          ...(siteInjections.length ? { siteInjections } : {}),
         };
       }
     }
     return null;
   }
 
+  function siteMatchesPage(site, normPage) {
+    if (!site || !normPage) return false;
+    return site.url === normPage || Boolean(site.routes?.has(normPage));
+  }
+
+  function routePrefixScore(siteUrl, targetPathname) {
+    try {
+      const base = new URL(siteUrl).pathname.replace(/\/+$/, '') || '/';
+      if (base === '/') return 1;
+      if (targetPathname === base || targetPathname.startsWith(base + '/')) return base.length + 1;
+    } catch {}
+    return 0;
+  }
+
   /**
    * Resolve the override for `targetUrl`. `pageUrl` / `siteKey` scope the lookup to one site, so
-   * several captured pages on one origin do not leak into each other. With `overridePageScope:
-   * 'prefer'` (default) a `pageUrl` that matches no captured site falls back to every site; with
-   * `'strict'` it matches nothing.
+   * several captured pages on one origin do not leak into each other.
+   * `overridePageScope`:
+   *   - `'prefer'` (default): exact captured page/route wins; unknown pages fall back to all sites.
+   *   - `'origin'`: exact captured page/route stays isolated to its workspace; uncaptured sibling
+   *     paths on the same origin inherit shared asset/CSS/JS/inline overrides from same-origin
+   *     workspaces (never crossing origins or overriding other pages' HTML).
+   *   - `'strict'`: exact captured page/route only; unknown pages match nothing.
    */
   function findOverrideForUrl(targetUrl, ownerDir = baseStoreDir, { pageUrl = '', siteKey = '' } = {}) {
     const all = loadAllActiveOverrides(ownerDir);
-    const strict = overridePageScope === 'strict';
+    const mode = overridePageScope === 'strict' ? 'strict' : (overridePageScope === 'origin' ? 'origin' : 'prefer');
     let normPage = '';
+    let pageOrigin = '';
+    let pagePath = '/';
     if (pageUrl) {
-      try { normPage = new URL(pageUrl).href; } catch { return null; }
+      try {
+        const parsedPage = new URL(pageUrl);
+        normPage = parsedPage.href;
+        pageOrigin = parsedPage.origin;
+        pagePath = parsedPage.pathname.replace(/\/+$/, '') || '/';
+      } catch {
+        return null;
+      }
     }
+
+    if (mode === 'origin' && normPage) {
+      const owners = [...all.sites.values()].filter((s) => siteMatchesPage(s, normPage));
+      if (owners.length) {
+        if (siteKey) {
+          const owned = owners.find((s) => s.siteKey === siteKey);
+          return owned ? lookupInIndex(owned.index, targetUrl) : null;
+        }
+        return lookupInIndex(owners.length === 1 ? owners[0].index : mergeIndexes(owners.map((s) => s.index)), targetUrl);
+      }
+      // Uncaptured sibling path: share overrides from enabled workspaces on the SAME origin only.
+      const sameOrigin = [...all.sites.values()].filter((s) => s.origin === pageOrigin);
+      if (!sameOrigin.length) return null;
+      sameOrigin.sort((a, b) => {
+        if (siteKey) {
+          if (a.siteKey === siteKey && b.siteKey !== siteKey) return -1;
+          if (b.siteKey === siteKey && a.siteKey !== siteKey) return 1;
+        }
+        const diff = routePrefixScore(b.url, pagePath) - routePrefixScore(a.url, pagePath);
+        return diff || a.siteKey.localeCompare(b.siteKey);
+      });
+      const primaryHit = lookupInIndex(sameOrigin[0].index, targetUrl);
+      if ((primaryHit && !primaryHit.passthroughHtmlSriStrip) || sameOrigin.length === 1) return primaryHit;
+      // Highest-priority site wins on collisions in mergeIndexes (later entries overwrite earlier).
+      return lookupInIndex(mergeIndexes([...sameOrigin].reverse().map((s) => s.index)), targetUrl);
+    }
+
+    const strict = mode === 'strict';
     if (siteKey) {
       const site = all.sites.get(siteKey);
-      if (!site || (strict && normPage && site.url !== normPage)) return null;
+      if (!site || (strict && normPage && !siteMatchesPage(site, normPage))) return null;
       return lookupInIndex(site.index, targetUrl);
     }
     if (normPage) {
-      const exact = [...all.sites.values()].filter((s) => s.url === normPage);
+      const exact = [...all.sites.values()].filter((s) => siteMatchesPage(s, normPage));
       if (exact.length) return lookupInIndex(exact.length === 1 ? exact[0].index : mergeIndexes(exact.map((s) => s.index)), targetUrl);
       if (strict) return null;
     }
@@ -1107,16 +1243,21 @@ export function createSliverbackDaemon({
 
   function manifestEntry(site, ownerDir) {
     const preview = getPreview(ownerDir, site.siteKey);
+    const active = loadAllActiveOverrides(ownerDir).sites.get(site.siteKey);
+    const idx = active?.index;
     return {
       siteKey: site.siteKey,
       url: site.url,
       origin: site.origin,
+      routes: active ? [...active.routes] : [site.url].filter(Boolean),
       assetOrigins: site.assetOrigins || [],
       enabled: site.enabled,
       activeRevision: site.activeRevision,
       publication_id: site.publication_id,
       latest_live_push: site.latest_live_push,
       overrideUrls: site.overrideUrls,
+      hasInlinePatches: Boolean(idx && idx.inlinePatchesByOrigin.size > 0),
+      hasSiteInjections: Boolean(idx && idx.siteInjectionsByOrigin.size > 0),
       drift: site.drift || null,
       errorCount: site.errorCount || 0,
       hasPreview: Boolean(preview),
@@ -1156,6 +1297,7 @@ export function createSliverbackDaemon({
         matched: false,
         stripSriUrls: match.modifiedUrls,
         ...(match.inlinePatches?.length ? { inlinePatches: match.inlinePatches, preserveNonces: true } : {}),
+        ...(match.siteInjections?.length ? { siteInjections: match.siteInjections } : {}),
         relaxCsp: true,
       });
     }
@@ -2103,39 +2245,6 @@ export function createSliverbackDaemon({
     return ctx.json(200, detectInstalledAgents());
   }
 
-  async function hAgentsHandoff(ctx) {
-    const body = await ctx.readJsonBody();
-    const ownerDir = ctx.ownerDir;
-    const siteKey = siteKeyFromBody(body, ownerDir);
-    if (siteKey) requireSiteKey(siteKey);
-    const hist = siteKey ? loadSiteHistory(siteKey, ownerDir) : null;
-    const url = String(hist?.url || body.url || '');
-    const explicitDir = body.workspaceDir || body.targetDir;
-    if (!explicitDir && !siteKey) throw makeHttpError(400, 'missing_site_key_or_url', 'Pass siteKey, url or workspaceDir.');
-    const workspaceDir = explicitDir ? path.resolve(String(explicitDir)) : path.join(ownerDir, 'workspaces', siteKey);
-    const out = await launchAgentHandoff({
-      agent: body.agent || body.agentId || 'auto',
-      workspaceDir,
-      siteKey,
-      url,
-      cloneUrl: body.cloneUrl || (url ? cloneUrlFor(url, siteKey) : ''),
-      task: body.task || '',
-      daemonUrl: daemonUrl(),
-      dryRun: Boolean(body.dryRun),
-      prepareOnly: Boolean(body.prepareOnly),
-      env: {
-        ...process.env,
-        SLIVERBACK_HOME: ownerDir,
-        // The daemon token lives in the base store, not in a profile/container sub-store; without this
-        // the agent's `sliverback`/git calls in a non-default owner workspace get 401s.
-        SLIVERBACK_AUTH_HOME: process.env.SLIVERBACK_AUTH_HOME || baseStoreDir,
-        SLIVERBACK_DAEMON_URL: daemonUrl(),
-        ...(ctx.owner.isDefault ? {} : { SLIVERBACK_CONTAINER: ctx.owner.containerId, SLIVERBACK_PROFILE: ctx.owner.profileId }),
-      },
-    });
-    return ctx.json(out.ok ? 200 : 400, { ...out, siteKey, workspaceDir: out.staged?.workspaceDir || workspaceDir });
-  }
-
   async function hAgentScreenshot(ctx) {
     const body = await ctx.readJsonBody();
     if (activeAgentSessions >= MAX_AGENT_SESSIONS) {
@@ -2244,7 +2353,10 @@ export function createSliverbackDaemon({
     { method: 'POST', path: '/v1/preview', handler: hPreviewPost },
     { method: 'DELETE', path: '/v1/preview', maxBodyBytes: 16 * KB, handler: hPreviewDelete },
     { method: 'GET', path: '/v1/agents/detected', handler: hAgentsDetected },
-    { method: 'POST', path: '/v1/agents/handoff', maxBodyBytes: 64 * KB, handler: hAgentsHandoff },
+    ...coreAgentRoutes,
+    ...tabBridge.routes,
+    ...lensRegistry.routes,
+    ...selfHealWatchdog.routes,
     { method: 'POST', path: '/v1/agent/screenshot', maxBodyBytes: 256 * KB, handler: hAgentScreenshot },
     { method: 'GET', path: '/v1/tools/doctor', handler: hDoctor },
   ].map((r) => normalizeRoute(r, { pluginName: 'core', core: true })));
@@ -2288,6 +2400,10 @@ export function createSliverbackDaemon({
     checkConcurrency,
     readJsonBody: (req, opts = {}) => readJsonBody(req, { maxBytes: opts.maxBytes ?? bodyLimit }),
     httpError: makeHttpError,
+    tabBridge,
+    agentSessions,
+    lensRegistry,
+    selfHealWatchdog,
   };
 
   function createCtx(req, res, u, { requestId, origin, authenticated, owner, route }) {
@@ -2386,7 +2502,8 @@ export function createSliverbackDaemon({
         if (await mw(ctx)) return;
       }
       if (coreRoute) {
-        await coreRoute.handler(ctx);
+        const out = await coreRoute.handler(ctx);
+        if (!responded(res) && out !== undefined) ctx.json(200, out);
         return;
       }
       sendJson(res, 404, { ok: false, error: 'not_found', path: u.pathname }, { requestId, origin });
@@ -2414,6 +2531,10 @@ export function createSliverbackDaemon({
     get port() { return boundPort; },
     get server() { return server; },
     api,
+    tabBridge,
+    agentSessions,
+    lensRegistry,
+    selfHealWatchdog,
     setSourceMedicConfig({ baseUrl, apiKey, headers } = {}) {
       if (baseUrl !== undefined) activeSourceMedicUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
       if (apiKey !== undefined) activeSourceMedicApiKey = String(apiKey || '').trim();
@@ -2448,6 +2569,17 @@ export function createSliverbackDaemon({
         });
       });
       started = true;
+      agentSessions.attach((event, data) => broadcast(event, data));
+      selfHealWatchdog.attach(api);
+      try { installAgentHook(baseStoreDir, { daemonUrl: daemonUrl(), token: activeToken, productName }); } catch {}
+      bus.on('preview_updated', (data) => { if (data?.siteKey) agentSessions.siteChanged(String(data.siteKey), 'preview'); });
+      bus.on('preview_cleared', (data) => { if (data?.siteKey) agentSessions.siteChanged(String(data.siteKey), 'preview_cleared'); });
+      bus.on('push_published', (data) => {
+        if (!data?.siteKey) return;
+        agentSessions.siteChanged(String(data.siteKey), data.rollback || data.rolledBack ? 'rolled_back' : 'published');
+      });
+      bus.on('change_rolled_back', (data) => { if (data?.siteKey) agentSessions.siteChanged(String(data.siteKey), 'rolled_back'); });
+      bus.on('site_purged', (data) => { if (data?.siteKey) selfHealWatchdog.forgetSite(String(data.siteKey)); });
       try {
         for (const plugin of pluginList) {
           if (typeof plugin.onStart === 'function') await plugin.onStart(api);
@@ -2475,6 +2607,8 @@ export function createSliverbackDaemon({
           try { await plugin.onStop(api); } catch {}
         }
       }
+      tabBridge.close();
+      agentSessions.close();
       ephemeralPreviews.clear();
       for (const res of sseClients) {
         try { res.end(); } catch {}

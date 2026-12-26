@@ -226,7 +226,14 @@ function validateVersions() {
 // package export). It lives once in `extensions/shared/` and is copied into each build, so the
 // unpacked extensions to load are `extensions/dist/{firefox,chrome}`.
 const SHARED_DIR = path.join(__dirname, 'shared');
-const SHARED_FILES = ['sliverback_ext_core.js'];
+const SHARED_FILES = [
+  'sliverback_ext_core.js',
+  'sliverback_observation_core.js',
+  'sliverback_agent_bridge.js',
+  'sliverback_agent_composer.js',
+  'sliverback_ext_agents.js',
+  'sliverback_popup_agents.js',
+];
 
 function buildTarget(name, baseFiles, archiveName) {
   const srcDir = path.join(__dirname, name);

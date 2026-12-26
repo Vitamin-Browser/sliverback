@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectInstalledAgents, findBinaryInPath } from './agent_handoff.mjs';
+import { agentConnection, connectAgents } from './agent_kit.mjs';
 import { discoverBrowserBinaries } from './browser_driver.mjs';
 import { resolveExtensionPaths } from './extensions_installer.mjs';
 import { getSliverbackHome, resolveSliverbackAuthToken } from './sliverback_store.mjs';
@@ -105,18 +106,22 @@ export async function runSliverbackSetup({
   };
 
   const installedSkills = [];
-  if (installSkill || skillDir) {
+  let agentConn = agentConnection({ homeDir: resolvedHomeDir, env });
+  if (skillDir) {
     if (!fs.existsSync(SKILL_SRC)) {
       throw new Error(`Bundled SKILL.md not found at ${SKILL_SRC}`);
     }
     const content = fs.readFileSync(SKILL_SRC, 'utf8');
-    const targets = skillDir
-      ? [{ agent: 'custom', path: path.join(path.resolve(skillDir), 'sliverback', 'SKILL.md') }]
-      : defaultSkillTargetsForAgents(detectedIds, resolvedHomeDir);
-    for (const t of targets) {
-      fs.mkdirSync(path.dirname(t.path), { recursive: true });
-      fs.writeFileSync(t.path, content, 'utf8');
-      installedSkills.push(t);
+    const target = { agent: 'custom', path: path.join(path.resolve(skillDir), 'sliverback', 'SKILL.md') };
+    fs.mkdirSync(path.dirname(target.path), { recursive: true });
+    fs.writeFileSync(target.path, content, 'utf8');
+    installedSkills.push(target);
+  } else if (installSkill) {
+    agentConn = connectAgents({ homeDir: resolvedHomeDir, env });
+    for (const f of agentConn.files || []) {
+      if (f.kind === 'skill' && ['current', 'outdated'].includes(f.state)) {
+        installedSkills.push({ agent: (f.agents || ['agents'])[0], path: f.file });
+      }
     }
   }
 
@@ -133,8 +138,8 @@ export async function runSliverbackSetup({
   if (!chromeBin && !firefoxBin) {
     recommendations.push('Install Google Chrome/Chromium or Firefox 145+ to use `sliverback open`.');
   }
-  if (!installSkill && !skillDir) {
-    recommendations.push('Run `sliverback setup --install-skill` to install Sliverback instructions into your coding agent skills folder.');
+  if (!installSkill && !skillDir && !agentConn.connected) {
+    recommendations.push('Run `sliverback connect` (or `sliverback setup --install-skill`) to install the Sliverback skill & CLI launchers for your coding agents.');
   }
 
   const healthChecks = [
@@ -158,6 +163,7 @@ export async function runSliverbackSetup({
       firefox: firefoxBin || null,
     },
     agents: agents.installed || [],
+    agentConnection: agentConn,
     installedSkills,
     storeDir: home,
     localCaExists: fs.existsSync(caCertPath),
@@ -269,6 +275,33 @@ async function probeDaemon(daemonUrl, token, startCommand) {
  *     with `ctx = { env, homeDir, platform, browsers, agents, checks }`. Return `ok: false` with
  *     `status: 'warn'` (or `level: 'warn'`) for a non-fatal problem; a thrown error is a `fail`.
  */
+/** Check whether external coding agents have the skill & launchers installed. */
+export function checkAgentConnection({
+  homeDir = os.homedir(),
+  env = process.env,
+  bin = 'sliverback',
+  connectionFn = agentConnection,
+} = {}) {
+  const conn = connectionFn({ homeDir, env });
+  if (!conn.connected) {
+    return {
+      id: 'agent_connection',
+      ok: true,
+      status: 'pass',
+      detail: `External agents not connected yet (run \`${bin} connect\` to add the ${bin} skill & CLI)`,
+    };
+  }
+  return {
+    id: 'agent_connection',
+    ok: true,
+    status: conn.onPath ? 'pass' : 'warn',
+    detail: conn.onPath
+      ? `Connected; ${conn.binDir} is on PATH`
+      : `Connected, but ${conn.binDir} is not on PATH`,
+    ...(conn.onPath ? {} : { hint: `Add \`export PATH="${conn.binDir}:$PATH"\` to your shell profile` }),
+  };
+}
+
 export async function runSliverbackDoctor({
   env = process.env,
   homeDir = '',
